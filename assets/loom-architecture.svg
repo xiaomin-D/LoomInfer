@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1040" width="1600" height="1040" role="img" aria-labelledby="title desc">
+<title id="title">A shared runtime, specialized backends</title><desc id="desc">Rust server calls the shared C++ runtime through a C11 ABI. The runtime calls independent CUDA and Metal backends, plus CPU kernels and validation stubs, through a second C11 ABI. OS operations are isolated behind the POSIX PAL.</desc>
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#6ee7b7"/></marker></defs>
+<rect x="1" y="1" width="1598" height="1038" rx="24" fill="#080c12" stroke="#29384a" stroke-width="2"/>
+<text x="64" y="62" font-family="SFMono-Regular,Menlo,monospace" font-size="19" font-weight="600" text-anchor="start" fill="#6ee7b7">LOOMINFER / SYSTEM GUIDE</text>
+<text x="64" y="128" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="48" font-weight="650" text-anchor="start" fill="#f1f5f9">A shared runtime, specialized backends</text>
+<text x="64" y="173" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="24" font-weight="400" text-anchor="start" fill="#a8b8cb">Clear component ownership from the HTTP request to hardware execution.</text>
+<rect x="64" y="218" width="1472" height="144" rx="20" fill="#111c29" stroke="#29384a" stroke-width="2"/>
+<text x="90" y="254" font-family="SFMono-Regular,Menlo,monospace" font-size="20" font-weight="600" text-anchor="start" fill="#6ee7b7">01  SERVER</text>
+<text x="90" y="297" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="31" font-weight="600" text-anchor="start" fill="#f1f5f9">Rust control plane</text>
+<text x="90" y="334" font-family="SFMono-Regular,Menlo,monospace" font-size="20" font-weight="400" text-anchor="start" fill="#a8b8cb">server/</text>
+<text x="510" y="280" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="25" font-weight="400" text-anchor="start" fill="#f1f5f9">HTTP / SSE + protocol adapters</text>
+<text x="510" y="322" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="25" font-weight="400" text-anchor="start" fill="#a8b8cb">Tokenizer + structured output</text>
+<text x="1090" y="280" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="25" font-weight="400" text-anchor="start" fill="#f1f5f9">Unified scheduler</text>
+<text x="1090" y="322" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="25" font-weight="400" text-anchor="start" fill="#a8b8cb">Safe FFI wrapper</text>
+<path d="M800 363 L800 389" stroke="#6ee7b7" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+<rect x="390" y="395" width="820" height="53" rx="12" fill="#0c241f" stroke="#245445" stroke-width="2"/>
+<text x="800" y="430" font-family="SFMono-Regular,Menlo,monospace" font-size="22" font-weight="500" text-anchor="middle" fill="#6ee7b7">C11 ABI  /  runtime/include/loom.h</text>
+<path d="M800 449 L800 478" stroke="#6ee7b7" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+<rect x="64" y="488" width="1472" height="164" rx="20" fill="#111c29" stroke="#29384a" stroke-width="2"/>
+<text x="90" y="526" font-family="SFMono-Regular,Menlo,monospace" font-size="20" font-weight="600" text-anchor="start" fill="#7dd3fc">02  RUNTIME</text>
+<text x="90" y="571" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="31" font-weight="600" text-anchor="start" fill="#f1f5f9">Shared C++ execution</text>
+<text x="90" y="615" font-family="SFMono-Regular,Menlo,monospace" font-size="20" font-weight="400" text-anchor="start" fill="#a8b8cb">runtime/</text>
+<text x="510" y="551" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="25" font-weight="400" text-anchor="start" fill="#f1f5f9">Model composition + native loading</text>
+<text x="510" y="595" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="25" font-weight="400" text-anchor="start" fill="#a8b8cb">Sampling + speculative verification</text>
+<text x="1090" y="551" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="25" font-weight="400" text-anchor="start" fill="#f1f5f9">ShuttlePaging</text>
+<text x="1090" y="595" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="25" font-weight="400" text-anchor="start" fill="#a8b8cb">KV and sequence state</text>
+<path d="M800 653 L800 679" stroke="#6ee7b7" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+<rect x="320" y="687" width="960" height="53" rx="12" fill="#0c241f" stroke="#245445" stroke-width="2"/>
+<text x="800" y="722" font-family="SFMono-Regular,Menlo,monospace" font-size="22" font-weight="500" text-anchor="middle" fill="#6ee7b7">C11 device + CPU ABIs  /  kernels/include/</text>
+<path d="M800 741 V762 H296 M800 762 H1304" stroke="#6ee7b7" stroke-width="3" fill="none"/><path d="M296 762 V783" stroke="#6ee7b7" stroke-width="3" fill="none" marker-end="url(#arrow)"/><path d="M800 762 V783" stroke="#6ee7b7" stroke-width="3" fill="none" marker-end="url(#arrow)"/><path d="M1304 762 V783" stroke="#6ee7b7" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+<rect x="64" y="790" width="464" height="159" rx="20" fill="#111c29" stroke="#29384a" stroke-width="2"/>
+<text x="88" y="833" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="29" font-weight="600" text-anchor="start" fill="#6ee7b7">CUDA</text>
+<text x="88" y="878" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="24" font-weight="400" text-anchor="start" fill="#f1f5f9">Linux / WSL2</text>
+<text x="88" y="918" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="21" font-weight="400" text-anchor="start" fill="#a8b8cb">SM120 GPU + CPU kernels</text>
+<rect x="568" y="790" width="464" height="159" rx="20" fill="#111c29" stroke="#29384a" stroke-width="2"/>
+<text x="592" y="833" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="29" font-weight="600" text-anchor="start" fill="#7dd3fc">Metal</text>
+<text x="592" y="878" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="24" font-weight="400" text-anchor="start" fill="#f1f5f9">Apple Silicon macOS</text>
+<text x="592" y="918" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="21" font-weight="400" text-anchor="start" fill="#a8b8cb">Shared-memory GPU execution</text>
+<rect x="1072" y="790" width="464" height="159" rx="20" fill="#111c29" stroke="#29384a" stroke-width="2"/>
+<text x="1096" y="833" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="29" font-weight="600" text-anchor="start" fill="#a8b8cb">CPU kernels + stubs</text>
+<text x="1096" y="878" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="24" font-weight="400" text-anchor="start" fill="#f1f5f9">Portable validation path</text>
+<text x="1096" y="918" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="21" font-weight="400" text-anchor="start" fill="#a8b8cb">Standalone kernels/ build</text>
+<text x="64" y="1000" font-family="SFMono-Regular,Menlo,monospace" font-size="22" font-weight="400" text-anchor="start" fill="#a8b8cb">OS operations: runtime/memory/pal.hpp  →  runtime/memory/pal_posix.cpp</text>
+</svg>

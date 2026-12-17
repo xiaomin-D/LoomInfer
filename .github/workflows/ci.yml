@@ -1,0 +1,192 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "opt/*"]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Fast Lint (ShellCheck, rustfmt, py_compile, Hygiene)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install shellcheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck python3
+
+      - name: Shell syntax & ShellCheck (-S warning)
+        run: |
+          bash -n scripts/*.sh
+          shellcheck -S warning scripts/*.sh
+
+      - name: Rust formatting check
+        run: cargo fmt --all -- --check
+
+      - name: Python syntax check
+        run: PYTHONPYCACHEPREFIX=/tmp/loom_pycache python3 -m py_compile scripts/*.py tests/*.py
+
+      - name: Repository hygiene (zero legacy symbols & AppleDouble files)
+        run: |
+          BAD_LEGACY="dm""tp"
+          BAD_OLD="stra""ta|stra""tum"
+          if git grep -in "${BAD_LEGACY}"; then
+            echo "ERROR: Legacy drafter symbol found!" >&2
+            exit 1
+          fi
+          if git grep -inEw "${BAD_OLD}"; then
+            echo "ERROR: Forbidden legacy brand symbol found!" >&2
+            exit 1
+          fi
+          if find . -not -path './.git/*' -name '._*' | grep -q .; then
+            echo "ERROR: AppleDouble ._* file found!" >&2
+            exit 1
+          fi
+
+  macos-arm64-metal:
+    name: macOS ARM64 (Metal 4 + Rust + Smoke)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: brew install ninja
+
+      - name: Pure-C11 header firewall & static perf lint
+        run: |
+          for h in runtime/include/loom.h kernels/include/*.h; do
+            clang -x c -std=c11 -Wall -Wextra -Werror -pedantic -Wno-unused-function -fsyntax-only -Iruntime/include -Ikernels/include "$h"
+          done
+          python3 scripts/perf_lint.py
+
+      - name: Configure & build C++/Metal runtime
+        run: |
+          cmake -S . -B build_mac -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build_mac -j "$(sysctl -n hw.ncpu)"
+
+      - name: Run C++/Metal CTest (MTL_DEBUG_LAYER=1)
+        run: DYLD_LIBRARY_PATH="$PWD/build_mac" MTL_DEBUG_LAYER=1 ctest --test-dir build_mac --output-on-failure
+
+      - name: Rust clippy & workspace tests
+        run: |
+          LOOM_BUILD_DIR="$PWD/build_mac" cargo clippy --workspace --all-targets -- -D warnings
+          DYLD_LIBRARY_PATH="$PWD/build_mac" LOOM_BUILD_DIR="$PWD/build_mac" RUSTFLAGS="-D warnings" cargo test --workspace
+          LOOM_BUILD_DIR="$PWD/build_mac" RUSTFLAGS="-D warnings" cargo build --release --workspace
+
+      - name: Live 8-point HTTP/SSE API compliance smoke test
+        run: ./scripts/smoke_api.sh --no-auto-build
+
+      - name: Offline installer regression suite
+        run: python3 tests/test_install_script.py
+
+      - name: HTTP/SSE smoke failure regression suite
+        run: python3 tests/test_smoke_api.py
+
+      - name: README API-only Quickstart regression suite
+        run: python3 tests/test_readme_quickstart.py
+
+      - name: Qwen4 low-VRAM speculative verify regression suite
+        run: python3 tests/test_qwen4_low_vram_spec.py
+
+      - name: Standalone kernels Metal build check
+        run: |
+          cmake -S kernels -B /tmp/lk_standalone_mac -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/lk_standalone_mac -j "$(sysctl -n hw.ncpu)"
+
+  linux-x86_64-cpu:
+    name: Linux x86_64 (CPU-Only + Rust + Smoke)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build build-essential python3
+          cmake --version
+
+      - name: Pure-C11 header firewall & static perf lint
+        run: |
+          for h in runtime/include/loom.h kernels/include/*.h; do
+            gcc -x c -std=c11 -Wall -Wextra -Werror -pedantic -Wno-unused-function -fsyntax-only -Iruntime/include -Ikernels/include "$h"
+          done
+          python3 scripts/perf_lint.py
+
+      - name: Configure & build CPU-only C++ runtime
+        run: |
+          cmake -S . -B build_cpu -G Ninja -DCMAKE_BUILD_TYPE=Release -DLOOM_ENABLE_CUDA=OFF -DLOOM_NATIVE_CPU=OFF
+          cmake --build build_cpu -j "$(nproc)"
+
+      - name: Run C++ CTest
+        run: ctest --test-dir build_cpu --output-on-failure
+
+      - name: Rust clippy & workspace tests
+        run: |
+          LOOM_BUILD_DIR="$PWD/build_cpu" cargo clippy --workspace --all-targets -- -D warnings
+          LOOM_BUILD_DIR="$PWD/build_cpu" RUSTFLAGS="-D warnings" cargo test --workspace
+          LOOM_BUILD_DIR="$PWD/build_cpu" RUSTFLAGS="-D warnings" cargo build --release --workspace
+
+      - name: Live 8-point HTTP/SSE API compliance smoke test
+        run: LOOM_BUILD_DIR="$PWD/build_cpu" ./scripts/smoke_api.sh --no-auto-build
+
+      - name: Offline installer regression suite
+        run: python3 tests/test_install_script.py
+
+      - name: HTTP/SSE smoke failure regression suite
+        run: python3 tests/test_smoke_api.py
+
+      - name: README API-only Quickstart regression suite
+        run: python3 tests/test_readme_quickstart.py
+
+      - name: Qwen4 low-VRAM speculative verify regression suite
+        run: python3 tests/test_qwen4_low_vram_spec.py
+
+      - name: Standalone kernels CPU build check
+        run: |
+          cmake -S kernels -B /tmp/lk_standalone_cpu -G Ninja -DCMAKE_BUILD_TYPE=Release -DLOOM_ENABLE_CUDA=OFF -DLOOM_NATIVE_CPU=OFF
+          cmake --build /tmp/lk_standalone_cpu -j "$(nproc)"
+
+  linux-x86_64-cuda12-build:
+    name: Linux x86_64 (CUDA 12 SM120 Build + Cubin Audit)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools & CUDA 12.9 toolkit
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build build-essential wget gnupg python3
+          cmake --version
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          rm -f cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cuda-nvcc-12-9 cuda-cudart-dev-12-9 libcublas-dev-12-9 cuda-driver-dev-12-9 \
+            cuda-cccl-12-9 cuda-cuobjdump-12-9 cuda-nvdisasm-12-9
+          sudo ln -sfn /usr/local/cuda-12.9 /usr/local/cuda
+          echo "/usr/local/cuda-12.9/bin" >> "$GITHUB_PATH"
+
+      - name: Checkout CUTLASS 4.0 headers
+        run: |
+          git clone --depth 1 --branch v4.0.0 https://github.com/NVIDIA/cutlass.git kernels/third_party/cutlass
+
+      - name: Build CUDA SM120 runtime & run 0-spill cubin-audit
+        run: |
+          mkdir -p /tmp/cuda_stub_link
+          ln -sf /usr/local/cuda-12.9/lib64/stubs/libcuda.so /tmp/cuda_stub_link/libcuda.so.1
+          cmake -S . -B build_cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DLOOM_ENABLE_CUDA=ON -DLOOM_NATIVE_CPU=OFF -DCMAKE_CUDA_ARCHITECTURES=120a \
+            -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath-link,/tmp/cuda_stub_link"
+          cmake --build build_cuda -j "$(nproc)"
+          python3 scripts/perf_lint.py --cubin-audit build_cuda/libloom_cuda_ops.so
+          cmake -S kernels -B /tmp/lk_standalone_cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DLOOM_ENABLE_CUDA=ON -DLOOM_NATIVE_CPU=OFF -DCMAKE_CUDA_ARCHITECTURES=120a
+          cmake --build /tmp/lk_standalone_cuda -j "$(nproc)"
+          rm -rf /tmp/cuda_stub_link /tmp/lk_standalone_cuda

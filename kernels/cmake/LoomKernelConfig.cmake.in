@@ -1,0 +1,11 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+
+set(LOOM_CUDA_ENABLED @LOOM_CUDA_ENABLED@)
+set(LOOM_METAL_ENABLED @LOOM_METAL_ENABLED@)
+set_and_check(LOOM_KERNEL_LIB_DIR "@PACKAGE_CMAKE_INSTALL_LIBDIR@")
+
+include("${CMAKE_CURRENT_LIST_DIR}/LoomKernelTargets.cmake")
+check_required_components(LoomKernel)

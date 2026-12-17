@@ -1,0 +1,119 @@
+#ifndef LOOM_RUNTIME_H
+#define LOOM_RUNTIME_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#ifndef LOOM_CUDA_API
+  #define LOOM_CUDA_API __attribute__((visibility("default")))
+#endif
+
+/* ============================================================================
+ * Loom Kernel Layer 1: Backend-Agnostic Pure-C11 Device Runtime ABI
+ *
+ * Strict compile firewall: ZERO CUDA, CUTLASS, Metal, ROCm, or ObjC headers.
+ * Implemented identically across CUDA SM120, Apple Metal 4, and CPU-only Stub.
+ * ============================================================================ */
+
+#define LOOM_KERNEL_ABI_VERSION 1u
+
+enum LoomDeviceBackendKind {
+  LOOM_DEVICE_BACKEND_CPU_STUB = 0,
+  LOOM_DEVICE_BACKEND_CUDA = 1,
+  LOOM_DEVICE_BACKEND_METAL = 2,
+  LOOM_DEVICE_BACKEND_ROCM = 3,
+  LOOM_DEVICE_BACKEND_VULKAN = 4
+};
+
+enum LoomBackendCapBits {
+  LOOM_CAP_UNIFIED_MEMORY      = (1u << 0),
+  LOOM_CAP_CUDA_GRAPH          = (1u << 1),
+  LOOM_CAP_CUTLASS_NVFP4       = (1u << 2),
+  LOOM_CAP_SM120_MXFP8_TC      = (1u << 3),
+  LOOM_CAP_SM120_MXFP4_TC      = (1u << 4),
+  LOOM_CAP_FP8_KV_TC           = (1u << 5),
+  LOOM_CAP_METAL4              = (1u << 6),
+  LOOM_CAP_LINEAR_NVFP4_SCALES = (1u << 7)
+};
+
+typedef struct LoomBackendCaps {
+  int32_t backend_kind;
+  uint32_t abi_version;
+  uint64_t cap_flags;
+  int32_t sm_major;
+  int32_t sm_minor;
+  char backend_name[64];
+} LoomBackendCaps;
+
+typedef struct LoomCudaDeviceInfo {
+  int32_t device_id;
+  int32_t sm_major;
+  int32_t sm_minor;
+  uint64_t total_vram_bytes;
+  bool can_use_stream_mem_ops; /* Crucial WSL2 WDDM capability probe */
+  char name[128];
+} LoomCudaDeviceInfo;
+
+/* Query active accelerator backend kind (LoomDeviceBackendKind). */
+LOOM_CUDA_API int32_t loom_device_backend_kind(void);
+
+/* Returns 1 on Unified Memory Architectures (e.g. Apple Silicon UMA, B_PCIe -> inf), 0 on discrete GPUs. */
+LOOM_CUDA_API int32_t loom_device_is_unified_memory(void);
+
+/* Returns 1 when NVFP4 scale tensors stay linear row-major [N, K/16], 0 when CUTLASS-swizzled. */
+LOOM_CUDA_API int32_t loom_device_nvfp4_scales_are_linear(void);
+
+/* Query full structured backend capabilities (ISA flags, graph support, UMA, ABI version). */
+LOOM_CUDA_API int32_t loom_device_query_caps(LoomBackendCaps* out_caps);
+
+/* Device probe, selection & runtime lifecycle (memory, streams, events, graph capture/replay). */
+LOOM_CUDA_API int32_t loom_cuda_set_device(int32_t device_id);
+LOOM_CUDA_API int32_t loom_cuda_get_device(int32_t* out_device_id);
+LOOM_CUDA_API int32_t loom_cuda_probe_device(int32_t device_id, LoomCudaDeviceInfo* out_info);
+/* Release backend-internal global scratch pools (safe to re-allocate on next engine init). */
+LOOM_CUDA_API int32_t loom_cuda_release_qwen4_scratch(void);
+LOOM_CUDA_API int32_t loom_cuda_release_scratch(void);
+LOOM_CUDA_API int32_t loom_cuda_host_register(void* ptr, size_t bytes);
+LOOM_CUDA_API int32_t loom_cuda_host_unregister(void* ptr);
+/* Resolve GPU-accessible device pointer for a host-registered/mapped pinned buffer (zero-copy PCIe UVA). */
+LOOM_CUDA_API int32_t loom_cuda_host_get_device_ptr(const void* host_ptr, void** out_dev_ptr);
+LOOM_CUDA_API int32_t loom_cuda_host_alloc(void** out_ptr, size_t bytes);
+LOOM_CUDA_API int32_t loom_cuda_host_alloc_mapped(void** out_host_ptr, void** out_dev_ptr, size_t bytes);
+LOOM_CUDA_API int32_t loom_cuda_host_free(void* ptr);
+LOOM_CUDA_API int32_t loom_cuda_mem_get_info(uint64_t* out_free_bytes, uint64_t* out_total_bytes);
+LOOM_CUDA_API int32_t loom_cuda_malloc(void** out_ptr, size_t bytes);
+LOOM_CUDA_API int32_t loom_cuda_free(void* ptr);
+LOOM_CUDA_API int32_t loom_cuda_memset(void* stream, void* ptr, int32_t value, size_t bytes);
+LOOM_CUDA_API int32_t loom_cuda_memcpy_h2d(void* stream, void* dst, const void* src, size_t bytes);
+LOOM_CUDA_API int32_t loom_cuda_memcpy_d2h(void* stream, void* dst, const void* src, size_t bytes);
+LOOM_CUDA_API int32_t loom_cuda_memcpy_d2d(void* stream, void* dst, const void* src, size_t bytes);
+LOOM_CUDA_API int32_t loom_cuda_device_sync(void);
+LOOM_CUDA_API int32_t loom_cuda_stream_create(void** out_stream);
+LOOM_CUDA_API int32_t loom_cuda_stream_destroy(void* stream);
+LOOM_CUDA_API int32_t loom_cuda_stream_sync(void* stream);
+/* Non-blocking stream query (returns 0 if idle, 1 if busy, <0 on error); flushes WSL2 WDDM Copy-Engine queue. */
+LOOM_CUDA_API int32_t loom_cuda_stream_query(void* stream);
+LOOM_CUDA_API int32_t loom_cuda_event_create(void** out_event);
+LOOM_CUDA_API int32_t loom_cuda_event_destroy(void* event);
+LOOM_CUDA_API int32_t loom_cuda_event_record(void* event, void* stream);
+LOOM_CUDA_API int32_t loom_cuda_stream_wait_event(void* stream, void* event);
+LOOM_CUDA_API int32_t loom_cuda_event_sync(void* event);
+/* Non-blocking event query (returns 0 if complete, 1 if busy, <0 on error). */
+LOOM_CUDA_API int32_t loom_cuda_event_query(void* event);
+
+/* Pure-C Graph capture & replay lifecycle (zero CUDA headers). */
+LOOM_CUDA_API int32_t loom_cuda_graph_begin_capture(void* stream);
+LOOM_CUDA_API int32_t loom_cuda_graph_end_capture(void* stream, void** out_graph_exec);
+LOOM_CUDA_API int32_t loom_cuda_graph_launch(void* graph_exec, void* stream);
+LOOM_CUDA_API int32_t loom_cuda_graph_destroy(void* graph_exec);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* LOOM_RUNTIME_H */

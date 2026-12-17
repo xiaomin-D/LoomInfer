@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "server/ffi",
+    "server/tokenizer",
+    "server/scheduler",
+    "server/api",
+]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.82"
+version = "0.1.0"
+license = "Apache-2.0"

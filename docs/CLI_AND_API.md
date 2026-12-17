@@ -1,0 +1,172 @@
+# CLI, Configuration (`loom.toml`), HTTP API & Coding Agents
+
+[Documentation](README.md) · [Request lifecycle](REQUEST_FLOW.md)
+
+LoomInfer provides a pure-Rust, zero-external-crate HTTP/1.1 Keep-Alive + SSE server (`loom-server`) exposing OpenAI-compatible (`Chat Completions`, `Completions`, `Responses`) and Anthropic-compatible (`Messages`) endpoints alongside built-in telemetry routes.
+
+---
+
+## 1. `loom-server` CLI Reference
+
+```bash
+loom-server [MODEL_DIR] [OPTIONS]
+```
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `[MODEL_DIR]` / `-m` / `--model` / `--model-dir` | *(required unless `--dummy-weights`)* | Path to supported safetensors checkpoint directory (`config.json` + `tokenizer.json`) |
+| `--dummy-weights` | `false` | Fast `<1s` synthetic-weights mode (`0` disk I/O) for API testing |
+| `--config <FILE>` | *(none)* | Load TOML configuration file (strict precedence: **`CLI > Env > TOML > Auto`**) |
+| `--device <N>` | `0` (`LOOM_CUDA_DEVICE`) | GPU device index to run on |
+| `--served-model-name <NAME>` | directory basename | Model ID advertised on `/v1/models` and `/health` |
+| `--draft-k <auto\|N>` | `auto` | Speculative draft depth (`auto` = model max; `0` = disable; `0..=16`) |
+| `--dflash2-dir <DIR>` | auto sibling `../Qwen4-35B-A3B-Dflash2` | Optional `RadixArk/Qwen4-35B-A3B-Dflash2` drafter directory (`LOOM_DFLASH2_DIR`); automatically falls back to built-in Qwen4 `MTP` when absent |
+| `--no-warmup` | `false` | Disable automatic cold-start multi-domain prefill self-warmup on tiered MoE models (`LOOM_AUTO_WARMUP=0`; default `512` tokens, clamped `128..1024`) |
+| `--quant <bf16\|fp8>` | model native | Qwen4 dense backbone precision (`LOOM_QWEN4_DENSE_QUANT`) |
+| `--vram-budget <GiB>` | auto-calibrated | Cap ShuttlePaging L1 VRAM budget (`LOOM_VRAM_BUDGET_GIB`) |
+| `--ram-budget <GiB>` | auto-calibrated | Cap ShuttlePaging L2 Host RAM budget (`LOOM_RAM_BUDGET_GIB`) |
+| `--cpu-cores <N>` | `0` (auto) | Physical CPU cores for MoE SpinPool |
+| `--pinned-budget-gib <N>` | `0` (auto) | Host pinned RAM cap in GiB |
+| `--max-layers <N>` | `0` (all) | Truncate model layers (debug only) |
+| `--chunk-size <N>` | `16384` | Max pure-prefill chunk size in tokens |
+| `--max-connections <N>` | `256` | Max concurrent HTTP connections (with Keep-Alive pressure shedding) |
+| `--host <ADDR>` / `--port <PORT>` | `127.0.0.1:8080` | HTTP bind host and port |
+| `--api-key <KEY>` | `LOOM_API_KEY` | Optional constant-time Bearer / `x-api-key` authentication on `/v1/*`, `/metrics`, `/system`, and `/hardware` (checked before `100 Continue` and before reading body; `/` and `/health` remain open for liveness probes) |
+| `--cors-allow-origin <ORIGINS>` | *(off by default)* (`LOOM_CORS_ALLOW_ORIGIN`) | Explicit comma-separated (or repeatable) browser CORS `Origin` allowlist (e.g. `http://localhost:5173`). Disabled by default so arbitrary web pages cannot call a local server. |
+| `--allowed-hosts <HOSTS>` | loopback + `--host` (`LOOM_ALLOWED_HOSTS`) | Extra comma-separated hostnames allowed in the HTTP `Host` header (anti-DNS-rebinding; unexpected `Host` returns `403 Forbidden`) |
+| `-V`, `--version` / `-h`, `--help` | — | Print version or help message |
+
+### Environment Variables
+
+- `LOOM_CACHE_DIR=<DIR>`: Override persistent user cache root (default `$XDG_CACHE_HOME/loominfer` or `~/.cache/loominfer`; stores Engram token maps under `engram/` and hot-expert profiles under `hotset/` with `0600` permissions without touching `<model_dir>`, and skips persistence cleanly rather than falling back to `/tmp` when unset).
+- `LOOM_DFLASH2_DIR=<DIR>`: Explicit path to `Qwen4-35B-A3B-Dflash2` drafter directory (set `LOOM_QWEN4_DFLASH2=0`, or legacy `LOOM_DISABLE_DFLASH2=1`, to force built-in `MTP`).
+- `LOOM_AUTO_WARMUP=1|0`: Enable/disable cold-start multi-domain prefill self-warmup on tiered MoE models (default `1`; override probe length via `LOOM_WARMUP_TOKENS=128..1024`, default `512`).
+- `LOOM_L3_CACHE_DIR=<DIR>`: Persistent directory for L3 Radix prefix cache.
+- `LOOM_API_KEY=<KEY>`: Default API key when `--api-key` is omitted.
+- `LOOM_CORS_ALLOW_ORIGIN=<ORIGINS>`: Default comma-separated CORS `Origin` allowlist when `--cors-allow-origin` is omitted (default: off).
+- `LOOM_ALLOWED_HOSTS=<HOSTS>`: Default comma-separated extra allowed `Host` header values when `--allowed-hosts` is omitted.
+- `LOOM_QWEN4_KV_FP8=1|0`: Toggle Group-32 FP8 QSA KV cache on Qwen4 (default `1`).
+
+For the full stable configuration reference, see [Tuning & Configuration](TUNING.md).
+
+### Local Security Defaults
+
+`loom-server` enables local loopback hardening by default while remaining directly usable by CLI tools (`curl`, OpenAI SDK, Claude Code, Codex CLI, Pi):
+
+- **Default-off CORS**: `Access-Control-Allow-Origin` is **not** emitted unless `--cors-allow-origin` / `LOOM_CORS_ALLOW_ORIGIN` explicitly matches the request `Origin`; unauthorized browser `OPTIONS` preflights return `403 Forbidden`.
+- **Anti-DNS-Rebinding `Host` Validation**: HTTP/1.1 requests must include a `Host` header matching `localhost`, `127.0.0.1`, `[::1]`, `--host`, or `--allowed-hosts` (`403 Forbidden` otherwise).
+- **Anti-CSRF `Content-Type` Enforcement**: `POST` JSON API routes (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, `/v1/messages/count_tokens`) require `Content-Type: application/json` (`415 Unsupported Media Type` otherwise).
+- **Unenumerable Response IDs**: `/v1/responses` generates 128-bit cryptographic random hex IDs (`resp_<32hex>`).
+- **Pre-Body Auth & Resource Bounds**: When `--api-key` is set, authentication runs before `100 Continue` and before reading request bodies on `/v1/*`, `/metrics`, `/system`, and `/hardware` (`/` and `/health` remain open for liveness probes). `/health` reports `503 Service Unavailable` if the engine worker is down; stop sequences are capped at `<= 16` items (`<= 128` bytes each); omitted `max_tokens` clamps to remaining context capacity (`finish_reason: "length"`).
+
+---
+
+## 2. `loom.toml` Schema
+
+See [`loom.toml.example`](../loom.toml.example) for a complete template verified against `runtime/runtime/loom_config.cpp`:
+
+```toml
+[engine]
+device_id = 0
+cpu_compute_cores = 0       # 0 = auto-detect physical cores
+pinned_budget_gib = 0       # 0 = Shuttle auto
+max_layers = 0              # 0 = all layers
+prefix_cache_gib = 4.0
+
+[shuttle]
+vram_budget_gib = 24.0      # optional L1 cap
+ram_budget_gib = 64.0       # optional L2 cap
+l3_cache_dir = "/path/to/loom_l3_cache"
+hotset_profile_path = "/path/to/shuttle_experts.prof"
+lazy_exclusive = true
+auto_warmup = true          # cold-start 512–1024t multi-domain self-warmup
+
+[qwen4]
+dense_quant = "bf16"        # "bf16" or "fp8"
+dflash2_dir = "/path/to/Qwen4-35B-A3B-Dflash2"
+dflash2 = true              # true = auto-discover sibling Dflash2, else fallback to native MTP
+mtp = true
+kv_fp8 = true
+
+[dsv41]
+dspark = true
+tier_spec = true
+l1_lookahead = 0
+
+[hy4]
+dfly2 = true
+lowbit_kv = true
+```
+
+---
+
+## 3. HTTP Endpoints
+
+| Endpoint | Method(s) | Auth (`--api-key`) | Purpose |
+| :--- | :---: | :---: | :--- |
+| `/` | `GET`, `HEAD` | Public | Service info JSON (`{"name":"LoomInfer","version":...,"status":"ok","endpoints":[...]}`) |
+| `/health` | `GET` | Public | Liveness probe & active model capabilities |
+| `/v1/models`, `/v1/models/{id}` | `GET` | Required | OpenAI-compatible model listing & ID lookup (`404` on unknown ID) |
+| `/v1/chat/completions` | `POST` | Required | OpenAI-compatible Chat Completions (SSE, `developer` role, reasoning, parallel tools, `allowed_tools`, `logprobs`, `response_format` JSON Schema) |
+| `/v1/completions` | `POST` | Required | OpenAI-compatible Legacy Completions (SSE + `logprobs`) |
+| `/v1/responses`, `/v1/responses/{id}` | `POST`, `GET`, `DELETE` | Required | OpenAI-compatible Responses API (`previous_response_id`, `store`, reasoning summaries, custom tools, monotonic SSE `sequence_number`, `text.format` JSON Schema) |
+| `/v1/messages` | `POST` | Required | Anthropic-compatible Messages API (`x-api-key`, `anthropic-version`, `thinking`, `tool_use` / `tool_result`, prompt caching `cache_read_input_tokens`) |
+| `/v1/messages/count_tokens` | `POST` | Required | Anthropic-compatible exact token counting |
+| `/metrics` | `GET` | Required | Engine & hardware metrics (JSON default, or Prometheus via `?format=prometheus` / `Accept: text/plain`) |
+| `/system`, `/v1/system` | `GET` | Required | Live runtime telemetry, Shuttle hit rates, rolling histories & recent requests |
+| `/hardware`, `/v1/hardware` | `GET` | Required | Host CPU, RAM, GPU/Metal hardware telemetry |
+
+> **Single-model server note**: `GET /v1/models/{id}` validates the model ID and returns `404` if it does not match the served model name. Generation endpoints (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`) route directly to the single loaded model regardless of the requested `model` string.
+
+### Example `curl` Invocations
+
+```bash
+# Service info & health
+curl --noproxy '*' http://127.0.0.1:8080/
+curl --noproxy '*' http://127.0.0.1:8080/health
+
+# OpenAI Chat Completions (streaming SSE + sampling penalties + logprobs)
+curl --noproxy '*' http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen4-35B-A3B-NVFP4","messages":[{"role":"user","content":"Write a Python LRU cache."}],"temperature":0.7,"min_p":0.05,"logprobs":true,"top_logprobs":5,"max_tokens":256,"stream":true}'
+
+# Strict JSON Schema Constrained Decoding
+curl --noproxy '*' http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen4-35B-A3B-NVFP4","messages":[{"role":"user","content":"Return Tokyo city and country as JSON."}],"temperature":0.0,"max_tokens":128,"response_format":{"type":"json_schema","json_schema":{"name":"city_info","strict":true,"schema":{"type":"object","properties":{"city":{"type":"string"},"country":{"type":"string"}},"required":["city","country"],"additionalProperties":false}}}}'
+
+# OpenAI Responses API
+curl --noproxy '*' http://127.0.0.1:8080/v1/responses \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen4-35B-A3B-NVFP4","input":"Explain paged KV caching in 3 bullets.","max_output_tokens":128}'
+
+# Anthropic Messages API
+curl --noproxy '*' http://127.0.0.1:8080/v1/messages \
+  -H 'Content-Type: application/json' \
+  -H 'anthropic-version: 2023-06-01' \
+  -d '{"model":"Qwen4-35B-A3B-NVFP4","messages":[{"role":"user","content":"Hello!"}],"max_tokens":128}'
+```
+
+---
+
+## 4. Coding Agent Setup (Claude Code, Codex CLI, Pi)
+
+Start LoomInfer with any model (or via `./scripts/serve.sh /path/to/model --port 8080`):
+
+```bash
+# Claude Code — Anthropic Messages API (/v1/messages + /count_tokens + prompt caching)
+ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=loom claude
+
+# Codex CLI — OpenAI Responses API (/v1/responses + GET/DELETE + previous_response_id)
+OPENAI_BASE_URL=http://127.0.0.1:8080/v1 OPENAI_API_KEY=loom codex
+
+# Pi & OpenAI-compatible SDKs — Chat Completions & Responses API
+OPENAI_BASE_URL=http://127.0.0.1:8080/v1 OPENAI_API_KEY=loom pi
+```
+
+Run the 8-point HTTP/SSE protocol smoke check against any running server or an ephemeral synthetic server (the smoke script uses `python3` as its test client, while `loom-server` itself has no Python dependency):
+
+```bash
+./scripts/smoke_api.sh                       # boots ephemeral dummy server and runs 8/8 checks
+./scripts/smoke_api.sh --url http://127.0.0.1:8080
+```

@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 426" width="1120" height="426" role="img" aria-label="LoomInfer Single-Node Benchmarks (Dark)">
+  <defs>
+    <linearGradient id="emeraldBarD" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="skyBarD" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <clipPath id="cardClipD">
+      <rect width="1120" height="426" rx="16"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#cardClipD)" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', system-ui, sans-serif">
+    <rect width="1120" height="426" fill="#121822"/>
+
+    <!-- Top Header -->
+    <text x="34" y="42" font-size="18.5" font-weight="700" fill="#F0F6FC" letter-spacing="-0.3">Single-Node Benchmarks · Real 4-Task Coding Agent Streaming</text>
+    <g font-size="11.5" font-weight="500" fill="#94A3B8">
+      <circle cx="808" cy="36" r="4.5" fill="#34D399"/>
+      <text x="820" y="40">RTX 5090 32 GB</text>
+      <circle cx="944" cy="36" r="4.5" fill="#38BDF8"/>
+      <text x="956" y="40">Apple M5 Pro 48 GB</text>
+    </g>
+    <line x1="34" y1="60" x2="1086" y2="60" stroke="#243041" stroke-width="1"/>
+
+    <!-- LEFT: Real 4-Task Coding Weighted Decode Averages (track x=306..626, w=320; top scale 0..600) -->
+    <text x="34" y="88" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600" fill="#8B949E" letter-spacing="0.8">35B MoE · 4-TASK CODING AVG (0–600 tok/s)</text>
+
+    <!-- Qwen4 NVFP4 5090 (Emerald: 550.4 / 600 -> 294 px) -->
+    <text x="34" y="122" font-size="14" font-weight="600" fill="#F0F6FC">Qwen4-35B-NVFP4</text>
+    <text x="34" y="138" font-size="11" fill="#8B949E">5090 · 25.6 GiB · DFlash2 · up to 713.5</text>
+    <rect x="306" y="110" width="320" height="22" rx="6" fill="#1C2533"/>
+    <rect x="306" y="110" width="294" height="22" rx="6" fill="url(#emeraldBarD)"/>
+    <text x="682" y="126" font-size="14.5" font-weight="700" fill="#34D399" text-anchor="end">550.4</text>
+    <text x="690" y="126" font-size="11.5" fill="#8B949E">tok/s</text>
+
+    <!-- Qwen4 FP8 5090 (Emerald: 324.5 / 600 -> 173 px) -->
+    <text x="34" y="172" font-size="14" font-weight="600" fill="#F0F6FC">Qwen4-35B-FP8 (57 GB)</text>
+    <text x="34" y="188" font-size="11" fill="#8B949E">5090 · 28.4 GiB · DFlash2 · up to 413.4</text>
+    <rect x="306" y="160" width="320" height="22" rx="6" fill="#1C2533"/>
+    <rect x="306" y="160" width="173" height="22" rx="6" fill="url(#emeraldBarD)"/>
+    <text x="682" y="176" font-size="14.5" font-weight="700" fill="#34D399" text-anchor="end">324.5</text>
+    <text x="690" y="176" font-size="11.5" fill="#8B949E">tok/s</text>
+
+    <!-- Qwen4 NVFP4 M5 Pro (Sky Blue: 111.1 / 600 -> 59 px) -->
+    <text x="34" y="222" font-size="14" font-weight="600" fill="#F0F6FC">Qwen4-35B-NVFP4</text>
+    <text x="34" y="238" font-size="11" fill="#8B949E">M5 Pro · 25.7 GiB · DFlash2 · up to 144.6</text>
+    <rect x="306" y="210" width="320" height="22" rx="6" fill="#1C2533"/>
+    <rect x="306" y="210" width="59" height="22" rx="6" fill="url(#skyBarD)"/>
+    <text x="682" y="226" font-size="14.5" font-weight="700" fill="#38BDF8" text-anchor="end">111.1</text>
+    <text x="690" y="226" font-size="11.5" fill="#8B949E">tok/s</text>
+
+    <line x1="34" y1="258" x2="728" y2="258" stroke="#243041" stroke-width="1" stroke-dasharray="4 4"/>
+    <text x="34" y="282" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600" fill="#8B949E" letter-spacing="0.8">220B–748B BEYOND-VRAM MoE · 1× RTX 5090 AVG (0–70 SCALE)</text>
+
+    <!-- Hy4 220B 5090 (Emerald: 61.9 / 70 -> 283 px) -->
+    <text x="34" y="314" font-size="14" font-weight="600" fill="#F0F6FC">Hy4-Flash-NVFP4 (220B)</text>
+    <text x="34" y="330" font-size="11" fill="#8B949E">5090 · 26.9 GiB + RAM · DFly2 · up to 67.5</text>
+    <rect x="306" y="302" width="320" height="22" rx="6" fill="#1C2533"/>
+    <rect x="306" y="302" width="283" height="22" rx="6" fill="url(#emeraldBarD)"/>
+    <text x="682" y="318" font-size="14.5" font-weight="700" fill="#34D399" text-anchor="end">61.9</text>
+    <text x="690" y="318" font-size="11.5" fill="#8B949E">tok/s</text>
+
+    <!-- DeepSeek 748B 5090 (Emerald: 12.7 / 70 -> 58 px) -->
+    <text x="34" y="362" font-size="14" font-weight="600" fill="#F0F6FC">DeepSeek-V4.1 (748B)</text>
+    <text x="34" y="378" font-size="11" fill="#8B949E">5090 · 27.3 GiB + RAM · DSpark · up to 17.6</text>
+    <rect x="306" y="350" width="320" height="22" rx="6" fill="#1C2533"/>
+    <rect x="306" y="350" width="58" height="22" rx="6" fill="url(#emeraldBarD)"/>
+    <text x="682" y="366" font-size="14.5" font-weight="700" fill="#34D399" text-anchor="end">12.7</text>
+    <text x="690" y="366" font-size="11.5" fill="#8B949E">tok/s</text>
+
+    <!-- Vertical Divider -->
+    <line x1="752" y1="80" x2="752" y2="380" stroke="#243041" stroke-width="1"/>
+
+    <!-- RIGHT: 3 Scoped Architectural Metric Cards -->
+    <rect x="776" y="82" width="310" height="88" rx="12" fill="#161E2B" stroke="#263244"/>
+    <text x="798" y="114" font-size="27" font-weight="800" fill="#34D399">748B</text>
+    <text x="876" y="112" font-size="13.5" font-weight="600" fill="#E6EDF3">on 1× RTX 5090</text>
+    <text x="798" y="138" font-size="12" fill="#94A3B8">ShuttlePaging: VRAM ↔ RAM ↔ NVMe</text>
+    <text x="798" y="155" font-size="11" fill="#8B949E">Tested down to 14.5 GB VRAM + 48 GB RAM (sim.)</text>
+
+    <rect x="776" y="186" width="310" height="88" rx="12" fill="#161E2B" stroke="#263244"/>
+    <text x="798" y="218" font-size="27" font-weight="800" fill="#38BDF8">1M</text>
+    <text x="848" y="216" font-size="13.5" font-weight="600" fill="#E6EDF3">Qwen4 Context</text>
+    <text x="798" y="242" font-size="12" fill="#94A3B8">5090: 2,454 prefill · 177.6 avg decode</text>
+    <text x="798" y="259" font-size="11" fill="#8B949E">M5 Pro: 513.9 prefill · 6.4 dec (200K: 90.8)</text>
+
+    <rect x="776" y="290" width="310" height="88" rx="12" fill="#161E2B" stroke="#263244"/>
+    <text x="798" y="322" font-size="25" font-weight="800" fill="#F0F6FC">Rust+C++</text>
+    <text x="928" y="320" font-size="12.5" font-weight="600" fill="#CBD5E1">No Python Runtime</text>
+    <text x="798" y="346" font-size="12" fill="#94A3B8">Unmodified safetensors · C11 ABI firewall</text>
+    <text x="798" y="363" font-size="11" fill="#8B949E">OpenAI Chat/Responses &amp; Anthropic APIs</text>
+
+    <!-- Clean 1-line Footer -->
+    <text x="34" y="408" font-size="11" fill="#8B949E">v0.1.0 /v1/chat/completions SSE: 4 full coding tasks × 2,048 tok (8,192 tok/model, SVG/Python/Web/Rust, temp=0) on RTX 5090 (WSL2) &amp; M5 Pro.</text>
+  </g>
+  <rect x="0.75" y="0.75" width="1118.5" height="424.5" rx="15.5" fill="none" stroke="#263244" stroke-width="1.5"/>
+</svg>

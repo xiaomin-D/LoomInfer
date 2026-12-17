@@ -1,0 +1,15 @@
+[package]
+name = "loom-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+mock = ["loom-ffi/mock"]
+
+[dependencies]
+loom-ffi = { path = "../ffi" }
+loom-tokenizer = { path = "../tokenizer" }
+loom-scheduler = { path = "../scheduler" }

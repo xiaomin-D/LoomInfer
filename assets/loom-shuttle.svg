@@ -1,0 +1,148 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 448" width="1120" height="448" role="img" aria-label="LoomInfer ShuttlePaging 3-Tier Heterogeneous Memory Architecture (Light)">
+  <defs>
+    <linearGradient id="spEmGradL" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <linearGradient id="spSkyGradL" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <clipPath id="spClipL">
+      <rect width="1120" height="448" rx="16"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#spClipL)" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', system-ui, sans-serif">
+    <rect width="1120" height="448" fill="#F8FAFC"/>
+
+    <!-- Top Header -->
+    <text x="34" y="42" font-size="18.5" font-weight="700" fill="#0F172A" letter-spacing="-0.3">ShuttlePaging · Heterogeneous Memory Architecture</text>
+    <g font-size="11.5" font-weight="500" fill="#475569">
+      <circle cx="774" cy="36" r="4.5" fill="#059669"/>
+      <text x="786" y="40">Discrete GPU (3-Tier)</text>
+      <circle cx="932" cy="36" r="4.5" fill="#0284C7"/>
+      <text x="944" y="40">Apple Silicon (2-Tier UMA)</text>
+    </g>
+    <line x1="34" y1="60" x2="1086" y2="60" stroke="#E2E8F0" stroke-width="1"/>
+
+    <!-- LEFT: Discrete GPU 3-Tier Stack (x=34..694, w=660) -->
+    <text x="34" y="86" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600" fill="#047857" letter-spacing="0.8">DISCRETE GPU · RTX 50 (VRAM ↔ PINNED RAM ↔ NVMe)</text>
+
+    <!-- L1 GPU VRAM Card -->
+    <rect x="34" y="98" width="660" height="82" rx="12" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.2"/>
+    <rect x="41" y="106" width="4" height="66" rx="2" fill="url(#spEmGradL)"/>
+    <rect x="56" y="110" width="32" height="20" rx="5" fill="#ECFDF5" stroke="#A7F3D0"/>
+    <text x="72" y="124" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#047857" text-anchor="middle">L1</text>
+    <text x="98" y="125" font-size="15" font-weight="700" fill="#0F172A">GPU VRAM</text>
+    <text x="188" y="125" font-size="11.5" font-weight="500" fill="#64748B">8–32 GB</text>
+    <text x="56" y="148" font-size="12" fill="#475569">SM120 Tensor Cores · CUDA Graphs · Elastic KV Headroom</text>
+    <text x="56" y="167" font-size="11" fill="#64748B">Online hot-expert promotion keeps active MoE working set GPU-resident</text>
+    <!-- L1 Resident Pills -->
+    <rect x="444" y="110" width="110" height="22" rx="6" fill="#ECFDF5"/>
+    <text x="499" y="125" font-size="11" font-weight="600" fill="#047857" text-anchor="middle">Dense + Drafter</text>
+    <rect x="562" y="110" width="118" height="22" rx="6" fill="#ECFDF5"/>
+    <text x="621" y="125" font-size="11" font-weight="600" fill="#047857" text-anchor="middle">Hot Experts (LRU)</text>
+    <rect x="518" y="139" width="162" height="22" rx="6" fill="#F1F5F9"/>
+    <text x="599" y="154" font-size="11" font-weight="500" fill="#334155" text-anchor="middle">Active FP8 / NVFP4 KV</text>
+
+    <!-- Connector L1 <-> L2 (explicit crisp arrowheads) -->
+    <line x1="186" y1="188" x2="186" y2="208" stroke="#059669" stroke-width="1.8"/>
+    <polygon points="186,182 181.5,189.5 190.5,189.5" fill="#059669"/>
+    <polygon points="186,214 181.5,206.5 190.5,206.5" fill="#059669"/>
+    <text x="200" y="202" font-size="11.5" font-weight="600" fill="#047857">Async PCIe H2D / Promote</text>
+
+    <line x1="414" y1="188" x2="414" y2="208" stroke="#059669" stroke-width="1.5" stroke-dasharray="3 2.5"/>
+    <polygon points="414,182 409.5,189.5 418.5,189.5" fill="#059669"/>
+    <polygon points="414,214 409.5,206.5 418.5,206.5" fill="#059669"/>
+    <text x="428" y="202" font-size="11.5" fill="#475569">Dual-Bus Overlap (GPU L1 + CPU L2)</text>
+
+    <!-- L2 Pinned Host RAM Card -->
+    <rect x="34" y="216" width="660" height="82" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2"/>
+    <rect x="41" y="224" width="4" height="66" rx="2" fill="#0F766E"/>
+    <rect x="56" y="228" width="32" height="20" rx="5" fill="#F0FDFA" stroke="#99F6E4"/>
+    <text x="72" y="242" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#0F766E" text-anchor="middle">L2</text>
+    <text x="98" y="243" font-size="15" font-weight="700" fill="#0F172A">Pinned Host RAM</text>
+    <text x="234" y="243" font-size="11.5" font-weight="500" fill="#64748B">32–128 GB</text>
+    <text x="56" y="266" font-size="12" fill="#475569">2 MB HugePages · AVX-512-BF16 (CPUID) / Scalar Fallback</text>
+    <text x="56" y="285" font-size="11" fill="#64748B">Computes L1-miss routed experts on CPU in parallel; spills cold KV &amp; prefix cache</text>
+    <!-- L2 Resident Pills -->
+    <rect x="446" y="228" width="116" height="22" rx="6" fill="#F0FDFA"/>
+    <text x="504" y="243" font-size="11" font-weight="600" fill="#0F766E" text-anchor="middle">Warm MoE Pool</text>
+    <rect x="570" y="228" width="110" height="22" rx="6" fill="#F1F5F9"/>
+    <text x="625" y="243" font-size="11" font-weight="500" fill="#334155" text-anchor="middle">Radix Prefix KV</text>
+    <rect x="518" y="257" width="162" height="22" rx="6" fill="#F1F5F9"/>
+    <text x="599" y="272" font-size="11" font-weight="500" fill="#334155" text-anchor="middle">HotSet Cache + Spill KV</text>
+
+    <!-- Connector L2 <-> L3 -->
+    <line x1="186" y1="306" x2="186" y2="326" stroke="#64748B" stroke-width="1.8"/>
+    <polygon points="186,300 181.5,307.5 190.5,307.5" fill="#64748B"/>
+    <polygon points="186,332 181.5,324.5 190.5,324.5" fill="#64748B"/>
+    <text x="200" y="320" font-size="11.5" font-weight="600" fill="#334155">O_DIRECT (4 KB Aligned)</text>
+
+    <line x1="414" y1="306" x2="414" y2="332" stroke="#64748B" stroke-width="1.5" stroke-dasharray="3 2.5"/>
+    <polygon points="414,300 409.5,307.5 418.5,307.5" fill="#64748B"/>
+    <text x="428" y="320" font-size="11.5" fill="#475569">1-Layer Lookahead · 0 Page-Cache Bloat</text>
+
+    <!-- L3 NVMe Card -->
+    <rect x="34" y="334" width="660" height="72" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2"/>
+    <rect x="41" y="342" width="4" height="56" rx="2" fill="#475569"/>
+    <rect x="56" y="346" width="32" height="20" rx="5" fill="#F1F5F9" stroke="#CBD5E1"/>
+    <text x="72" y="360" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#334155" text-anchor="middle">L3</text>
+    <text x="98" y="361" font-size="15" font-weight="700" fill="#0F172A">NVMe Storage</text>
+    <text x="212" y="361" font-size="11.5" font-weight="500" fill="#64748B">Unmodified Safetensors · 44–510 GB</text>
+    <text x="56" y="387" font-size="12" fill="#475569">Zero-conversion direct streaming · Bounded 4-way LRU Engram/PLE row cache</text>
+    <!-- L3 Resident Pills -->
+    <rect x="466" y="346" width="102" height="22" rx="6" fill="#F1F5F9"/>
+    <text x="517" y="361" font-size="11" font-weight="500" fill="#334155" text-anchor="middle">Cold Experts</text>
+    <rect x="576" y="346" width="104" height="22" rx="6" fill="#F1F5F9"/>
+    <text x="628" y="361" font-size="11" font-weight="500" fill="#334155" text-anchor="middle">Engram / PLE</text>
+
+    <!-- Vertical Divider -->
+    <line x1="718" y1="80" x2="718" y2="406" stroke="#E2E8F0" stroke-width="1"/>
+
+    <!-- RIGHT: Apple Silicon 2-Tier UMA + Control Plane (x=742..1086, w=344) -->
+    <text x="742" y="86" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600" fill="#0369A1" letter-spacing="0.8">APPLE SILICON · 2-TIER ZERO-COPY UMA</text>
+
+    <!-- Unified Memory Pool Card -->
+    <rect x="742" y="98" width="344" height="126" rx="12" fill="#FFFFFF" stroke="#BAE6FD" stroke-width="1.2"/>
+    <rect x="749" y="106" width="4" height="110" rx="2" fill="url(#spSkyGradL)"/>
+    <rect x="764" y="110" width="46" height="20" rx="5" fill="#F0F9FF" stroke="#BAE6FD"/>
+    <text x="787" y="124" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#0369A1" text-anchor="middle">UMA</text>
+    <text x="820" y="125" font-size="15" font-weight="700" fill="#0F172A">Shared Memory Pool</text>
+    <!-- Inner CPU <-> GPU Zero-Copy Bar -->
+    <rect x="764" y="140" width="110" height="32" rx="8" fill="#F0F9FF" stroke="#BAE6FD"/>
+    <text x="819" y="160" font-size="12" font-weight="700" fill="#0369A1" text-anchor="middle">Metal GPU</text>
+    <line x1="884" y1="156" x2="948" y2="156" stroke="#0284C7" stroke-width="1.6"/>
+    <polygon points="878,156 885.5,152 885.5,160" fill="#0284C7"/>
+    <polygon points="954,156 946.5,152 946.5,160" fill="#0284C7"/>
+    <text x="916" y="148" font-size="9.5" font-weight="600" fill="#0284C7" text-anchor="middle">zero-copy</text>
+    <rect x="958" y="140" width="110" height="32" rx="8" fill="#F0F9FF" stroke="#BAE6FD"/>
+    <text x="1013" y="160" font-size="12" font-weight="700" fill="#0369A1" text-anchor="middle">Apple CPU</text>
+    <text x="764" y="194" font-size="11.5" fill="#475569">Metal 4 (macOS 26+) / MSL 3.1 (14/15) · No PCIe tier</text>
+    <text x="764" y="211" font-size="11" fill="#64748B">Tested from 48 GB full-resident down to 10 GiB cap</text>
+
+    <!-- Connector UMA <-> NVMe -->
+    <line x1="868" y1="232" x2="868" y2="252" stroke="#0284C7" stroke-width="1.8"/>
+    <polygon points="868,226 863.5,233.5 872.5,233.5" fill="#0284C7"/>
+    <polygon points="868,258 863.5,250.5 872.5,250.5" fill="#0284C7"/>
+    <text x="882" y="246" font-size="11" font-weight="600" fill="#0369A1">F_NOCACHE · 1-Layer Ahead</text>
+
+    <!-- Mac NVMe Card -->
+    <rect x="742" y="260" width="344" height="62" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2"/>
+    <rect x="749" y="268" width="4" height="46" rx="2" fill="#475569"/>
+    <text x="764" y="284" font-size="14" font-weight="700" fill="#0F172A">NVMe Storage</text>
+    <text x="876" y="284" font-size="11" fill="#64748B">0 B Swap</text>
+    <text x="764" y="305" font-size="11.5" fill="#475569">On-demand cold experts &amp; PLE tables</text>
+
+    <!-- Auto-Calibrator / Controller Card -->
+    <rect x="742" y="334" width="344" height="72" rx="12" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1.2"/>
+    <text x="760" y="357" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#047857" letter-spacing="0.6">STARTUP AUTO-CALIBRATOR (&lt;50 ms)</text>
+    <text x="760" y="377" font-size="11.5" fill="#0F172A">Measures DDR, PCIe &amp; NVMe bandwidth at launch</text>
+    <text x="760" y="394" font-size="11" fill="#475569">Sizes L1/L2 tiers, self-warms hotset, protects OS RAM</text>
+
+    <!-- Footer -->
+    <text x="34" y="431" font-size="11" fill="#64748B">Unified placement policy across VRAM, RAM, UMA, and NVMe — runs 35B–748B MoE checkpoints directly from unmodified safetensors.</text>
+  </g>
+  <rect x="0.75" y="0.75" width="1118.5" height="446.5" rx="15.5" fill="none" stroke="#CBD5E1" stroke-width="1.5"/>
+</svg>

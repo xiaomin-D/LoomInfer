@@ -1,0 +1,224 @@
+name: Release Prebuilt Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  package-macos-arm64:
+    name: Package macOS ARM64 (Metal 4)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: brew install ninja
+
+      - name: Build & package macOS ARM64 tarball
+        env:
+          REL_VER: ${{ inputs.version || github.ref_name }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [[ "${{ github.ref }}" == refs/tags/v* ]] && [ "$REL_VER" != "${{ github.ref_name }}" ]; then
+            echo "ERROR: workflow_dispatch version ($REL_VER) does not match tag (${{ github.ref_name }})" >&2
+            exit 1
+          fi
+          ./scripts/package_release.sh --version "$REL_VER" --output-dir dist
+
+      - name: Verify unpacked tarball & symlinked install.sh with zero env vars
+        env:
+          REL_VER: ${{ inputs.version || github.ref_name }}
+        run: |
+          TMP_PKG="/tmp/loominfer_ci_verify_mac"
+          TMP_BIN="/tmp/loominfer_ci_bin_mac"
+          SRV_PID=""
+          trap 'if [ -n "${SRV_PID:-}" ]; then kill "$SRV_PID" 2>/dev/null || true; fi; rm -rf "$TMP_PKG" "$TMP_BIN"' EXIT
+          rm -rf "$TMP_PKG" "$TMP_BIN"
+          ./scripts/install.sh --from-dir dist --version "$REL_VER" --prefix "$TMP_PKG" --bin-dir "$TMP_BIN"
+          env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u LOOM_BUILD_DIR "$TMP_BIN/loom-server" --version
+          env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u LOOM_BUILD_DIR "$TMP_BIN/loom-verify" --version
+          (
+            cd "$TMP_PKG"
+            env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u LOOM_BUILD_DIR -u LOOM_ROOT -u LOOM_BIN_DIR ./scripts/doctor.sh
+            env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u LOOM_BUILD_DIR -u LOOM_ROOT -u LOOM_BIN_DIR ./scripts/bench.sh --help >/dev/null
+            env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u LOOM_BUILD_DIR -u LOOM_ROOT -u LOOM_BIN_DIR ./scripts/serve.sh --help >/dev/null
+            env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u LOOM_BUILD_DIR -u LOOM_ROOT -u LOOM_BIN_DIR ./scripts/bench.sh --dummy --steps 4 >/dev/null
+          )
+          (cd /tmp && exec env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u LOOM_BUILD_DIR "$TMP_BIN/loom-server" --dummy-weights --host 127.0.0.1 --port 18891) &
+          SRV_PID=$!
+          for _ in $(seq 1 40); do
+            if curl --noproxy '*' -fsS http://127.0.0.1:18891/health >/dev/null 2>&1; then break; fi
+            sleep 0.25
+          done
+          curl --noproxy '*' -fsS http://127.0.0.1:18891/ | grep -q '"name":"LoomInfer"'
+          (cd /tmp && env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u LOOM_BUILD_DIR -u LOOM_ROOT -u LOOM_BIN_DIR "$TMP_PKG/scripts/smoke_api.sh" --url http://127.0.0.1:18891)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos-arm64
+          path: |
+            dist/loominfer-*-macos-arm64.tar.gz
+            dist/SHA256SUMS.txt
+
+  package-linux-x86_64-cuda12:
+    name: Package Linux x86_64 (CUDA 12 SM120, glibc >= 2.35)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools & CUDA 12.9 toolkit (ubuntu2204 keyring)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build build-essential patchelf wget gnupg python3
+          cmake --version
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          rm -f cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cuda-nvcc-12-9 cuda-cudart-dev-12-9 libcublas-dev-12-9 cuda-driver-dev-12-9 \
+            cuda-cccl-12-9 cuda-cuobjdump-12-9 cuda-nvdisasm-12-9
+          sudo ln -sfn /usr/local/cuda-12.9 /usr/local/cuda
+          echo "/usr/local/cuda-12.9/bin" >> "$GITHUB_PATH"
+
+      - name: Checkout CUTLASS 4.0 headers
+        run: |
+          git clone --depth 1 --branch v4.0.0 https://github.com/NVIDIA/cutlass.git kernels/third_party/cutlass
+
+      - name: Configure, cubin-audit & package Linux CUDA 12 tarball
+        env:
+          REL_VER: ${{ inputs.version || github.ref_name }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [[ "${{ github.ref }}" == refs/tags/v* ]] && [ "$REL_VER" != "${{ github.ref_name }}" ]; then
+            echo "ERROR: workflow_dispatch version ($REL_VER) does not match tag (${{ github.ref_name }})" >&2
+            exit 1
+          fi
+          mkdir -p /tmp/cuda_stub_link
+          ln -sf /usr/local/cuda-12.9/lib64/stubs/libcuda.so /tmp/cuda_stub_link/libcuda.so.1
+          cmake -S . -B build_release -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DLOOM_ENABLE_CUDA=ON -DLOOM_NATIVE_CPU=OFF -DCMAKE_CUDA_ARCHITECTURES=120a \
+            -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath-link,/tmp/cuda_stub_link"
+          cmake --build build_release -j "$(nproc)"
+          python3 scripts/perf_lint.py --cubin-audit build_release/libloom_cuda_ops.so
+          RUSTFLAGS="-C link-arg=-Wl,-rpath-link,/tmp/cuda_stub_link" \
+            ./scripts/package_release.sh --version "$REL_VER" --build-dir build_release \
+              --output-dir dist --skip-self-test --allow-missing-cuda-driver
+          rm -rf /tmp/cuda_stub_link
+
+      - name: Verify unpacked CUDA tarball layout & bundled scripts (GPU-less CI)
+        env:
+          REL_VER: ${{ inputs.version || github.ref_name }}
+        run: |
+          TMP_PKG="/tmp/loominfer_ci_verify_cuda"
+          TMP_BIN="/tmp/loominfer_ci_bin_cuda"
+          trap 'rm -rf "$TMP_PKG" "$TMP_BIN"' EXIT
+          rm -rf "$TMP_PKG" "$TMP_BIN"
+          ./scripts/install.sh --cuda --from-dir dist --version "$REL_VER" --prefix "$TMP_PKG" --bin-dir "$TMP_BIN"
+          for s in _env.sh serve.sh bench.sh doctor.sh smoke_api.sh; do
+            test -x "$TMP_PKG/scripts/$s"
+          done
+          (
+            cd "$TMP_PKG"
+            env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u LOOM_BUILD_DIR -u LOOM_ROOT -u LOOM_BIN_DIR ./scripts/doctor.sh
+            env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u LOOM_BUILD_DIR -u LOOM_ROOT -u LOOM_BIN_DIR ./scripts/bench.sh --help >/dev/null
+            env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u LOOM_BUILD_DIR -u LOOM_ROOT -u LOOM_BIN_DIR ./scripts/serve.sh --help >/dev/null
+            env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u LOOM_BUILD_DIR -u LOOM_ROOT -u LOOM_BIN_DIR ./scripts/smoke_api.sh --help >/dev/null
+          )
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-x86_64-cuda12
+          path: |
+            dist/loominfer-*-linux-x86_64-cuda12.tar.gz
+            dist/SHA256SUMS.txt
+
+  package-linux-x86_64-cpu:
+    name: Package Linux x86_64 (CPU-Only, glibc >= 2.35)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build build-essential patchelf python3
+          cmake --version
+
+      - name: Build & package portable Linux CPU-only tarball
+        env:
+          REL_VER: ${{ inputs.version || github.ref_name }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [[ "${{ github.ref }}" == refs/tags/v* ]] && [ "$REL_VER" != "${{ github.ref_name }}" ]; then
+            echo "ERROR: workflow_dispatch version ($REL_VER) does not match tag (${{ github.ref_name }})" >&2
+            exit 1
+          fi
+          ./scripts/package_release.sh --cpu --version "$REL_VER" --output-dir dist
+
+      - name: Verify unpacked CPU tarball & symlinked install.sh with zero env vars
+        env:
+          REL_VER: ${{ inputs.version || github.ref_name }}
+        run: |
+          TMP_PKG="/tmp/loominfer_ci_verify_cpu"
+          TMP_BIN="/tmp/loominfer_ci_bin_cpu"
+          SRV_PID=""
+          trap 'if [ -n "${SRV_PID:-}" ]; then kill "$SRV_PID" 2>/dev/null || true; fi; rm -rf "$TMP_PKG" "$TMP_BIN"' EXIT
+          rm -rf "$TMP_PKG" "$TMP_BIN"
+          ./scripts/install.sh --cpu --from-dir dist --version "$REL_VER" --prefix "$TMP_PKG" --bin-dir "$TMP_BIN"
+          env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u LOOM_BUILD_DIR "$TMP_BIN/loom-server" --version
+          env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u LOOM_BUILD_DIR "$TMP_BIN/loom-verify" --version
+          (
+            cd "$TMP_PKG"
+            env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u LOOM_BUILD_DIR -u LOOM_ROOT -u LOOM_BIN_DIR ./scripts/doctor.sh
+            env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u LOOM_BUILD_DIR -u LOOM_ROOT -u LOOM_BIN_DIR ./scripts/bench.sh --help >/dev/null
+            env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u LOOM_BUILD_DIR -u LOOM_ROOT -u LOOM_BIN_DIR ./scripts/serve.sh --help >/dev/null
+            env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u LOOM_BUILD_DIR -u LOOM_ROOT -u LOOM_BIN_DIR ./scripts/bench.sh --dummy --steps 4 >/dev/null
+          )
+          (cd /tmp && exec env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u LOOM_BUILD_DIR "$TMP_BIN/loom-server" --dummy-weights --host 127.0.0.1 --port 18892) &
+          SRV_PID=$!
+          for _ in $(seq 1 40); do
+            if curl --noproxy '*' -fsS http://127.0.0.1:18892/health >/dev/null 2>&1; then break; fi
+            sleep 0.25
+          done
+          curl --noproxy '*' -fsS http://127.0.0.1:18892/ | grep -q '"name":"LoomInfer"'
+          (cd /tmp && env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u LOOM_BUILD_DIR -u LOOM_ROOT -u LOOM_BIN_DIR "$TMP_PKG/scripts/smoke_api.sh" --url http://127.0.0.1:18892)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-x86_64-cpu
+          path: |
+            dist/loominfer-*-linux-x86_64-cpu.tar.gz
+            dist/SHA256SUMS.txt
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [package-macos-arm64, package-linux-x86_64-cuda12, package-linux-x86_64-cpu]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Merge SHA256SUMS.txt
+        run: |
+          mkdir -p release_assets
+          cp artifacts/dist-*/*.tar.gz release_assets/
+          (cd release_assets && LC_ALL=C sha256sum loominfer-*.tar.gz | LC_ALL=C sort -k2,2 > SHA256SUMS.txt)
+          cat release_assets/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release_assets/loominfer-*.tar.gz
+            release_assets/SHA256SUMS.txt

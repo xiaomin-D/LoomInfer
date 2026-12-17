@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1050" width="1600" height="1050" role="img" aria-labelledby="title desc">
+<title id="title">From request to committed tokens</title><desc id="desc">The API tokenizes a request and the scheduler forms a step. The runtime executes native kernels and verifies speculative candidates when enabled. Only committed results are published to the stream. Batch completion is tracked per sequence.</desc>
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#6ee7b7"/></marker></defs>
+<rect x="1" y="1" width="1598" height="1048" rx="24" fill="#080c12" stroke="#29384a" stroke-width="2"/>
+<text x="64" y="62" font-family="SFMono-Regular,Menlo,monospace" font-size="19" font-weight="600" text-anchor="start" fill="#6ee7b7">LOOMINFER / SYSTEM GUIDE</text>
+<text x="64" y="128" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="48" font-weight="650" text-anchor="start" fill="#f1f5f9">From request to committed tokens</text>
+<text x="64" y="173" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="24" font-weight="400" text-anchor="start" fill="#a8b8cb">A step crosses the C ABI once; completion is tracked per sequence.</text>
+<rect x="64" y="234" width="448" height="142" rx="20" fill="#111c29" stroke="#29384a" stroke-width="2"/>
+<text x="88" y="269" font-family="SFMono-Regular,Menlo,monospace" font-size="19" font-weight="600" text-anchor="start" fill="#6ee7b7">01 / SERVER</text>
+<text x="88" y="312" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="29" font-weight="600" text-anchor="start" fill="#f1f5f9">Accept + tokenize</text>
+<text x="88" y="350" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="22" font-weight="400" text-anchor="start" fill="#a8b8cb">HTTP request → token sequence</text>
+<rect x="576" y="234" width="448" height="142" rx="20" fill="#111c29" stroke="#29384a" stroke-width="2"/>
+<text x="600" y="269" font-family="SFMono-Regular,Menlo,monospace" font-size="19" font-weight="600" text-anchor="start" fill="#6ee7b7">02 / SERVER</text>
+<text x="600" y="312" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="29" font-weight="600" text-anchor="start" fill="#f1f5f9">Schedule a step</text>
+<text x="600" y="350" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="22" font-weight="400" text-anchor="start" fill="#a8b8cb">Prefill slices + decode work</text>
+<rect x="1088" y="234" width="448" height="142" rx="20" fill="#111c29" stroke="#29384a" stroke-width="2"/>
+<text x="1112" y="269" font-family="SFMono-Regular,Menlo,monospace" font-size="19" font-weight="600" text-anchor="start" fill="#6ee7b7">03 / FFI</text>
+<text x="1112" y="312" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="29" font-weight="600" text-anchor="start" fill="#f1f5f9">Cross the C11 ABI</text>
+<text x="1112" y="350" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="22" font-weight="400" text-anchor="start" fill="#a8b8cb">Validated batch descriptors</text>
+<path d="M515 306 L565 306" stroke="#6ee7b7" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+<path d="M1027 306 L1077 306" stroke="#6ee7b7" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+<path d="M1312 379 L1312 465" stroke="#6ee7b7" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+<rect x="1088" y="478" width="448" height="142" rx="20" fill="#111c29" stroke="#29384a" stroke-width="2"/>
+<text x="1112" y="513" font-family="SFMono-Regular,Menlo,monospace" font-size="19" font-weight="600" text-anchor="start" fill="#7dd3fc">04 / RUNTIME</text>
+<text x="1112" y="556" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="29" font-weight="600" text-anchor="start" fill="#f1f5f9">Execute model work</text>
+<text x="1112" y="594" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="22" font-weight="400" text-anchor="start" fill="#a8b8cb">Shared C++ → device / CPU ABI</text>
+<rect x="576" y="478" width="448" height="142" rx="20" fill="#111c29" stroke="#29384a" stroke-width="2"/>
+<text x="600" y="513" font-family="SFMono-Regular,Menlo,monospace" font-size="19" font-weight="600" text-anchor="start" fill="#7dd3fc">05 / RUNTIME</text>
+<text x="600" y="556" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="29" font-weight="600" text-anchor="start" fill="#f1f5f9">Verify candidates</text>
+<text x="600" y="594" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="22" font-weight="400" text-anchor="start" fill="#a8b8cb">Speculative path when enabled</text>
+<rect x="64" y="478" width="448" height="142" rx="20" fill="#111c29" stroke="#29384a" stroke-width="2"/>
+<text x="88" y="513" font-family="SFMono-Regular,Menlo,monospace" font-size="19" font-weight="600" text-anchor="start" fill="#7dd3fc">06 / RUNTIME</text>
+<text x="88" y="556" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="29" font-weight="600" text-anchor="start" fill="#f1f5f9">Commit sequence state</text>
+<text x="88" y="594" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="22" font-weight="400" text-anchor="start" fill="#a8b8cb">Publish that sequence’s count</text>
+<path d="M1083 550 L1038 550" stroke="#6ee7b7" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+<path d="M571 550 L526 550" stroke="#6ee7b7" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+<path d="M288 623 L288 709" stroke="#6ee7b7" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+<rect x="64" y="722" width="448" height="145" rx="20" fill="#0c241f" stroke="#245445" stroke-width="2"/>
+<text x="88" y="758" font-family="SFMono-Regular,Menlo,monospace" font-size="19" font-weight="600" text-anchor="start" fill="#6ee7b7">07 / SERVER</text>
+<text x="88" y="801" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="29" font-weight="600" text-anchor="start" fill="#f1f5f9">Decode + stream</text>
+<text x="88" y="838" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="22" font-weight="400" text-anchor="start" fill="#a8b8cb">Committed output → HTTP / SSE</text>
+<rect x="576" y="722" width="960" height="145" rx="20" fill="#111c29" stroke="#29384a" stroke-width="2"/>
+<text x="602" y="764" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="24" font-weight="600" text-anchor="start" fill="#7dd3fc">Speculative execution</text>
+<text x="602" y="803" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="23" font-weight="400" text-anchor="start" fill="#a8b8cb">Target verification determines the accepted prefix.</text>
+<text x="602" y="841" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="23" font-weight="400" text-anchor="start" fill="#a8b8cb">Rejected draft state is rolled back before results are published.</text>
+<rect x="64" y="910" width="1472" height="81" rx="14" fill="#161d28" stroke="#29384a" stroke-width="2"/>
+<text x="88" y="944" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="24" font-weight="600" text-anchor="start" fill="#f1f5f9">Failure handling is per sequence.</text>
+<text x="88" y="977" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="23" font-weight="400" text-anchor="start" fill="#a8b8cb">Keep completed results; do not replay them. Abort poisoned sequences.</text>
+</svg>
