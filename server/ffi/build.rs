@@ -29,7 +29,7 @@ fn resolve_engine_lib_dir(manifest_dir: &Path) -> PathBuf {
 }
 
 fn main() {
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let abi_header = manifest_dir.join("../../runtime/include/loom.h");
     let abi_header = abi_header.canonicalize().unwrap_or(abi_header);
 
@@ -37,10 +37,6 @@ fn main() {
     println!("cargo:rerun-if-env-changed=LOOM_BUILD_DIR");
     println!("cargo:rerun-if-env-changed=LOOM_RELEASE_RPATH");
     println!("cargo:rerun-if-changed={}", abi_header.display());
-
-    if env::var("CARGO_FEATURE_MOCK").is_ok() {
-        return;
-    }
 
     let lib_dir = resolve_engine_lib_dir(&manifest_dir);
     let release_rpath_mode = env::var("LOOM_RELEASE_RPATH")
@@ -51,22 +47,21 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
     println!("cargo:rustc-link-lib=dylib=loom_runner");
 
-    // Embed RPATH on Unix so libloom_runner.{so,dylib} resolves cleanly without LD_LIBRARY_PATH.
-    // When LOOM_RELEASE_RPATH is set ("cpu" or "cuda"/"1"), emit strictly relocatable paths with zero build-tree paths.
+    // Compute Unix RPATH args once and export them to dependent binaries (e.g. loom-server)
+    // via `DEP_LOOM_RUNNER_RPATH_ARGS` so build-script logic lives in a single place.
+    let mut rpath_args: Vec<String> = Vec::new();
     if cfg!(target_os = "linux") {
         if let Some(mode) = release_rpath_mode.as_deref() {
             if mode == "cpu" {
-                println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../lib");
+                rpath_args.push("-Wl,-rpath,$ORIGIN/../lib".to_string());
             } else {
-                println!(
-                    "cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../lib:/usr/local/cuda/lib64:/usr/local/cuda/targets/x86_64-linux/lib:/usr/local/cuda-12.9/lib64:/usr/local/cuda-12.8/lib64:/usr/lib/wsl/lib"
+                rpath_args.push(
+                    "-Wl,-rpath,$ORIGIN/../lib:/usr/local/cuda/lib64:/usr/local/cuda/targets/x86_64-linux/lib:/usr/local/cuda-12.9/lib64:/usr/local/cuda-12.8/lib64:/usr/lib/wsl/lib"
+                        .to_string(),
                 );
             }
         } else {
-            println!(
-                "cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../lib:{}",
-                lib_dir.display()
-            );
+            rpath_args.push(format!("-Wl,-rpath,$ORIGIN/../lib:{}", lib_dir.display()));
             for extra in [
                 "/usr/local/cuda/lib64",
                 "/usr/local/cuda/targets/x86_64-linux/lib",
@@ -75,15 +70,20 @@ fn main() {
                 "/usr/lib/wsl/lib",
             ] {
                 if Path::new(extra).exists() {
-                    println!("cargo:rustc-link-arg=-Wl,-rpath,{extra}");
+                    rpath_args.push(format!("-Wl,-rpath,{extra}"));
                 }
             }
         }
     } else if cfg!(target_os = "macos") {
         if release_rpath_mode.is_some() {
-            println!("cargo:rustc-link-arg=-Wl,-rpath,@loader_path/../lib");
+            rpath_args.push("-Wl,-rpath,@loader_path/../lib".to_string());
         } else {
-            println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib_dir.display());
+            rpath_args.push(format!("-Wl,-rpath,{}", lib_dir.display()));
         }
     }
+
+    for arg in &rpath_args {
+        println!("cargo:rustc-link-arg={arg}");
+    }
+    println!("cargo:rpath_args={}", rpath_args.join("\x1f"));
 }

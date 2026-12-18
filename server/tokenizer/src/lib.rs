@@ -1,51 +1,28 @@
-//! Pure-Rust Hugging Face ByteLevel BPE Tokenizer + `Hy4ChatTemplate` +
-//! Engram N-gram multi-head hash precomputation + Prefix Block Hash.
+//! Hugging Face ByteLevel BPE Tokenizer, chat dialects, streaming parser,
+//! Engram N-gram multi-head hash precomputation, and JSON-Schema constrained decoding.
 
 pub mod bpe;
-pub mod chat_template;
 pub mod dialects;
-pub mod json;
 pub mod structured;
 
-pub use bpe::{AddedToken, StreamingDecoder, Tokenizer, TokenizerError};
+pub use bpe::{AddedToken, PreTokenizerKind, StreamingDecoder, Tokenizer, TokenizerError};
 pub use dialects::{
-    dialect_for_model, ChatDialect, ChatMessage, ChatRole, ChatTemplateOptions,
-    DeepSeekV41ChatTemplate, Hy4ChatTemplate, Qwen4ChatTemplate, ReasoningEffort, ToolCall,
-    ARG_KEY_BEGIN_TOKEN, ARG_KEY_END_TOKEN, ARG_VALUE_BEGIN_TOKEN, ARG_VALUE_END_TOKEN,
-    DSV41_ASSISTANT_TOKEN, DSV41_BOS_TOKEN, DSV41_DSML_CALLS_BEGIN, DSV41_DSML_CALLS_END,
+    dialect_for_kind, dialect_for_model, next_tool_call_id, qualify_tool_name, ChatDelta,
+    ChatDialect, ChatMessage, ChatRole, ChatStreamParser, ChatTemplateOptions,
+    DeepSeekV41ChatTemplate, DialectKind, Hy4ChatTemplate, Qwen4ChatTemplate, ReasoningEffort,
+    ToolCall, ToolDefinition, ToolKind, ToolNamespace, ALL_THINK_CLOSE_TAGS, ARG_KEY_BEGIN_TOKEN,
+    ARG_KEY_END_TOKEN, ARG_VALUE_BEGIN_TOKEN, ARG_VALUE_END_TOKEN, DSV41_ASSISTANT_TOKEN,
+    DSV41_BOS_TOKEN, DSV41_DSML_CALLS_BEGIN, DSV41_DSML_CALLS_DELIM, DSV41_DSML_CALLS_END,
     DSV41_DSML_INVOKE_BEGIN, DSV41_DSML_INVOKE_END, DSV41_DSML_PARAM_BEGIN, DSV41_DSML_PARAM_END,
     DSV41_EOS_TOKEN, DSV41_SYSTEM_TOKEN, DSV41_THINK_BEGIN_TOKEN, DSV41_THINK_END_TOKEN,
     DSV41_USER_TOKEN, QWEN_TOOL_CALL_BEGIN_TOKEN, QWEN_TOOL_CALL_END_TOKEN, THINK_BEGIN_TOKEN,
-    THINK_END_TOKEN, TOOL_CALLS_BEGIN_TOKEN, TOOL_CALLS_END_TOKEN, TOOL_CALL_BEGIN_TOKEN,
-    TOOL_CALL_END_TOKEN,
+    THINK_END_TOKEN, THOUGHT_BEGIN_TOKEN, THOUGHT_END_TOKEN, TOOL_CALLS_BEGIN_TOKEN,
+    TOOL_CALLS_END_TOKEN, TOOL_CALL_BEGIN_TOKEN, TOOL_CALL_END_TOKEN,
 };
+pub use loom_common::{compute_prefix_block_hashes, mix64};
 pub use structured::{
     CompiledSchema, JsonConstrainedDecoder, ResponseFormat, SchemaVocabIndex, StructuredError,
 };
-
-/// SplitMix64 mixer for deterministic block prefix hashing and Engram multi-head hash precompute.
-#[inline]
-pub fn mix64(mut x: u64) -> u64 {
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
-    x ^ (x >> 31)
-}
-
-/// Compute chained block-level rolling prefix hashes for Host Pinned KV reuse.
-pub fn compute_prefix_block_hashes(tokens: &[i32], block_size: usize) -> Vec<u64> {
-    if block_size == 0 {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    let mut state: u64 = 0x9e3779b97f4a7c15;
-    for chunk in tokens.chunks_exact(block_size) {
-        for &tok in chunk {
-            state = mix64(state ^ (tok as u64));
-        }
-        out.push(state);
-    }
-    out
-}
 
 /// Precompute multi-head suffix 2-gram / 3-gram hash slots when `capabilities.has_engram == true`.
 pub fn precompute_engram_hashes(norm_tokens: &[i32], num_heads: usize) -> Vec<u64> {
@@ -78,7 +55,11 @@ mod tests {
         let mut vocab_entries = Vec::new();
         for (b, &ch) in b2u.iter().enumerate() {
             let ch_str = ch.to_string();
-            vocab_entries.push(format!("{}: {}", json::json_escape(&ch_str), b));
+            vocab_entries.push(format!(
+                "{}: {}",
+                serde_json::to_string(&ch_str).unwrap(),
+                b
+            ));
         }
         // Add merged tokens: "he" (256), "ll" (257), "o" (111), "hell" (258), "hello" (259)
         vocab_entries.push(r#""he": 256"#.to_string());
@@ -171,31 +152,18 @@ mod tests {
         ));
     }
 
-    fn find_optional_model_dir(env_var: &str, folder: &str) -> Option<PathBuf> {
-        if let Ok(p) = std::env::var(env_var) {
-            let pb = PathBuf::from(p);
-            if pb.is_dir() {
-                return Some(pb);
-            }
-        }
-        if let Ok(home) = std::env::var("HOME") {
-            let pb = PathBuf::from(home).join("models").join(folder);
-            if pb.is_dir() {
-                return Some(pb);
-            }
-        }
-        None
-    }
-
     #[test]
+    #[ignore = "requires LOOM_TEST_HY4_DIR pointing to real Hy4 model weights"]
     fn real_hy4_tokenizer_parity_when_model_present() {
-        let Some(model_dir) = find_optional_model_dir("LOOM_TEST_HY4_DIR", "Hy4-flash-NVFP4")
-        else {
-            return;
-        };
-        if !model_dir.join("tokenizer.json").exists() {
-            return;
-        }
+        let model_dir = PathBuf::from(
+            std::env::var("LOOM_TEST_HY4_DIR")
+                .expect("LOOM_TEST_HY4_DIR must be set when running ignored parity test"),
+        );
+        assert!(
+            model_dir.join("tokenizer.json").exists(),
+            "tokenizer.json missing under {}",
+            model_dir.display()
+        );
         let tok = Tokenizer::from_model_dir(&model_dir).expect("load Hy4 tokenizer.json");
         assert_eq!(tok.bos_token_id(), Some(120_000));
         assert_eq!(tok.eos_token_id(), Some(120_025));
@@ -316,18 +284,21 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires LOOM_TEST_QWEN4_DIR pointing to real Qwen4 model weights"]
     fn real_qwen4_tokenizer_roundtrip_when_model_present() {
-        let Some(model_dir) = find_optional_model_dir("LOOM_TEST_QWEN4_DIR", "Qwen4-35B-A3B-NVFP4")
-        else {
-            return;
-        };
-        if !model_dir
-            .join("tokenizer-compat")
-            .join("tokenizer.json")
-            .exists()
-        {
-            return;
-        }
+        let model_dir = PathBuf::from(
+            std::env::var("LOOM_TEST_QWEN4_DIR")
+                .expect("LOOM_TEST_QWEN4_DIR must be set when running ignored parity test"),
+        );
+        assert!(
+            model_dir
+                .join("tokenizer-compat")
+                .join("tokenizer.json")
+                .exists()
+                || model_dir.join("tokenizer.json").exists(),
+            "tokenizer.json missing under {}",
+            model_dir.display()
+        );
         let tok = Tokenizer::from_model_dir(&model_dir).expect("load Qwen4 tokenizer.json");
         assert!(tok.is_qwen_chatml());
         assert_eq!(tok.eos_token_id(), Some(248_046));
@@ -393,13 +364,14 @@ mod tests {
             "<｜begin▁of▁sentence｜><｜User｜>Hello<｜Assistant｜></think>"
         );
 
-        // 4. Multi-turn with tools + DSML tool_calls + <tool_result>
-        let tools_json = r#"[{"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"}}}}}]"#;
-        let tools = json::parse_json(tools_json)
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .to_vec();
+        // Multi-turn with tools + DSML tool_calls + <tool_result>
+        let read_params: serde_json::Value = serde_json::from_str(
+            r#"{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"}}}"#,
+        )
+        .unwrap();
+        let tools = vec![ToolDefinition::function("read", None, read_params)];
+        let args_map: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(r#"{"path":"README.md","limit":10}"#).unwrap();
         let multi = vec![
             ChatMessage::user("Read README"),
             ChatMessage {
@@ -409,7 +381,7 @@ mod tests {
                 tool_calls: vec![ToolCall {
                     id: "c1".to_string(),
                     name: "read".to_string(),
-                    arguments: r#"{"path":"README.md","limit":10}"#.to_string(),
+                    arguments: args_map,
                 }],
                 tool_call_id: None,
             },
@@ -495,12 +467,12 @@ mod tests {
                     ToolCall {
                         id: "c1".to_string(),
                         name: "lookup".to_string(),
-                        arguments: r#"{"query":"alpha"}"#.to_string(),
+                        arguments: serde_json::from_str(r#"{"query":"alpha"}"#).unwrap(),
                     },
                     ToolCall {
                         id: "c2".to_string(),
                         name: "calc".to_string(),
-                        arguments: r#"{"expr":"2+2","strict":true}"#.to_string(),
+                        arguments: serde_json::from_str(r#"{"expr":"2+2","strict":true}"#).unwrap(),
                     },
                 ],
                 tool_call_id: None,
@@ -549,13 +521,17 @@ mod tests {
         );
         assert!(next_prompt.ends_with("q3<｜Assistant｜><think>"));
 
-        // 3. Double-encoded dict tool args unwrap cleanly; tool namespaces qualify schema name & description
-        let ns_tools_json = r#"[{"type":"function","namespace":{"name":"search","description":"Search tools."},"function":{"name":"lookup","description":"Look up a value","parameters":{"type":"object"}}}]"#;
-        let ns_tools = json::parse_json(ns_tools_json)
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .to_vec();
+        // Tool namespaces qualify schema name & description cleanly
+        let mut ns_tool = ToolDefinition::function(
+            "lookup",
+            Some("Look up a value".to_string()),
+            serde_json::from_str(r#"{"type":"object"}"#).unwrap(),
+        );
+        ns_tool.namespace = Some(ToolNamespace {
+            name: "search".to_string(),
+            description: Some("Search tools.".to_string()),
+        });
+        let ns_tools = vec![ns_tool];
         let ns_msgs = vec![
             ChatMessage::user("find"),
             ChatMessage {
@@ -565,7 +541,7 @@ mod tests {
                 tool_calls: vec![ToolCall {
                     id: "c9".to_string(),
                     name: "search::lookup".to_string(),
-                    arguments: r#""{\"q\":\"hello\",\"n\":3}""#.to_string(),
+                    arguments: serde_json::from_str(r#"{"q":"hello","n":3}"#).unwrap(),
                 }],
                 tool_call_id: None,
             },
@@ -583,14 +559,17 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires LOOM_TEST_DSV41_DIR pointing to real DeepSeek-V4.1 model weights"]
     fn real_deepseek_v41_tokenizer_roundtrip_when_model_present() {
-        let Some(model_dir) = find_optional_model_dir("LOOM_TEST_DSV41_DIR", "DeepSeek-V4.1-Flash")
-        else {
-            return;
-        };
-        if !model_dir.join("tokenizer.json").exists() {
-            return;
-        }
+        let model_dir = PathBuf::from(
+            std::env::var("LOOM_TEST_DSV41_DIR")
+                .expect("LOOM_TEST_DSV41_DIR must be set when running ignored parity test"),
+        );
+        assert!(
+            model_dir.join("tokenizer.json").exists(),
+            "tokenizer.json missing under {}",
+            model_dir.display()
+        );
         let tok = Tokenizer::from_model_dir(&model_dir).expect("load DeepSeek-V4.1 tokenizer.json");
         assert!(tok.is_deepseek_v41());
         assert!(!tok.is_qwen_chatml());

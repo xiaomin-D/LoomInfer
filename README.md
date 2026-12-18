@@ -124,7 +124,7 @@ OPENAI_BASE_URL=http://127.0.0.1:8080/v1 OPENAI_API_KEY=loom pi
 
 ## Build from Source
 
-Requires CMake 3.24+, Ninja, C++20, Rust 1.82+ (for Linux CUDA builds, also CUDA 12.8+ and CUTLASS `v4.0.0` at `kernels/third_party/cutlass`). Helper test and smoke scripts additionally require `python3`.
+Requires CMake 3.24+, Ninja, C++20, Rust 1.85+ (for Linux CUDA builds, also CUDA 12.8+ and CUTLASS `v4.0.0` at `kernels/third_party/cutlass`). Helper test and smoke scripts additionally require `python3`.
 
 ```bash
 make doctor && make build && make serve-dummy

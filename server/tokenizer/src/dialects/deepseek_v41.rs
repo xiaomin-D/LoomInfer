@@ -1,7 +1,11 @@
 //! `DeepSeekV41ChatTemplate` matching official `deepseek-ai/DeepSeek-V4.1-Flash` `chat_template.jinja`.
 
-use crate::dialects::{ChatDialect, ChatMessage, ChatRole, ChatTemplateOptions, ToolCall};
-use crate::json::{parse_json, push_json_value, JsonValue};
+use crate::dialects::dialect::{push_py_json, to_py_json_string, ToolSchemaStyle};
+use crate::dialects::{
+    ChatDialect, ChatMessage, ChatRole, ChatTemplateOptions, DialectKind, ToolCall, ToolDefinition,
+    THOUGHT_BEGIN_TOKEN, THOUGHT_END_TOKEN,
+};
+use serde_json::Value;
 
 pub const DSV41_BOS_TOKEN: &str = "<｜begin▁of▁sentence｜>";
 pub const DSV41_EOS_TOKEN: &str = "<｜end▁of▁sentence｜>";
@@ -17,87 +21,19 @@ pub const DSV41_DSML_INVOKE_END: &str = "</｜DSML｜ invoke>";
 pub const DSV41_DSML_PARAM_BEGIN: &str = "<｜DSML｜ parameter";
 pub const DSV41_DSML_PARAM_END: &str = "</｜DSML｜ parameter>";
 
-fn qualify_dsv41_tool_name(name: &str, ns_name: Option<&str>) -> String {
-    let Some(ns) = ns_name else {
-        return name.to_string();
-    };
-    if let Some((prefix, bare)) = name.split_once("::") {
-        if prefix == ns {
-            return format!("{ns}::{bare}");
-        }
-        return name.to_string();
-    }
-    format!("{ns}::{name}")
+const DSV41_PRESERVED_TOKENS: &[&str] = &[
+    DSV41_THINK_BEGIN_TOKEN,
+    DSV41_THINK_END_TOKEN,
+    THOUGHT_BEGIN_TOKEN,
+    THOUGHT_END_TOKEN,
+];
+
+fn push_dsv41_tool_schema(out: &mut String, tool: &ToolDefinition) {
+    let schema = tool.inner_schema_value(ToolSchemaStyle::DeepSeekQualified);
+    push_py_json(out, &schema);
 }
 
-fn push_dsv41_tool_schema(out: &mut String, tool: &JsonValue) {
-    let inner = tool.get("function").unwrap_or(tool);
-    let ns_val = tool
-        .get("namespace")
-        .filter(|v| !matches!(v, JsonValue::Null))
-        .or_else(|| {
-            inner
-                .get("namespace")
-                .filter(|v| !matches!(v, JsonValue::Null))
-        });
-
-    let Some(ns) = ns_val else {
-        push_json_value(out, inner);
-        return;
-    };
-    let Some(entries) = inner.as_object() else {
-        push_json_value(out, inner);
-        return;
-    };
-
-    let ns_name = ns
-        .as_str()
-        .or_else(|| ns.get("name").and_then(JsonValue::as_str));
-    let ns_desc = ns
-        .as_object()
-        .and_then(|_| ns.get("description").and_then(JsonValue::as_str))
-        .filter(|d| !d.is_empty());
-
-    let mut rebuilt: Vec<(String, JsonValue)> = Vec::with_capacity(entries.len() + 1);
-    let mut saw_desc = false;
-    for (k, v) in entries {
-        if k == "namespace" {
-            continue;
-        }
-        if k == "name" {
-            if let Some(raw_name) = v.as_str() {
-                rebuilt.push((
-                    k.clone(),
-                    JsonValue::String(qualify_dsv41_tool_name(raw_name, ns_name)),
-                ));
-                continue;
-            }
-        }
-        if k == "description" {
-            if let Some(prefix_desc) = ns_desc {
-                let existing = v.as_str().unwrap_or("");
-                rebuilt.push((
-                    k.clone(),
-                    JsonValue::String(format!("{prefix_desc}\n{existing}")),
-                ));
-                saw_desc = true;
-                continue;
-            }
-        }
-        rebuilt.push((k.clone(), v.clone()));
-    }
-    if let Some(prefix_desc) = ns_desc {
-        if !saw_desc {
-            rebuilt.push((
-                "description".to_string(),
-                JsonValue::String(format!("{prefix_desc}\n")),
-            ));
-        }
-    }
-    push_json_value(out, &JsonValue::Object(rebuilt));
-}
-
-fn push_dsv41_tools_prompt(out: &mut String, tools: &[JsonValue]) {
+fn push_dsv41_tools_prompt(out: &mut String, tools: &[ToolDefinition]) {
     out.push_str("## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n");
     for (idx, tool) in tools.iter().enumerate() {
         if idx > 0 {
@@ -108,10 +44,10 @@ fn push_dsv41_tools_prompt(out: &mut String, tools: &[JsonValue]) {
     out.push_str("\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n");
 }
 
-fn push_dsv41_param(out: &mut String, key: &str, val: &JsonValue) {
+fn push_dsv41_param(out: &mut String, key: &str, val: &Value) {
     let (is_str, rendered) = match val {
-        JsonValue::String(s) => (true, s.clone()),
-        other => (false, other.to_json_string()),
+        Value::String(s) => (true, s.clone()),
+        other => (false, to_py_json_string(other)),
     };
     out.push_str(DSV41_DSML_PARAM_BEGIN);
     out.push_str(" name=\"");
@@ -135,32 +71,11 @@ fn push_dsv41_assistant_tool_calls(out: &mut String, tool_calls: &[ToolCall]) {
         out.push_str(" name=\"");
         out.push_str(&tc.name);
         out.push_str("\">\n");
-        let trimmed = tc.arguments.trim();
-        if !trimmed.is_empty() {
-            // Unwrap JSON string (tolerating up to double-encoded OpenAI argument strings)
-            // and fall back to {"arguments": value} for non-object values per encoding.py.
-            let mut parsed = parse_json(trimmed).ok();
-            if let Some(JsonValue::String(inner)) = parsed.as_ref() {
-                if let Ok(unwrapped) = parse_json(inner.trim()) {
-                    parsed = Some(unwrapped);
-                }
+        for (pidx, (k, v)) in tc.arguments.iter().enumerate() {
+            if pidx > 0 {
+                out.push('\n');
             }
-            match parsed {
-                Some(JsonValue::Object(entries)) => {
-                    for (pidx, (k, v)) in entries.iter().enumerate() {
-                        if pidx > 0 {
-                            out.push('\n');
-                        }
-                        push_dsv41_param(out, k, v);
-                    }
-                }
-                Some(other) => {
-                    push_dsv41_param(out, "arguments", &other);
-                }
-                None => {
-                    push_dsv41_param(out, "arguments", &JsonValue::String(tc.arguments.clone()));
-                }
-            }
+            push_dsv41_param(out, k, v);
         }
         out.push('\n');
         out.push_str(DSV41_DSML_INVOKE_END);
@@ -202,7 +117,7 @@ impl DeepSeekV41ChatTemplate {
 
     pub fn format_with_tools(
         messages: &[ChatMessage],
-        tools: &[JsonValue],
+        tools: &[ToolDefinition],
         opts: &ChatTemplateOptions,
     ) -> String {
         let mut norm: Vec<Dsv41NormMsg> = Vec::with_capacity(messages.len() + 1);
@@ -289,7 +204,7 @@ impl DeepSeekV41ChatTemplate {
                                 let order = prev_tc_ids
                                     .iter()
                                     .position(|id| !id.is_empty() && id == tool_use_id)
-                                    .unwrap_or(0);
+                                    .unwrap_or(usize::MAX);
                                 tr_items.push((order, tool_use_id.clone(), content.clone()));
                             }
                         }
@@ -306,6 +221,10 @@ impl DeepSeekV41ChatTemplate {
                             }
                         }
                     }
+                    prev_tc_ids.clear();
+                }
+                Dsv41NormMsg::User { .. } => {
+                    prev_tc_ids.clear();
                 }
                 _ => {}
             }
@@ -416,6 +335,10 @@ impl DeepSeekV41ChatTemplate {
 }
 
 impl ChatDialect for DeepSeekV41ChatTemplate {
+    fn kind(&self) -> DialectKind {
+        DialectKind::DeepSeekV41
+    }
+
     fn name(&self) -> &'static str {
         "deepseek_v41"
     }
@@ -424,10 +347,18 @@ impl ChatDialect for DeepSeekV41ChatTemplate {
         (DSV41_THINK_BEGIN_TOKEN, DSV41_THINK_END_TOKEN)
     }
 
+    fn preserved_markup_tokens(&self) -> &'static [&'static str] {
+        DSV41_PRESERVED_TOKENS
+    }
+
+    fn is_preserved_markup_token(&self, token: &str) -> bool {
+        DSV41_PRESERVED_TOKENS.contains(&token) || token.contains("DSML")
+    }
+
     fn format_with_tools(
         &self,
         messages: &[ChatMessage],
-        tools: &[JsonValue],
+        tools: &[ToolDefinition],
         opts: &ChatTemplateOptions,
     ) -> String {
         Self::format_with_tools(messages, tools, opts)

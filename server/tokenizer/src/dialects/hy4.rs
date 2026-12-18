@@ -1,9 +1,11 @@
 //! `Hy4ChatTemplate` matching `Hy4-Flash-NVFP4/chat_template.jinja`.
 
+use crate::dialects::dialect::{push_py_json, ToolSchemaStyle};
 use crate::dialects::{
-    ChatDialect, ChatMessage, ChatRole, ChatTemplateOptions, ReasoningEffort, ToolCall,
+    ChatDialect, ChatMessage, ChatRole, ChatTemplateOptions, DialectKind, ReasoningEffort,
+    ToolCall, ToolDefinition, THOUGHT_BEGIN_TOKEN, THOUGHT_END_TOKEN,
 };
-use crate::json::{parse_json, push_json_escaped, push_json_value, JsonValue};
+use serde_json::Value;
 
 pub const HY_START_TOKEN: &str = "<｜hy_start:opensource｜>";
 pub const HY_MIDDLE_TOKEN: &str = "<｜hy_middle:opensource｜>";
@@ -22,38 +24,36 @@ pub const ARG_VALUE_END_TOKEN: &str = "</arg_value:opensource>";
 pub const TOOL_RESPONSE_BEGIN_TOKEN: &str = "<tool_response:opensource>";
 pub const TOOL_RESPONSE_END_TOKEN: &str = "</tool_response:opensource>";
 
-fn push_tool_to_json(out: &mut String, tool_obj: &JsonValue) {
-    let inner = tool_obj.get("function").unwrap_or(tool_obj);
-    let Some(entries) = inner.as_object() else {
-        push_json_value(out, inner);
-        return;
-    };
-    out.push('{');
-    let mut first = true;
-    for (k, v) in entries {
-        if k == "defer_loading" || k == "strict" {
-            continue;
-        }
-        if !first {
-            out.push_str(", ");
-        }
-        first = false;
-        push_json_escaped(out, k);
-        out.push_str(": ");
-        push_json_value(out, v);
-    }
-    out.push('}');
+const HY4_PRESERVED_TOKENS: &[&str] = &[
+    THINK_BEGIN_TOKEN,
+    THINK_END_TOKEN,
+    "<think>",
+    "</think>",
+    THOUGHT_BEGIN_TOKEN,
+    THOUGHT_END_TOKEN,
+    TOOL_CALLS_BEGIN_TOKEN,
+    TOOL_CALLS_END_TOKEN,
+    TOOL_CALL_BEGIN_TOKEN,
+    TOOL_CALL_END_TOKEN,
+    ARG_KEY_BEGIN_TOKEN,
+    ARG_KEY_END_TOKEN,
+    ARG_VALUE_BEGIN_TOKEN,
+    ARG_VALUE_END_TOKEN,
+];
+
+fn push_tool_to_json(out: &mut String, tool: &ToolDefinition) {
+    let schema = tool.inner_schema_value(ToolSchemaStyle::Hy4Minimal);
+    push_py_json(out, &schema);
 }
 
-fn push_tools_prompt(out: &mut String, tools: &[JsonValue]) {
+fn push_tools_prompt(out: &mut String, tools: &[ToolDefinition]) {
     out.push_str("# Tools\n\nYou may call one or more functions to assist with the user query.");
     out.push_str(
         "\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
     );
     let mut first = true;
     for tool in tools {
-        let inner = tool.get("function").unwrap_or(tool);
-        if inner.get("defer_loading").and_then(JsonValue::as_bool) == Some(true) {
+        if tool.defer_loading {
             continue;
         }
         if !first {
@@ -91,18 +91,16 @@ fn push_assistant_tool_calls(out: &mut String, tool_calls: &[ToolCall]) {
     for tc in tool_calls {
         out.push_str(TOOL_CALL_BEGIN_TOKEN);
         out.push_str(&tc.name);
-        if let Ok(JsonValue::Object(entries)) = parse_json(&tc.arguments) {
-            for (k, v) in entries {
-                out.push_str(ARG_KEY_BEGIN_TOKEN);
-                out.push_str(&k);
-                out.push_str(ARG_KEY_END_TOKEN);
-                out.push_str(ARG_VALUE_BEGIN_TOKEN);
-                match v {
-                    JsonValue::String(s) => out.push_str(&s),
-                    other => push_json_value(out, &other),
-                }
-                out.push_str(ARG_VALUE_END_TOKEN);
+        for (k, v) in &tc.arguments {
+            out.push_str(ARG_KEY_BEGIN_TOKEN);
+            out.push_str(k);
+            out.push_str(ARG_KEY_END_TOKEN);
+            out.push_str(ARG_VALUE_BEGIN_TOKEN);
+            match v {
+                Value::String(s) => out.push_str(s),
+                other => push_py_json(out, other),
             }
+            out.push_str(ARG_VALUE_END_TOKEN);
         }
         out.push_str(TOOL_CALL_END_TOKEN);
     }
@@ -119,7 +117,7 @@ impl Hy4ChatTemplate {
 
     pub fn format_with_tools(
         messages: &[ChatMessage],
-        tools: &[JsonValue],
+        tools: &[ToolDefinition],
         opts: &ChatTemplateOptions,
     ) -> String {
         let mut out = String::new();
@@ -288,6 +286,10 @@ impl Hy4ChatTemplate {
 }
 
 impl ChatDialect for Hy4ChatTemplate {
+    fn kind(&self) -> DialectKind {
+        DialectKind::Hy4
+    }
+
     fn name(&self) -> &'static str {
         "hy4"
     }
@@ -296,10 +298,14 @@ impl ChatDialect for Hy4ChatTemplate {
         (THINK_BEGIN_TOKEN, THINK_END_TOKEN)
     }
 
+    fn preserved_markup_tokens(&self) -> &'static [&'static str] {
+        HY4_PRESERVED_TOKENS
+    }
+
     fn format_with_tools(
         &self,
         messages: &[ChatMessage],
-        tools: &[JsonValue],
+        tools: &[ToolDefinition],
         opts: &ChatTemplateOptions,
     ) -> String {
         Self::format_with_tools(messages, tools, opts)

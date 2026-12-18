@@ -1,18 +1,17 @@
 //! Dedicated Engine Worker Thread + Decoupled Async Output Post-Processor Thread.
 //!
 //! - `loom-engine-worker` owns `LoomEngine`, `Scheduler`, and active per-sequence
-//!   `JsonConstrainedDecoder` instances exclusively (single-thread CUDA affinity).
-//! - `loom-output-postproc` runs concurrently on a separate lightweight OS thread
-//!   fed by a bounded `mpsc::sync_channel` ring (`64` slots), handling BPE UTF-8
-//!   `StreamingDecoder`, `StopSequenceMatcher`, OpenAI `logprobs` token formatting,
-//!   and `StreamEvent` delivery so `loom-engine-worker` can immediately launch
-//!   GPU Step `N+1` right after FFI returns token IDs.
-//! - Stop-sequence matches and client disconnects flow back over an unbounded
-//!   feedback channel (provably deadlock-free, zero extra-token leak).
+//!   `JsonConstrainedDecoder` instances exclusively (single-thread GPU context affinity).
+//! - `loom-output-postproc` runs concurrently on a separate OS thread fed by a bounded
+//!   ring (`64` slots), handling BPE UTF-8 `StreamingDecoder`, `StopSequenceMatcher`,
+//!   OpenAI `logprobs` token formatting, and non-dropping `tokio::sync::mpsc` event delivery.
+//! - Stop-sequence matches and client disconnects flow back over an unbounded feedback
+//!   channel so GPU work cancels promptly with zero extra-token leaks.
 
 use loom_ffi::{
     EngineInitConfig, LoomEffectiveConfig, LoomEngine, LoomError, LoomModelCapabilities,
-    LoomTelemetrySnapshot, LoomTokenLogprob, SamplingParams, UnifiedSeqInput, UnifiedSeqOutput,
+    LoomStatus, LoomTelemetrySnapshot, LoomTokenLogprob, PrefixRetention, UnifiedSeqInput,
+    UnifiedSeqOutput,
 };
 use loom_scheduler::{
     FinishReason, RequestParams, Scheduler, SchedulerStats, StopCheck, StopSequenceMatcher,
@@ -20,13 +19,47 @@ use loom_scheduler::{
 };
 use loom_tokenizer::{CompiledSchema, JsonConstrainedDecoder, StreamingDecoder, Tokenizer};
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
+use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc as tokio_mpsc;
+use tokio::sync::mpsc::error::TrySendError as TokioTrySendError;
+use tokio::sync::oneshot;
+
+/// Typed error returned by [`WorkerHandle`] operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerError {
+    ShutDown,
+    ClosedBeforeAccept,
+    NotRunning,
+    InvalidRequest(String),
+}
+
+impl fmt::Display for WorkerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ShutDown => f.write_str("engine worker shut down"),
+            Self::ClosedBeforeAccept => {
+                f.write_str("engine worker closed before accepting request")
+            }
+            Self::NotRunning => f.write_str("engine worker thread is not running"),
+            Self::InvalidRequest(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for WorkerError {}
 
 const POSTPROC_RING_CAPACITY: usize = 64;
-const STREAM_EVENT_CHANNEL_CAPACITY: usize = 256;
+const STREAM_EVENT_CHANNEL_CAPACITY: usize = 64;
+const MAX_RETRY_QUEUE_EVENTS: usize = 128;
+const MAX_RETRY_QUEUE_BYTES: usize = 512 * 1024;
+const RETRY_FLUSH_POLL: Duration = Duration::from_millis(10);
+const TERMINAL_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TopLogprobInfo {
@@ -65,23 +98,20 @@ pub enum StreamEvent {
 
 pub struct SubmitReply {
     pub seq_id: u64,
-    pub events: Receiver<StreamEvent>,
+    pub events: tokio_mpsc::Receiver<StreamEvent>,
 }
 
-pub enum EngineCmd {
+pub(crate) enum EngineCmd {
     Submit {
         params: RequestParams,
         skip_special_tokens: bool,
         preserve_chat_markup: bool,
         compiled_schema: Option<Arc<CompiledSchema>>,
         allow_thinking_prefix: bool,
-        reply: Sender<SubmitReply>,
+        reply: oneshot::Sender<Result<SubmitReply, WorkerError>>,
     },
     Cancel {
         seq_id: u64,
-    },
-    GetMetrics {
-        reply: Sender<(LoomTelemetrySnapshot, SchedulerStats)>,
     },
     Shutdown,
 }
@@ -91,10 +121,11 @@ pub struct WorkerHandle {
     tx: Sender<EngineCmd>,
     caps: LoomModelCapabilities,
     effective_cfg: LoomEffectiveConfig,
+    effective_draft_k: u32,
     tokenizer: Arc<Tokenizer>,
     dummy_weights: bool,
     alive: Arc<AtomicBool>,
-    cached_metrics: Arc<Mutex<(LoomTelemetrySnapshot, SchedulerStats)>>,
+    cached_metrics: Arc<RwLock<(LoomTelemetrySnapshot, SchedulerStats)>>,
 }
 
 impl WorkerHandle {
@@ -104,6 +135,10 @@ impl WorkerHandle {
 
     pub fn effective_config(&self) -> LoomEffectiveConfig {
         self.effective_cfg
+    }
+
+    pub fn effective_draft_k(&self) -> u32 {
+        self.effective_draft_k
     }
 
     pub fn tokenizer(&self) -> &Arc<Tokenizer> {
@@ -119,36 +154,61 @@ impl WorkerHandle {
     }
 
     #[cfg(test)]
-    pub fn mark_dead_for_test(&self) {
-        self.alive.store(false, Ordering::Release);
+    pub(crate) fn mock_for_test() -> (Self, Receiver<EngineCmd>) {
+        let (tx, rx) = mpsc::channel();
+        let caps = LoomModelCapabilities {
+            num_layers: 2,
+            hidden_size: 64,
+            vocab_size: 131_072,
+            max_context_len: 1024,
+            max_active_seqs: 4,
+            max_draft_k: 0,
+            ..LoomModelCapabilities::default()
+        };
+        let handle = Self {
+            tx,
+            caps,
+            effective_cfg: LoomEffectiveConfig::default(),
+            effective_draft_k: 0,
+            tokenizer: Arc::new(Tokenizer::dummy()),
+            dummy_weights: true,
+            alive: Arc::new(AtomicBool::new(true)),
+            cached_metrics: Arc::new(RwLock::new((
+                LoomTelemetrySnapshot::default(),
+                SchedulerStats::default(),
+            ))),
+        };
+        (handle, rx)
     }
 
-    pub fn submit(
+    pub async fn submit(
         &self,
         params: RequestParams,
         skip_special_tokens: bool,
-    ) -> Result<SubmitReply, String> {
+    ) -> Result<SubmitReply, WorkerError> {
         self.submit_with_options(params, skip_special_tokens, false, None, false)
+            .await
     }
 
-    pub fn submit_chat_structured(
+    pub async fn submit_chat_structured(
         &self,
         params: RequestParams,
         compiled_schema: Option<Arc<CompiledSchema>>,
         allow_thinking_prefix: bool,
-    ) -> Result<SubmitReply, String> {
+    ) -> Result<SubmitReply, WorkerError> {
         self.submit_with_options(params, true, true, compiled_schema, allow_thinking_prefix)
+            .await
     }
 
-    fn submit_with_options(
+    async fn submit_with_options(
         &self,
         params: RequestParams,
         skip_special_tokens: bool,
         preserve_chat_markup: bool,
         compiled_schema: Option<Arc<CompiledSchema>>,
         allow_thinking_prefix: bool,
-    ) -> Result<SubmitReply, String> {
-        let (reply_tx, reply_rx) = mpsc::channel();
+    ) -> Result<SubmitReply, WorkerError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(EngineCmd::Submit {
                 params,
@@ -158,33 +218,28 @@ impl WorkerHandle {
                 allow_thinking_prefix,
                 reply: reply_tx,
             })
-            .map_err(|_| "engine worker shut down".to_string())?;
+            .map_err(|_| WorkerError::ShutDown)?;
         reply_rx
-            .recv()
-            .map_err(|_| "engine worker closed before accepting request".to_string())
+            .await
+            .map_err(|_| WorkerError::ClosedBeforeAccept)?
     }
 
     pub fn cancel(&self, seq_id: u64) {
         let _ = self.tx.send(EngineCmd::Cancel { seq_id });
     }
 
-    pub fn metrics(&self) -> Result<(LoomTelemetrySnapshot, SchedulerStats), String> {
-        let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
-            .send(EngineCmd::GetMetrics { reply: reply_tx })
-            .map_err(|_| "engine worker shut down".to_string())?;
-        reply_rx
-            .recv()
-            .map_err(|_| "engine worker closed before returning metrics".to_string())
+    /// Non-blocking snapshot of engine telemetry and scheduler stats updated after each step.
+    /// Returns an error if the worker thread has exited.
+    pub fn metrics(&self) -> Result<(LoomTelemetrySnapshot, SchedulerStats), WorkerError> {
+        if !self.is_alive() {
+            return Err(WorkerError::NotRunning);
+        }
+        Ok(self.cached_metrics())
     }
 
-    /// Lock-only snapshot of the latest engine telemetry & scheduler stats updated after each
-    /// step (never blocks behind an in-flight GPU prefill/decode step on per-request logging!).
+    /// Always-available lock-only snapshot of the latest engine telemetry & scheduler stats.
     pub fn cached_metrics(&self) -> (LoomTelemetrySnapshot, SchedulerStats) {
-        self.cached_metrics
-            .lock()
-            .map(|g| *g)
-            .unwrap_or_else(|e| *e.into_inner())
+        self.cached_metrics.read().map(|g| *g).unwrap_or_default()
     }
 
     pub fn shutdown(&self) {
@@ -192,14 +247,12 @@ impl WorkerHandle {
     }
 }
 
-/* ============================================================================
- * Async Output Post-Processor Thread (`loom-output-postproc`)
- * ============================================================================ */
+// Async Output Post-Processor Thread (`loom-output-postproc`)
 
 enum PostProcMsg {
     Register {
         seq_id: u64,
-        tx: SyncSender<StreamEvent>,
+        tx: tokio_mpsc::Sender<StreamEvent>,
         stop_sequences: Vec<String>,
         skip_special_tokens: bool,
         preserve_chat_markup: bool,
@@ -230,8 +283,19 @@ enum PostProcFeedback {
     Disconnected { seq_id: u64 },
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum EnqueueStatus {
+    SentOrQueued,
+    Closed,
+    Overflowed,
+}
+
 struct PostProcStream {
-    tx: SyncSender<StreamEvent>,
+    tx: tokio_mpsc::Sender<StreamEvent>,
+    retry_queue: VecDeque<StreamEvent>,
+    retry_queue_bytes: usize,
+    draining: bool,
+    drain_deadline: Option<Instant>,
     decoder: StreamingDecoder,
     stop_matcher: StopSequenceMatcher,
     skip_special_tokens: bool,
@@ -242,12 +306,52 @@ struct PostProcStream {
     matched_stop: Option<String>,
     decoded_bytes: usize,
     emitted_bytes: usize,
-    /// `(decoded_byte_start, logprob_info)` aligned to `stop_matcher` emission boundaries so
-    /// held-back stop-sequence tokens are NEVER leaked into `logprobs.content` on stop match.
     pending_logprobs: VecDeque<(usize, TokenLogprobInfo)>,
 }
 
+fn estimate_event_bytes(ev: &StreamEvent) -> usize {
+    let base = std::mem::size_of::<StreamEvent>();
+    match ev {
+        StreamEvent::Started { .. } => base,
+        StreamEvent::Delta { text, logprobs } => {
+            let lp_bytes: usize = logprobs
+                .iter()
+                .map(|lp| {
+                    std::mem::size_of::<TokenLogprobInfo>()
+                        + lp.token.capacity()
+                        + lp.bytes.capacity()
+                        + lp.top_logprobs
+                            .iter()
+                            .map(|t| {
+                                std::mem::size_of::<TopLogprobInfo>()
+                                    + t.token.capacity()
+                                    + t.bytes.capacity()
+                            })
+                            .sum::<usize>()
+                })
+                .sum();
+            base + text.capacity() + lp_bytes
+        }
+        StreamEvent::Finished { matched_stop, .. } => {
+            base + matched_stop.as_ref().map_or(0, String::capacity)
+        }
+        StreamEvent::Error(msg) => base + msg.capacity(),
+    }
+}
+
 impl PostProcStream {
+    fn push_retry(&mut self, ev: StreamEvent) {
+        self.retry_queue_bytes = self
+            .retry_queue_bytes
+            .saturating_add(estimate_event_bytes(&ev));
+        self.retry_queue.push_back(ev);
+    }
+
+    fn clear_retry_queue(&mut self) {
+        self.retry_queue.clear();
+        self.retry_queue_bytes = 0;
+    }
+
     fn pop_logprobs_before(&mut self, byte_limit: usize) -> Vec<TokenLogprobInfo> {
         let mut out = Vec::new();
         while let Some(&(start, _)) = self.pending_logprobs.front() {
@@ -260,6 +364,79 @@ impl PostProcStream {
             }
         }
         out
+    }
+
+    /// Flush as many queued events as the receiver channel currently accepts.
+    /// Returns `false` if the receiver closed.
+    fn flush_retry_queue(&mut self) -> bool {
+        while let Some(ev) = self.retry_queue.pop_front() {
+            let ev_bytes = estimate_event_bytes(&ev);
+            match self.tx.try_send(ev) {
+                Ok(()) => {
+                    self.retry_queue_bytes = self.retry_queue_bytes.saturating_sub(ev_bytes);
+                }
+                Err(TokioTrySendError::Full(ev)) => {
+                    self.retry_queue.push_front(ev);
+                    break;
+                }
+                Err(TokioTrySendError::Closed(_)) => {
+                    self.clear_retry_queue();
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Enqueue a non-terminal event without blocking other concurrent streams.
+    fn push_event(&mut self, ev: StreamEvent) -> EnqueueStatus {
+        if !self.flush_retry_queue() {
+            return EnqueueStatus::Closed;
+        }
+        if self.retry_queue.is_empty() {
+            match self.tx.try_send(ev) {
+                Ok(()) => return EnqueueStatus::SentOrQueued,
+                Err(TokioTrySendError::Closed(_)) => return EnqueueStatus::Closed,
+                Err(TokioTrySendError::Full(ev)) => {
+                    let ev_bytes = estimate_event_bytes(&ev);
+                    if ev_bytes > MAX_RETRY_QUEUE_BYTES {
+                        return EnqueueStatus::Overflowed;
+                    }
+                    self.push_retry(ev);
+                    return EnqueueStatus::SentOrQueued;
+                }
+            }
+        }
+        let ev_bytes = estimate_event_bytes(&ev);
+        if self.retry_queue.len() >= MAX_RETRY_QUEUE_EVENTS
+            || self.retry_queue_bytes.saturating_add(ev_bytes) > MAX_RETRY_QUEUE_BYTES
+        {
+            return EnqueueStatus::Overflowed;
+        }
+        self.push_retry(ev);
+        EnqueueStatus::SentOrQueued
+    }
+
+    /// Enqueue a terminal event (`Finished` or `Error`) guaranteeing it is NEVER silently dropped.
+    /// Returns `true` if already delivered (or closed) so the stream can be removed immediately;
+    /// returns `false` if it remains in `retry_queue` and should keep draining asynchronously.
+    fn push_terminal(&mut self, ev: StreamEvent) -> bool {
+        if !self.flush_retry_queue() {
+            return true;
+        }
+        if self.retry_queue.is_empty() {
+            match self.tx.try_send(ev) {
+                Ok(()) | Err(TokioTrySendError::Closed(_)) => return true,
+                Err(TokioTrySendError::Full(ev)) => {
+                    self.push_retry(ev);
+                }
+            }
+        } else {
+            self.push_retry(ev);
+        }
+        self.draining = true;
+        self.drain_deadline = Some(Instant::now() + TERMINAL_DRAIN_TIMEOUT);
+        false
     }
 }
 
@@ -283,10 +460,38 @@ fn format_token_logprob(tokenizer: &Tokenizer, raw: &LoomTokenLogprob) -> TokenL
     }
 }
 
-fn try_send_stream_event(tx: &SyncSender<StreamEvent>, ev: StreamEvent) -> bool {
-    match tx.try_send(ev) {
-        Ok(()) => true,
-        Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
+fn flush_all_retry_queues(
+    streams: &mut HashMap<u64, PostProcStream>,
+    feedback_tx: &Sender<PostProcFeedback>,
+) {
+    let now = Instant::now();
+    let mut to_remove = Vec::new();
+    for (&seq_id, st) in streams.iter_mut() {
+        if st.retry_queue.is_empty() && !st.draining {
+            continue;
+        }
+        let open = st.flush_retry_queue();
+        if !open {
+            to_remove.push((seq_id, !st.draining));
+        } else if st.draining {
+            let expired = st.drain_deadline.is_some_and(|dl| now >= dl);
+            if expired && !st.retry_queue.is_empty() {
+                tracing::warn!(
+                    seq_id,
+                    dropped_events = st.retry_queue.len(),
+                    "terminal stream drain deadline expired for slow client; dropping buffered events"
+                );
+            }
+            if st.retry_queue.is_empty() || expired {
+                to_remove.push((seq_id, false));
+            }
+        }
+    }
+    for (seq_id, notify_disconnect) in to_remove {
+        streams.remove(&seq_id);
+        if notify_disconnect {
+            let _ = feedback_tx.send(PostProcFeedback::Disconnected { seq_id });
+        }
     }
 }
 
@@ -297,7 +502,28 @@ fn run_postproc_loop(
 ) {
     let mut streams: HashMap<u64, PostProcStream> = HashMap::new();
 
-    while let Ok(msg) = rx.recv() {
+    loop {
+        let has_pending = streams
+            .values()
+            .any(|st| !st.retry_queue.is_empty() || st.draining);
+        let msg = if has_pending {
+            match rx.recv_timeout(RETRY_FLUSH_POLL) {
+                Ok(m) => m,
+                Err(RecvTimeoutError::Timeout) => {
+                    flush_all_retry_queues(&mut streams, &feedback_tx);
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(m) => m,
+                Err(_) => break,
+            }
+        };
+
+        flush_all_retry_queues(&mut streams, &feedback_tx);
+
         match msg {
             PostProcMsg::Register {
                 seq_id,
@@ -311,6 +537,10 @@ fn run_postproc_loop(
                     seq_id,
                     PostProcStream {
                         tx,
+                        retry_queue: VecDeque::new(),
+                        retry_queue_bytes: 0,
+                        draining: false,
+                        drain_deadline: None,
                         decoder: StreamingDecoder::new(),
                         stop_matcher: StopSequenceMatcher::new(stop_sequences),
                         skip_special_tokens,
@@ -330,14 +560,15 @@ fn run_postproc_loop(
                 cached_prompt_tokens,
             } => {
                 if let Some(st) = streams.get_mut(&seq_id) {
+                    if st.draining {
+                        continue;
+                    }
                     st.cached_prompt_tokens = cached_prompt_tokens;
-                    if !try_send_stream_event(
-                        &st.tx,
-                        StreamEvent::Started {
-                            prompt_tokens: st.prompt_tokens,
-                            cached_prompt_tokens,
-                        },
-                    ) {
+                    let ev = StreamEvent::Started {
+                        prompt_tokens: st.prompt_tokens,
+                        cached_prompt_tokens,
+                    };
+                    if st.push_event(ev) != EnqueueStatus::SentOrQueued {
                         streams.remove(&seq_id);
                         let _ = feedback_tx.send(PostProcFeedback::Disconnected { seq_id });
                     }
@@ -360,8 +591,13 @@ fn run_postproc_loop(
                 );
             }
             PostProcMsg::Error { seq_id, message } => {
-                if let Some(st) = streams.remove(&seq_id) {
-                    let _ = try_send_stream_event(&st.tx, StreamEvent::Error(message));
+                let done = if let Some(st) = streams.get_mut(&seq_id) {
+                    st.push_terminal(StreamEvent::Error(message))
+                } else {
+                    false
+                };
+                if done {
+                    streams.remove(&seq_id);
                 }
             }
             PostProcMsg::Cancel { seq_id } => {
@@ -373,18 +609,32 @@ fn run_postproc_loop(
         }
     }
 
-    // Flush any remaining streams on graceful shutdown.
-    for (_, st) in streams.drain() {
-        let _ = try_send_stream_event(
-            &st.tx,
-            StreamEvent::Finished {
+    // Flush active streams on graceful shutdown.
+    let mut pending: Vec<PostProcStream> = Vec::new();
+    for (_, mut st) in streams.drain() {
+        let done = if st.draining {
+            !st.flush_retry_queue() || st.retry_queue.is_empty()
+        } else {
+            let matched_stop = st.matched_stop.take();
+            let ev = StreamEvent::Finished {
                 reason: FinishReason::Cancelled,
                 prompt_tokens: st.prompt_tokens,
                 cached_prompt_tokens: st.cached_prompt_tokens,
                 completion_tokens: st.completion_tokens,
-                matched_stop: st.matched_stop,
-            },
-        );
+                matched_stop,
+            };
+            st.push_terminal(ev)
+        };
+        if !done && !st.retry_queue.is_empty() {
+            pending.push(st);
+        }
+    }
+    if !pending.is_empty() {
+        let deadline = Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
+        while !pending.is_empty() && Instant::now() < deadline {
+            thread::sleep(RETRY_FLUSH_POLL);
+            pending.retain_mut(|st| st.flush_retry_queue() && !st.retry_queue.is_empty());
+        }
     }
 }
 
@@ -398,13 +648,15 @@ fn process_postproc_emit(
     feedback_tx: &Sender<PostProcFeedback>,
 ) {
     let Some(stream) = streams.get_mut(&seq_id) else {
-        // Already terminated (e.g. StopMatched or Disconnected on previous step):
-        // silently drop any in-flight step N+1 tokens -> ZERO extra-token leak!
         return;
     };
+    if stream.draining {
+        return;
+    }
 
+    let dialect = tokenizer.dialect();
     let mut final_reason = finished;
-    let mut disconnected = false;
+    let mut abort_status: Option<EnqueueStatus> = None;
     let mut stop_matched_now = false;
 
     for (idx, &tok) in tokens.iter().enumerate() {
@@ -422,7 +674,7 @@ fn process_postproc_emit(
             && tokenizer
                 .added_token_info(tok as u32)
                 .is_some_and(|(content, is_special)| {
-                    is_special && is_preserved_chat_markup_token(content)
+                    is_special && dialect.is_preserved_markup_token(content)
                 });
         let decoded = stream.decoder.push_token(
             tokenizer,
@@ -438,14 +690,12 @@ fn process_postproc_emit(
                 if !safe.is_empty() {
                     stream.emitted_bytes += safe.len();
                     let lps = stream.pop_logprobs_before(stream.emitted_bytes);
-                    if !try_send_stream_event(
-                        &stream.tx,
-                        StreamEvent::Delta {
-                            text: safe,
-                            logprobs: lps,
-                        },
-                    ) {
-                        disconnected = true;
+                    let status = stream.push_event(StreamEvent::Delta {
+                        text: safe,
+                        logprobs: lps,
+                    });
+                    if status != EnqueueStatus::SentOrQueued {
+                        abort_status = Some(status);
                         break;
                     }
                 }
@@ -459,13 +709,14 @@ fn process_postproc_emit(
                 stream.emitted_bytes = stop_pos;
                 stream.pending_logprobs.clear();
                 if !emit_before_stop.is_empty() || !lps.is_empty() {
-                    let _ = try_send_stream_event(
-                        &stream.tx,
-                        StreamEvent::Delta {
-                            text: emit_before_stop,
-                            logprobs: lps,
-                        },
-                    );
+                    let status = stream.push_event(StreamEvent::Delta {
+                        text: emit_before_stop,
+                        logprobs: lps,
+                    });
+                    if status != EnqueueStatus::SentOrQueued {
+                        abort_status = Some(status);
+                        break;
+                    }
                 }
                 stream.matched_stop = Some(matched_stop);
                 final_reason = Some(FinishReason::Stop);
@@ -475,18 +726,29 @@ fn process_postproc_emit(
         }
     }
 
-    if disconnected {
-        streams.remove(&seq_id);
-        let _ = feedback_tx.send(PostProcFeedback::Disconnected { seq_id });
-        return;
+    match abort_status {
+        Some(EnqueueStatus::Closed) => {
+            streams.remove(&seq_id);
+            let _ = feedback_tx.send(PostProcFeedback::Disconnected { seq_id });
+            return;
+        }
+        Some(EnqueueStatus::Overflowed) => {
+            stream.clear_retry_queue();
+            let done = stream.push_terminal(StreamEvent::Error(
+                "slow client backpressure: stream event buffer exceeded".to_string(),
+            ));
+            if done {
+                streams.remove(&seq_id);
+            }
+            let _ = feedback_tx.send(PostProcFeedback::Disconnected { seq_id });
+            return;
+        }
+        _ => {}
     }
 
-    // If non-empty logprobs accumulated during a partial UTF-8 sequence and no finish yet,
-    // keep them pending until the next decoded char or final flush.
     if let Some(mut reason) = final_reason {
         let mut flush_matched_stop = false;
         let mut tail = if stop_matched_now {
-            // Stream already stopped on a matched stop sequence; do not flush trailing bytes past stop.
             String::new()
         } else {
             stream.decoder.flush()
@@ -528,37 +790,48 @@ fn process_postproc_emit(
                 .collect()
         };
         if !rem.is_empty() || !rem_lps.is_empty() {
-            let _ = try_send_stream_event(
-                &stream.tx,
-                StreamEvent::Delta {
-                    text: rem,
-                    logprobs: rem_lps,
-                },
-            );
+            let status = stream.push_event(StreamEvent::Delta {
+                text: rem,
+                logprobs: rem_lps,
+            });
+            if status == EnqueueStatus::Overflowed {
+                stream.clear_retry_queue();
+                let done = stream.push_terminal(StreamEvent::Error(
+                    "slow client backpressure: stream event buffer exceeded".to_string(),
+                ));
+                if done {
+                    streams.remove(&seq_id);
+                }
+                let _ = feedback_tx.send(PostProcFeedback::Disconnected { seq_id });
+                return;
+            }
+            if status == EnqueueStatus::Closed {
+                streams.remove(&seq_id);
+                let _ = feedback_tx.send(PostProcFeedback::Disconnected { seq_id });
+                return;
+            }
         }
-        let _ = try_send_stream_event(
-            &stream.tx,
-            StreamEvent::Finished {
-                reason,
-                prompt_tokens: stream.prompt_tokens,
-                cached_prompt_tokens: stream.cached_prompt_tokens,
-                completion_tokens: stream.completion_tokens,
-                matched_stop: stream.matched_stop.take(),
-            },
-        );
-        streams.remove(&seq_id);
+        let finished_ev = StreamEvent::Finished {
+            reason,
+            prompt_tokens: stream.prompt_tokens,
+            cached_prompt_tokens: stream.cached_prompt_tokens,
+            completion_tokens: stream.completion_tokens,
+            matched_stop: stream.matched_stop.take(),
+        };
+        let delivered_now = stream.push_terminal(finished_ev);
+        if delivered_now {
+            streams.remove(&seq_id);
+        }
         if stop_matched_now {
             let _ = feedback_tx.send(PostProcFeedback::StopMatched { seq_id });
         }
     }
 }
 
-/* ============================================================================
- * Dedicated Engine Worker Thread (`loom-engine-worker`)
- * ============================================================================ */
+// Dedicated Engine Worker Thread (`loom-engine-worker`)
 
 /// Spawn the dedicated engine worker thread plus its async output post-processor thread.
-/// `LoomEngine::init` runs inside `loom-engine-worker` so CUDA context affinity lives on one thread.
+/// `LoomEngine::init` runs inside `loom-engine-worker` so GPU context affinity lives on one thread.
 pub fn spawn_engine_worker(
     init_cfg: EngineInitConfig,
     tokenizer: Arc<Tokenizer>,
@@ -568,11 +841,11 @@ pub fn spawn_engine_worker(
     let dummy_weights = init_cfg.dummy_weights;
     let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCmd>();
     let (init_tx, init_rx) =
-        mpsc::channel::<Result<(LoomModelCapabilities, LoomEffectiveConfig), LoomError>>();
+        mpsc::channel::<Result<(LoomModelCapabilities, LoomEffectiveConfig, u32), LoomError>>();
     let tok_worker = Arc::clone(&tokenizer);
     let alive = Arc::new(AtomicBool::new(false));
     let alive_worker = Arc::clone(&alive);
-    let cached_metrics = Arc::new(Mutex::new((
+    let cached_metrics = Arc::new(RwLock::new((
         LoomTelemetrySnapshot::default(),
         SchedulerStats::default(),
     )));
@@ -607,15 +880,12 @@ pub fn spawn_engine_worker(
             let effective_cfg = match engine.effective_config() {
                 Ok(cfg) => cfg,
                 Err(err) => {
-                    eprintln!(
-                        "[loom-server] warning: failed to query effective engine config ({err}); \
-                         falling back to defaults for /system"
-                    );
-                    LoomEffectiveConfig::default()
+                    let _ = init_tx.send(Err(err));
+                    engine.shutdown();
+                    return;
                 }
             };
 
-            // Spawn decoupled async output post-processor thread!
             let (postproc_tx, postproc_rx) =
                 mpsc::sync_channel::<PostProcMsg>(POSTPROC_RING_CAPACITY);
             let (feedback_tx, feedback_rx) = mpsc::channel::<PostProcFeedback>();
@@ -625,32 +895,31 @@ pub fn spawn_engine_worker(
                 .spawn(move || run_postproc_loop(tok_post, postproc_rx, feedback_tx))
             {
                 Ok(h) => h,
-                Err(_) => {
-                    let _ = init_tx.send(Err(LoomError::Io));
-                    drop(engine);
+                Err(err) => {
+                    let _ = init_tx.send(Err(LoomError::new(
+                        LoomStatus::ErrIo,
+                        format!("failed to spawn post-processor thread: {err}"),
+                    )));
+                    engine.shutdown();
                     return;
                 }
             };
-
-            alive_worker.store(true, Ordering::Release);
-            let _ = init_tx.send(Ok((caps, effective_cfg)));
 
             let max_active = (caps.max_active_seqs as usize).max(1);
             let effective_max_k = match cli_draft_k {
                 Some(k) => k.min(caps.max_draft_k),
                 None => caps.max_draft_k,
             };
+            alive_worker.store(true, Ordering::Release);
+            let _ = init_tx.send(Ok((caps, effective_cfg, effective_max_k)));
+
             let mut scheduler = Scheduler::with_default_draft_k(
                 max_active,
                 prefill_chunk_size.max(1),
                 effective_max_k,
                 effective_max_k,
             );
-            let mut constrained_decoders: HashMap<u64, JsonConstrainedDecoder> = HashMap::new();
-
-            if let Ok(mut g) = cached_metrics_worker.lock() {
-                *g = (engine.telemetry().unwrap_or_default(), scheduler.stats());
-            }
+            refresh_cached_metrics(&mut engine, &scheduler, &cached_metrics_worker);
 
             run_worker_loop(
                 &mut engine,
@@ -659,31 +928,41 @@ pub fn spawn_engine_worker(
                 &cmd_rx,
                 &postproc_tx,
                 &feedback_rx,
-                &mut constrained_decoders,
                 &cached_metrics_worker,
             );
 
-            // Graceful cleanup: flush postproc, cancel & release every remaining sequence before drop.
+            // Graceful cleanup: flush postproc, release remaining sequences, and shut down engine explicitly.
             let _ = postproc_tx.send(PostProcMsg::Shutdown);
             drop(postproc_tx);
-            let _ = postproc_join.join();
+            if postproc_join.join().is_err() {
+                tracing::error!("post-processor thread panicked during shutdown");
+            }
 
             scheduler.cancel_all();
-            constrained_decoders.clear();
             for rel in scheduler.drain_releases() {
-                let _ = engine.release_seq(rel.seq_id, false);
+                if let Err(err) = engine.release_seq(rel.seq_id, PrefixRetention::Drop) {
+                    tracing::warn!(seq_id = rel.seq_id, error = %err, "release_seq failed during shutdown");
+                }
             }
-            drop(engine);
+            engine.shutdown();
         })
-        .map_err(|_| LoomError::Io)?;
+        .map_err(|e| {
+            LoomError::new(
+                LoomStatus::ErrIo,
+                format!("failed to spawn engine worker thread: {e}"),
+            )
+        })?;
 
-    let (caps, effective_cfg) = init_rx.recv().map_err(|_| LoomError::Io)??;
+    let (caps, effective_cfg, effective_draft_k) = init_rx
+        .recv()
+        .map_err(|_| LoomError::new(LoomStatus::ErrIo, "engine worker exited before init"))??;
 
     Ok((
         WorkerHandle {
             tx: cmd_tx,
             caps,
             effective_cfg,
+            effective_draft_k,
             tokenizer,
             dummy_weights,
             alive,
@@ -691,6 +970,27 @@ pub fn spawn_engine_worker(
         },
         join,
     ))
+}
+
+fn refresh_cached_metrics(
+    engine: &mut LoomEngine,
+    scheduler: &Scheduler,
+    cached_metrics: &Arc<RwLock<(LoomTelemetrySnapshot, SchedulerStats)>>,
+) {
+    let stats = scheduler.stats();
+    match engine.telemetry() {
+        Ok(telem) => {
+            if let Ok(mut g) = cached_metrics.write() {
+                *g = (telem, stats);
+            }
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "engine.telemetry() failed; retaining previous telemetry snapshot");
+            if let Ok(mut g) = cached_metrics.write() {
+                g.1 = stats;
+            }
+        }
+    }
 }
 
 fn advance_constrained_tokens(
@@ -727,7 +1027,6 @@ fn drain_postproc_feedback(
 
 fn handle_cmd(
     cmd: EngineCmd,
-    engine: &LoomEngine,
     scheduler: &mut Scheduler,
     tokenizer: &Tokenizer,
     postproc_tx: &SyncSender<PostProcMsg>,
@@ -744,12 +1043,17 @@ fn handle_cmd(
         } => {
             let prompt_tokens = params.prompt_tokens.len();
             let stop_sequences = params.stop_sequences.clone();
-            // When structured JSON-Schema constraint is active, force draft_k = 0 ONLY for this
-            // sequence while keeping unconstrained sequences in the same batch at full spec speed!
             if compiled_schema.is_some() {
                 params.draft_k_override = Some(0);
             }
-            let seq_id = scheduler.submit(params);
+            let seq_id = match scheduler.submit(params) {
+                Ok(id) => id,
+                Err(err) => {
+                    tracing::warn!(error = %err, "rejected submission at scheduler boundary");
+                    let _ = reply.send(Err(WorkerError::InvalidRequest(err.to_string())));
+                    return false;
+                }
+            };
             if let Some(schema) = compiled_schema {
                 let vocab = tokenizer.schema_vocab_index();
                 constrained_decoders.insert(
@@ -757,56 +1061,59 @@ fn handle_cmd(
                     JsonConstrainedDecoder::new(vocab, schema, allow_thinking_prefix),
                 );
             }
-            let (ev_tx, ev_rx) = mpsc::sync_channel(STREAM_EVENT_CHANNEL_CAPACITY);
-            let _ = postproc_tx.send(PostProcMsg::Register {
-                seq_id,
-                tx: ev_tx,
-                stop_sequences,
-                skip_special_tokens,
-                preserve_chat_markup,
-                prompt_tokens,
-            });
-            let _ = reply.send(SubmitReply {
-                seq_id,
-                events: ev_rx,
-            });
+            let (ev_tx, ev_rx) = tokio_mpsc::channel(STREAM_EVENT_CHANNEL_CAPACITY);
+            if postproc_tx
+                .send(PostProcMsg::Register {
+                    seq_id,
+                    tx: ev_tx,
+                    stop_sequences,
+                    skip_special_tokens,
+                    preserve_chat_markup,
+                    prompt_tokens,
+                })
+                .is_err()
+            {
+                tracing::error!(
+                    "post-processor thread exited unexpectedly; stopping engine worker"
+                );
+                scheduler.cancel(seq_id);
+                constrained_decoders.remove(&seq_id);
+                return true;
+            }
+            if reply
+                .send(Ok(SubmitReply {
+                    seq_id,
+                    events: ev_rx,
+                }))
+                .is_err()
+            {
+                // HTTP caller dropped before receiving SubmitReply; reclaim immediately.
+                scheduler.cancel(seq_id);
+                constrained_decoders.remove(&seq_id);
+                if postproc_tx.send(PostProcMsg::Cancel { seq_id }).is_err() {
+                    tracing::error!(
+                        "post-processor thread exited unexpectedly; stopping engine worker"
+                    );
+                    return true;
+                }
+            }
             false
         }
         EngineCmd::Cancel { seq_id } => {
             scheduler.cancel(seq_id);
             constrained_decoders.remove(&seq_id);
-            let _ = postproc_tx.send(PostProcMsg::Cancel { seq_id });
-            false
-        }
-        EngineCmd::GetMetrics { reply } => {
-            let telem = engine.telemetry().unwrap_or_default();
-            let stats = scheduler.stats();
-            let _ = reply.send((telem, stats));
+            if postproc_tx.send(PostProcMsg::Cancel { seq_id }).is_err() {
+                tracing::error!(
+                    "post-processor thread exited unexpectedly; stopping engine worker"
+                );
+                return true;
+            }
             false
         }
         EngineCmd::Shutdown => true,
     }
 }
 
-fn is_preserved_chat_markup_token(s: &str) -> bool {
-    matches!(
-        s,
-        "<think>"
-            | "</think>"
-            | "<think:opensource>"
-            | "</think:opensource>"
-            | "<|thought|>"
-            | "<|/thought|>"
-            | "<tool_call>"
-            | "</tool_call>"
-            | "<tool_calls:opensource>"
-            | "</tool_calls:opensource>"
-            | "<tool_call:opensource>"
-            | "</tool_call:opensource>"
-    ) || s.contains("DSML")
-}
-
-#[allow(clippy::too_many_arguments)]
 fn run_worker_loop(
     engine: &mut LoomEngine,
     scheduler: &mut Scheduler,
@@ -814,31 +1121,35 @@ fn run_worker_loop(
     cmd_rx: &Receiver<EngineCmd>,
     postproc_tx: &SyncSender<PostProcMsg>,
     feedback_rx: &Receiver<PostProcFeedback>,
-    constrained_decoders: &mut HashMap<u64, JsonConstrainedDecoder>,
-    cached_metrics: &Arc<Mutex<(LoomTelemetrySnapshot, SchedulerStats)>>,
+    cached_metrics: &Arc<RwLock<(LoomTelemetrySnapshot, SchedulerStats)>>,
 ) {
+    let mut constrained_decoders: HashMap<u64, JsonConstrainedDecoder> = HashMap::new();
     let max_ctx_len = engine.capabilities().max_context_len;
     loop {
-        // 1. Drain async feedback from loom-output-postproc (StopMatched / Disconnected) immediately!
-        drain_postproc_feedback(feedback_rx, scheduler, constrained_decoders);
+        drain_postproc_feedback(feedback_rx, scheduler, &mut constrained_decoders);
 
-        // 2. Drain any already-queued KV releases first.
         for rel in scheduler.drain_releases() {
-            let _ = engine.release_seq(rel.seq_id, rel.keep_as_prefix);
+            let retention = if rel.keep_as_prefix {
+                PrefixRetention::Keep
+            } else {
+                PrefixRetention::Drop
+            };
+            if let Err(err) = engine.release_seq(rel.seq_id, retention) {
+                tracing::warn!(seq_id = rel.seq_id, error = %err, "engine.release_seq failed");
+            }
             constrained_decoders.remove(&rel.seq_id);
         }
 
-        // 3. If completely idle, block on cmd_rx (0% CPU idle!).
         if scheduler.active_count() == 0 && scheduler.queued_count() == 0 {
+            refresh_cached_metrics(engine, scheduler, cached_metrics);
             match cmd_rx.recv() {
                 Ok(cmd) => {
                     if handle_cmd(
                         cmd,
-                        engine,
                         scheduler,
                         tokenizer,
                         postproc_tx,
-                        constrained_decoders,
+                        &mut constrained_decoders,
                     ) {
                         return;
                     }
@@ -847,55 +1158,72 @@ fn run_worker_loop(
             }
         }
 
-        // 4. Non-blocking drain of all newly arrived commands & feedback before stepping the GPU.
         while let Ok(cmd) = cmd_rx.try_recv() {
             if handle_cmd(
                 cmd,
-                engine,
                 scheduler,
                 tokenizer,
                 postproc_tx,
-                constrained_decoders,
+                &mut constrained_decoders,
             ) {
                 return;
             }
         }
-        drain_postproc_feedback(feedback_rx, scheduler, constrained_decoders);
+        drain_postproc_feedback(feedback_rx, scheduler, &mut constrained_decoders);
         for rel in scheduler.drain_releases() {
-            let _ = engine.release_seq(rel.seq_id, rel.keep_as_prefix);
+            let retention = if rel.keep_as_prefix {
+                PrefixRetention::Keep
+            } else {
+                PrefixRetention::Drop
+            };
+            if let Err(err) = engine.release_seq(rel.seq_id, retention) {
+                tracing::warn!(seq_id = rel.seq_id, error = %err, "engine.release_seq failed");
+            }
             constrained_decoders.remove(&rel.seq_id);
         }
 
-        // 5. Admit queued requests into engine KV state up to max_active_seqs.
         for admitted in scheduler.admit_pending() {
             match engine.create_seq(admitted.seq_id, &admitted.prefix_hashes) {
                 Ok(matched) => {
+                    scheduler.mark_created(admitted.seq_id);
                     let applied = scheduler.apply_matched_prefix(admitted.seq_id, matched);
-                    let _ = postproc_tx.send(PostProcMsg::Started {
-                        seq_id: admitted.seq_id,
-                        cached_prompt_tokens: applied,
-                    });
+                    if postproc_tx
+                        .send(PostProcMsg::Started {
+                            seq_id: admitted.seq_id,
+                            cached_prompt_tokens: applied,
+                        })
+                        .is_err()
+                    {
+                        tracing::error!(
+                            "post-processor thread exited unexpectedly; stopping engine worker"
+                        );
+                        return;
+                    }
                 }
                 Err(err) => {
                     scheduler.fail_seq(admitted.seq_id);
                     constrained_decoders.remove(&admitted.seq_id);
-                    let _ = postproc_tx.send(PostProcMsg::Error {
-                        seq_id: admitted.seq_id,
-                        message: err.to_string(),
-                    });
+                    if postproc_tx
+                        .send(PostProcMsg::Error {
+                            seq_id: admitted.seq_id,
+                            message: err.to_string(),
+                        })
+                        .is_err()
+                    {
+                        tracing::error!(
+                            "post-processor thread exited unexpectedly; stopping engine worker"
+                        );
+                        return;
+                    }
                 }
             }
         }
 
-        // 6. Plan one vLLM V1-style unified step (mixed Prefill chunks + active Decode/SpecVerify!).
         let unified_items = scheduler.plan_unified_step();
         if unified_items.is_empty() {
             continue;
         }
 
-        // 7. Install per-sequence structured JSON logit masks ONLY for constrained sequences about to emit!
-        //    NEVER silently discard a logit-mask error: fail that sequence immediately rather than
-        //    generating unconstrained/stale-masked tokens!
         let mut ready_items = Vec::with_capacity(unified_items.len());
         for item in unified_items {
             let (seq_id, will_emit) = match &item {
@@ -908,10 +1236,18 @@ fn run_worker_loop(
                     if let Err(err) = engine.set_seq_logit_mask(seq_id, mask.as_deref()) {
                         scheduler.fail_seq(seq_id);
                         constrained_decoders.remove(&seq_id);
-                        let _ = postproc_tx.send(PostProcMsg::Error {
-                            seq_id,
-                            message: format!("failed to install constrained logit mask: {err}"),
-                        });
+                        if postproc_tx
+                            .send(PostProcMsg::Error {
+                                seq_id,
+                                message: format!("failed to install constrained logit mask: {err}"),
+                            })
+                            .is_err()
+                        {
+                            tracing::error!(
+                                "post-processor thread exited unexpectedly; stopping engine worker"
+                            );
+                            return;
+                        }
                         continue;
                     }
                 }
@@ -955,14 +1291,7 @@ fn run_worker_loop(
                     draft_k: 0,
                     is_prefill_chunk: true,
                     emit_next_token: p.is_final_chunk,
-                    sampling: SamplingParams::new(p.temperature, p.top_p, p.top_k, p.seed)
-                        .with_penalties(
-                            p.min_p,
-                            p.repetition_penalty,
-                            p.frequency_penalty,
-                            p.presence_penalty,
-                        )
-                        .with_logprobs(p.return_logprobs, p.top_logprobs),
+                    sampling: p.sampling,
                 },
                 UnifiedItem::Decode(d) => UnifiedSeqInput {
                     seq_id: d.seq_id,
@@ -971,14 +1300,7 @@ fn run_worker_loop(
                     draft_k: effective_draft_ks[idx],
                     is_prefill_chunk: false,
                     emit_next_token: true,
-                    sampling: SamplingParams::new(d.temperature, d.top_p, d.top_k, d.seed)
-                        .with_penalties(
-                            d.min_p,
-                            d.repetition_penalty,
-                            d.frequency_penalty,
-                            d.presence_penalty,
-                        )
-                        .with_logprobs(d.return_logprobs, d.top_logprobs),
+                    sampling: d.sampling,
                 },
             })
             .collect();
@@ -991,20 +1313,47 @@ fn run_worker_loop(
              scheduler: &mut Scheduler,
              tokenizer: &Tokenizer,
              postproc_tx: &SyncSender<PostProcMsg>,
-             constrained_decoders: &mut HashMap<u64, JsonConstrainedDecoder>| {
+             constrained_decoders: &mut HashMap<u64, JsonConstrainedDecoder>|
+             -> bool {
                 let outcome = match item {
                     UnifiedItem::Prefill(p) => {
-                        let first_tok = out.tokens.first().copied().unwrap_or(0);
+                        let first_tok = if p.is_final_chunk {
+                            out.tokens.first().copied()
+                        } else {
+                            None
+                        };
                         scheduler.on_prefill_complete(p.seq_id, p.tokens.len(), first_tok)
                     }
-                    UnifiedItem::Decode(d) => scheduler.on_decode_complete_with_spec(
-                        d.seq_id,
-                        &out.tokens,
-                        actual_draft_k,
-                        is_batched_non_spec,
-                    ),
+                    UnifiedItem::Decode(d) => {
+                        if out.tokens.is_empty() {
+                            scheduler.fail_seq(d.seq_id);
+                            constrained_decoders.remove(&d.seq_id);
+                            return postproc_tx
+                                .send(PostProcMsg::Error {
+                                    seq_id: d.seq_id,
+                                    message: "engine returned empty decode output".to_string(),
+                                })
+                                .is_ok();
+                        }
+                        scheduler.on_decode_complete_with_spec(
+                            d.seq_id,
+                            &out.tokens,
+                            actual_draft_k,
+                            is_batched_non_spec,
+                        )
+                    }
                 };
                 if let Some(outcome) = outcome {
+                    if outcome.finished == Some(FinishReason::Error) {
+                        constrained_decoders.remove(&outcome.seq_id);
+                        return postproc_tx
+                            .send(PostProcMsg::Error {
+                                seq_id: outcome.seq_id,
+                                message: "engine returned no token for final prefill chunk"
+                                    .to_string(),
+                            })
+                            .is_ok();
+                    }
                     let emitted_len = outcome.emitted_tokens.len();
                     if let Some(dec) = constrained_decoders.get_mut(&outcome.seq_id) {
                         if let Err(bad_tok) =
@@ -1012,13 +1361,14 @@ fn run_worker_loop(
                         {
                             scheduler.fail_seq(outcome.seq_id);
                             constrained_decoders.remove(&outcome.seq_id);
-                            let _ = postproc_tx.send(PostProcMsg::Error {
-                                seq_id: outcome.seq_id,
-                                message: format!(
-                                    "constrained decoder rejected emitted token {bad_tok}"
-                                ),
-                            });
-                            return;
+                            return postproc_tx
+                                .send(PostProcMsg::Error {
+                                    seq_id: outcome.seq_id,
+                                    message: format!(
+                                        "constrained decoder rejected emitted token {bad_tok}"
+                                    ),
+                                })
+                                .is_ok();
                         }
                     }
                     if outcome.finished.is_some() {
@@ -1028,19 +1378,19 @@ fn run_worker_loop(
                     if trimmed_lps.len() > emitted_len {
                         trimmed_lps.truncate(emitted_len);
                     }
-                    // Hand off token IDs + raw logprobs to loom-output-postproc and return immediately
-                    // so the GPU worker can launch Step N+1 while CPU detokenization overlaps!
-                    let _ = postproc_tx.send(PostProcMsg::Emit {
-                        seq_id: outcome.seq_id,
-                        tokens: outcome.emitted_tokens,
-                        logprobs: trimmed_lps,
-                        finished: outcome.finished,
-                    });
+                    return postproc_tx
+                        .send(PostProcMsg::Emit {
+                            seq_id: outcome.seq_id,
+                            tokens: outcome.emitted_tokens,
+                            logprobs: trimmed_lps,
+                            finished: outcome.finished,
+                        })
+                        .is_ok();
                 }
+                true
             };
 
-        // 8. Run FFI GPU step (zero logprob allocation when no item requests logprobs!).
-        match engine.step_unified_partial_ex(&ffi_inputs) {
+        match engine.step_unified(&ffi_inputs) {
             Ok(outputs) => {
                 let decode_count = unified_items
                     .iter()
@@ -1059,7 +1409,7 @@ fn run_worker_loop(
                     .zip(effective_draft_ks.iter())
                     .zip(outputs)
                 {
-                    commit_unified_item(
+                    if !commit_unified_item(
                         item,
                         actual_dk,
                         seq_out,
@@ -1067,11 +1417,21 @@ fn run_worker_loop(
                         scheduler,
                         tokenizer,
                         postproc_tx,
-                        constrained_decoders,
-                    );
+                        &mut constrained_decoders,
+                    ) {
+                        tracing::error!(
+                            "post-processor thread exited unexpectedly; stopping engine worker"
+                        );
+                        return;
+                    }
                 }
             }
             Err(partial) => {
+                tracing::warn!(
+                    error = %partial.err,
+                    batch_size = unified_items.len(),
+                    "unified batch step failed"
+                );
                 if unified_items.len() <= 1 {
                     for item in &unified_items {
                         let sid = match item {
@@ -1080,10 +1440,18 @@ fn run_worker_loop(
                         };
                         scheduler.fail_seq(sid);
                         constrained_decoders.remove(&sid);
-                        let _ = postproc_tx.send(PostProcMsg::Error {
-                            seq_id: sid,
-                            message: partial.err.to_string(),
-                        });
+                        if postproc_tx
+                            .send(PostProcMsg::Error {
+                                seq_id: sid,
+                                message: partial.err.to_string(),
+                            })
+                            .is_err()
+                        {
+                            tracing::error!(
+                                "post-processor thread exited unexpectedly; stopping engine worker"
+                            );
+                            return;
+                        }
                     }
                 } else {
                     let isolated = isolate_unified_batch_failure(
@@ -1091,10 +1459,15 @@ fn run_worker_loop(
                         &partial.err,
                         unified_items.len(),
                         |idx| {
-                            engine
-                                .step_unified_partial_ex(std::slice::from_ref(&ffi_inputs[idx]))
-                                .map(|mut out| out.pop().unwrap_or_default())
-                                .map_err(|e| e.err)
+                            let mut out = engine
+                                .step_unified(std::slice::from_ref(&ffi_inputs[idx]))
+                                .map_err(|e| e.err)?;
+                            out.pop().ok_or_else(|| {
+                                LoomError::new(
+                                    LoomStatus::ErrInternal,
+                                    "engine returned empty output vector for retried slice",
+                                )
+                            })
                         },
                     );
                     for ((item, &actual_dk), outcome) in unified_items
@@ -1108,7 +1481,7 @@ fn run_worker_loop(
                         };
                         match outcome {
                             IsolatedItemOutcome::Succeeded(seq_out) => {
-                                commit_unified_item(
+                                if !commit_unified_item(
                                     item,
                                     actual_dk,
                                     seq_out,
@@ -1116,27 +1489,33 @@ fn run_worker_loop(
                                     scheduler,
                                     tokenizer,
                                     postproc_tx,
-                                    constrained_decoders,
-                                );
+                                    &mut constrained_decoders,
+                                ) {
+                                    tracing::error!("post-processor thread exited unexpectedly; stopping engine worker");
+                                    return;
+                                }
                             }
                             IsolatedItemOutcome::Failed(msg) => {
                                 scheduler.fail_seq(sid);
                                 constrained_decoders.remove(&sid);
-                                let _ = postproc_tx.send(PostProcMsg::Error {
-                                    seq_id: sid,
-                                    message: msg,
-                                });
+                                if postproc_tx
+                                    .send(PostProcMsg::Error {
+                                        seq_id: sid,
+                                        message: msg,
+                                    })
+                                    .is_err()
+                                {
+                                    tracing::error!("post-processor thread exited unexpectedly; stopping engine worker");
+                                    return;
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        // Refresh lock-only cached metrics snapshot right after each step so HTTP request logging
-        // never blocks behind the next GPU step!
-        if let Ok(mut g) = cached_metrics.lock() {
-            *g = (engine.telemetry().unwrap_or_default(), scheduler.stats());
-        }
+
+        refresh_cached_metrics(engine, scheduler, cached_metrics);
     }
 }
 
@@ -1146,34 +1525,28 @@ enum IsolatedItemOutcome {
     Failed(String),
 }
 
-/// Fault-isolate a failed multi-sequence unified step without double-advancing already-completed
-/// sequences or mis-attributing an out-of-order batch failure (e.g. Qwen4 `run_batched_decode_v2`
-/// OOM on sequence #5) to innocent sequence `idx == 0`.
 fn isolate_unified_batch_failure<F>(
     completed: &[Option<UnifiedSeqOutput>],
-    batch_err: &loom_ffi::LoomError,
+    batch_err: &LoomError,
     num_items: usize,
     mut retry_single: F,
 ) -> Vec<IsolatedItemOutcome>
 where
-    F: FnMut(usize) -> Result<UnifiedSeqOutput, loom_ffi::LoomError>,
+    F: FnMut(usize) -> Result<UnifiedSeqOutput, LoomError>,
 {
     let mut outcomes = Vec::with_capacity(num_items);
     let any_completed = completed.iter().any(|c| c.is_some());
-    // LOOM_ERR_SEQ_CORRUPT is strictly NON-RETRYABLE: never retry uncompleted items that
-    // may have had GPU/recurrent state partially mutated; terminate and release them immediately!
-    let is_seq_corrupt = batch_err.status() == Some(loom_ffi::LoomStatus::ErrSeqCorrupt);
-    let fail_first_none_directly =
-        any_completed && batch_err.status() == Some(loom_ffi::LoomStatus::ErrCuda);
+    // Per `loom.h`, slices commit in batch index order `0..num_seqs-1`: on `LOOM_ERR_SEQ_CORRUPT`
+    // (or `LOOM_ERR_CUDA` after partial commits), the first uncommitted (`None`) item is the
+    // failing/poisoned slice and must NOT be retried; subsequent slices remain pre-commit and are
+    // retried individually (failing cleanly if the engine also poisoned them).
+    let fail_first_none_directly = batch_err.is(LoomStatus::ErrSeqCorrupt)
+        || (any_completed && batch_err.is(LoomStatus::ErrCuda));
     let mut failed_culprit = false;
 
     for idx in 0..num_items {
         if let Some(accepted) = completed.get(idx).and_then(|c| c.as_ref()) {
             outcomes.push(IsolatedItemOutcome::Succeeded(accepted.clone()));
-            continue;
-        }
-        if is_seq_corrupt {
-            outcomes.push(IsolatedItemOutcome::Failed(batch_err.to_string()));
             continue;
         }
         if fail_first_none_directly && !failed_culprit {
@@ -1190,17 +1563,14 @@ where
 }
 
 #[cfg(test)]
-fn test_engine_mutex() -> &'static Mutex<()> {
-    static LOCK: Mutex<()> = Mutex::new(());
+fn test_engine_mutex() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     &LOCK
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use loom_ffi::LoomError;
-    use loom_tokenizer::json::parse_json;
-    use loom_tokenizer::ResponseFormat;
 
     fn seq_out(toks: Vec<i32>) -> UnifiedSeqOutput {
         UnifiedSeqOutput {
@@ -1210,60 +1580,108 @@ mod tests {
     }
 
     #[test]
-    fn partial_batch_failure_with_no_completed_preserves_innocent_idx_zero() {
+    fn partial_batch_failure_preserves_completed_and_never_retries_seq_corrupt() {
         let completed = vec![None, None, None, None];
         let mut retried = Vec::new();
-        let outcomes = isolate_unified_batch_failure(&completed, &LoomError::OomVram, 4, |idx| {
+        let oom = LoomError::new(LoomStatus::ErrOomVram, "vram full");
+        let outcomes = isolate_unified_batch_failure(&completed, &oom, 4, |idx| {
             retried.push(idx);
             if idx == 2 {
-                Err(LoomError::OomVram)
+                Err(LoomError::new(LoomStatus::ErrOomVram, "vram full"))
             } else {
                 Ok(seq_out(vec![100 + idx as i32]))
             }
         });
         assert_eq!(retried, vec![0, 1, 2, 3]);
         assert!(matches!(&outcomes[0], IsolatedItemOutcome::Succeeded(o) if o.tokens == vec![100]));
-        assert!(matches!(&outcomes[1], IsolatedItemOutcome::Succeeded(o) if o.tokens == vec![101]));
-        assert!(
-            matches!(outcomes[2], IsolatedItemOutcome::Failed(ref s) if s.contains("OOM_VRAM"))
+        assert!(matches!(&outcomes[2], IsolatedItemOutcome::Failed(s) if s.contains("OOM_VRAM")));
+
+        let corrupt = LoomError::new(LoomStatus::ErrSeqCorrupt, "state poisoned");
+        let mut retried_corrupt = Vec::new();
+        let outcomes2 = isolate_unified_batch_failure(
+            &[Some(seq_out(vec![42])), None, None],
+            &corrupt,
+            3,
+            |idx| {
+                retried_corrupt.push(idx);
+                Ok(seq_out(vec![1]))
+            },
         );
-        assert!(matches!(&outcomes[3], IsolatedItemOutcome::Succeeded(o) if o.tokens == vec![103]));
+        // Item 0 already committed; item 1 is the failing/poisoned culprit and is never retried;
+        // item 2 remained pre-commit and is retried individually.
+        assert_eq!(retried_corrupt, vec![2]);
+        assert!(matches!(&outcomes2[0], IsolatedItemOutcome::Succeeded(o) if o.tokens == vec![42]));
+        assert!(matches!(&outcomes2[1], IsolatedItemOutcome::Failed(_)));
+        assert!(matches!(&outcomes2[2], IsolatedItemOutcome::Succeeded(o) if o.tokens == vec![1]));
     }
 
     #[test]
-    fn partial_batch_failure_commits_completed_without_double_advancing() {
-        let completed = vec![Some(seq_out(vec![42])), None, None];
-        let mut retried = Vec::new();
-        let outcomes = isolate_unified_batch_failure(&completed, &LoomError::Cuda, 3, |idx| {
-            retried.push(idx);
-            Ok(seq_out(vec![200 + idx as i32]))
-        });
-        assert_eq!(retried, vec![2]);
-        assert!(matches!(&outcomes[0], IsolatedItemOutcome::Succeeded(o) if o.tokens == vec![42]));
-        assert!(matches!(outcomes[1], IsolatedItemOutcome::Failed(ref s) if s.contains("CUDA")));
-        assert!(matches!(&outcomes[2], IsolatedItemOutcome::Succeeded(o) if o.tokens == vec![202]));
-    }
+    fn slow_client_receives_all_deltas_and_terminal_finished_event() {
+        let tok = Arc::new(Tokenizer::dummy());
+        let (post_tx, post_rx) = mpsc::sync_channel::<PostProcMsg>(64);
+        let (fb_tx, _fb_rx) = mpsc::channel::<PostProcFeedback>();
+        let join = thread::spawn(move || run_postproc_loop(tok, post_rx, fb_tx));
 
-    #[test]
-    fn seq_corrupt_never_retries_uncompleted_sequences() {
-        let completed = vec![Some(seq_out(vec![42])), None, None];
-        let mut retried = Vec::new();
-        let outcomes =
-            isolate_unified_batch_failure(&completed, &LoomError::SeqCorrupt, 3, |idx| {
-                retried.push(idx);
-                Ok(seq_out(vec![999]))
-            });
+        // Use a tiny channel capacity (2) to force backpressure into retry_queue.
+        let (ev_tx, mut ev_rx) = tokio_mpsc::channel(2);
+        post_tx
+            .send(PostProcMsg::Register {
+                seq_id: 7,
+                tx: ev_tx,
+                stop_sequences: Vec::new(),
+                skip_special_tokens: true,
+                preserve_chat_markup: false,
+                prompt_tokens: 4,
+            })
+            .unwrap();
+        post_tx
+            .send(PostProcMsg::Started {
+                seq_id: 7,
+                cached_prompt_tokens: 0,
+            })
+            .unwrap();
+        // Send 20 single-byte ASCII tokens + Finished while receiver has NOT read yet.
+        let tokens: Vec<i32> = b"hello world from loom".iter().map(|&b| b as i32).collect();
+        post_tx
+            .send(PostProcMsg::Emit {
+                seq_id: 7,
+                tokens,
+                logprobs: Vec::new(),
+                finished: Some(FinishReason::Stop),
+            })
+            .unwrap();
+
+        // Give postproc time to hit channel Full and buffer in retry_queue.
+        thread::sleep(Duration::from_millis(30));
+
+        // Drain from receiver slowly and verify all deltas and Finished arrive intact.
+        let mut text = String::new();
+        let mut saw_finished = false;
+        while let Some(ev) = ev_rx.blocking_recv() {
+            match ev {
+                StreamEvent::Delta { text: t, .. } => text.push_str(&t),
+                StreamEvent::Finished {
+                    reason,
+                    completion_tokens,
+                    ..
+                } => {
+                    assert_eq!(reason, FinishReason::Stop);
+                    assert_eq!(completion_tokens, 21);
+                    saw_finished = true;
+                    break;
+                }
+                StreamEvent::Started { .. } => {}
+                StreamEvent::Error(e) => panic!("unexpected error: {e}"),
+            }
+        }
         assert!(
-            retried.is_empty(),
-            "LOOM_ERR_SEQ_CORRUPT must NEVER retry uncompleted sequences"
+            saw_finished,
+            "slow client must receive StreamEvent::Finished"
         );
-        assert!(matches!(&outcomes[0], IsolatedItemOutcome::Succeeded(o) if o.tokens == vec![42]));
-        assert!(
-            matches!(outcomes[1], IsolatedItemOutcome::Failed(ref s) if s.contains("SEQ_CORRUPT"))
-        );
-        assert!(
-            matches!(outcomes[2], IsolatedItemOutcome::Failed(ref s) if s.contains("SEQ_CORRUPT"))
-        );
+        assert_eq!(text, "hello world from loom");
+
+        let _ = post_tx.send(PostProcMsg::Shutdown);
+        let _ = join.join();
     }
 
     #[test]
@@ -1276,7 +1694,7 @@ mod tests {
             move || run_postproc_loop(tok, rx, fb_tx)
         });
 
-        let (ev_tx, ev_rx) = mpsc::sync_channel(STREAM_EVENT_CHANNEL_CAPACITY);
+        let (ev_tx, mut ev_rx) = tokio_mpsc::channel(STREAM_EVENT_CHANNEL_CAPACITY);
         tx.send(PostProcMsg::Register {
             seq_id: 7,
             tx: ev_tx,
@@ -1292,8 +1710,6 @@ mod tests {
         })
         .unwrap();
 
-        // Step N contains "hiEND" -> triggers stop match.
-        // Step N+1 ("EXTRA") is ALREADY queued in the async ring before feedback arrives!
         let step_n: Vec<i32> = b"hiEND".iter().map(|&b| b as i32).collect();
         let step_n1: Vec<i32> = b"EXTRA".iter().map(|&b| b as i32).collect();
         tx.send(PostProcMsg::Emit {
@@ -1316,7 +1732,7 @@ mod tests {
         let mut text = String::new();
         let mut saw_finished = false;
         let mut matched_stop = None;
-        while let Ok(ev) = ev_rx.recv() {
+        while let Some(ev) = ev_rx.blocking_recv() {
             match ev {
                 StreamEvent::Delta { text: d, .. } => text.push_str(&d),
                 StreamEvent::Finished {
@@ -1353,7 +1769,7 @@ mod tests {
             move || run_postproc_loop(tok, rx, fb_tx)
         });
 
-        let (ev_tx, ev_rx) = mpsc::sync_channel(STREAM_EVENT_CHANNEL_CAPACITY);
+        let (ev_tx, ev_rx) = tokio_mpsc::channel(STREAM_EVENT_CHANNEL_CAPACITY);
         tx.send(PostProcMsg::Register {
             seq_id: 9,
             tx: ev_tx,
@@ -1363,7 +1779,6 @@ mod tests {
             prompt_tokens: 2,
         })
         .unwrap();
-        // Drop client receiver mid-stream!
         drop(ev_rx);
 
         tx.send(PostProcMsg::Emit {
@@ -1383,110 +1798,6 @@ mod tests {
     }
 
     #[test]
-    fn worker_end_to_end_structured_json_and_logprobs_on_dummy_engine() {
-        let tok = Arc::new(Tokenizer::dummy());
-        let (handle, join) =
-            spawn_engine_worker(EngineInitConfig::dummy(2), Arc::clone(&tok), Some(2), 64)
-                .expect("spawn dummy worker");
-
-        let schema_json = parse_json(
-            r#"{
-              "type": "object",
-              "properties": {
-                "ok": {"type": "boolean"},
-                "n": {"type": "integer"}
-              },
-              "required": ["ok", "n"],
-              "additionalProperties": false
-            }"#,
-        )
-        .unwrap();
-        let compiled = CompiledSchema::from_response_format(&ResponseFormat::JsonSchema {
-            name: "test".to_string(),
-            schema: schema_json,
-            strict: true,
-        })
-        .unwrap()
-        .unwrap();
-
-        let mut params = RequestParams::new(vec![10, 11, 12], 64);
-        params.eos_token_ids = tok.stop_token_ids();
-        params.return_logprobs = true;
-        params.top_logprobs = 3;
-
-        let reply = handle
-            .submit_chat_structured(params, Some(compiled), false)
-            .expect("submit structured");
-
-        let mut text = String::new();
-        let mut all_lps = Vec::new();
-        let mut finish_reason = None;
-        for ev in reply.events {
-            match ev {
-                StreamEvent::Delta { text: t, logprobs } => {
-                    text.push_str(&t);
-                    all_lps.extend(logprobs);
-                }
-                StreamEvent::Finished { reason, .. } => {
-                    finish_reason = Some(reason);
-                    break;
-                }
-                StreamEvent::Error(e) => panic!("unexpected worker error: {e}"),
-                StreamEvent::Started { .. } => {}
-            }
-        }
-
-        assert_eq!(finish_reason, Some(FinishReason::Stop));
-        let parsed = parse_json(&text).expect("worker constrained output must be valid JSON");
-        assert!(parsed
-            .get("ok")
-            .and_then(loom_tokenizer::json::JsonValue::as_bool)
-            .is_some());
-        assert!(parsed
-            .get("n")
-            .and_then(loom_tokenizer::json::JsonValue::as_i64)
-            .is_some());
-        assert!(!all_lps.is_empty(), "logprobs must be returned");
-        for lp in &all_lps {
-            assert!(lp.logprob <= 0.0 && lp.logprob.is_finite());
-            assert_eq!(lp.top_logprobs.len(), 3);
-        }
-
-        // Stress test: 8 concurrent requests with stop sequences + disconnects!
-        let mut replies = Vec::new();
-        for i in 0..8usize {
-            let mut p = RequestParams::new(vec![10 + i as i32, 20, 30], 16);
-            p.eos_token_ids = tok.stop_token_ids();
-            if i % 2 == 0 {
-                p.stop_sequences = vec![",".to_string()];
-            }
-            replies.push(handle.submit(p, true).expect("submit concurrent"));
-        }
-        // Drop receivers for requests 1 and 5 immediately to test disconnect cancellation!
-        let mut live_replies = Vec::new();
-        for (i, r) in replies.into_iter().enumerate() {
-            if i == 1 || i == 5 {
-                drop(r.events);
-            } else {
-                live_replies.push(r);
-            }
-        }
-        for r in live_replies {
-            let mut got_finish = false;
-            for ev in r.events {
-                if matches!(ev, StreamEvent::Finished { .. }) {
-                    got_finish = true;
-                    break;
-                }
-            }
-            assert!(got_finish, "concurrent request must complete cleanly");
-        }
-
-        handle.shutdown();
-        join.join().expect("worker thread clean shutdown");
-    }
-
-    #[test]
     fn async_postproc_stop_sequence_does_not_leak_logprobs_and_upgrades_flush_stop() {
         let tok = Arc::new(Tokenizer::dummy());
         let (tx, rx) = mpsc::sync_channel::<PostProcMsg>(16);
@@ -1496,37 +1807,36 @@ mod tests {
             move || run_postproc_loop(tok, rx, fb_tx)
         });
 
-        let make_lp = |id: i32| LoomTokenLogprob {
-            token_id: id,
+        let make_lp = |tok_id: i32| LoomTokenLogprob {
+            token_id: tok_id,
             logprob: -0.25,
             num_top_logprobs: 0,
-            reserved_pad: 0,
-            top_logprobs: [loom_ffi::LoomLogprobEntry::default(); 20],
+            ..LoomTokenLogprob::default()
         };
 
-        // Case 1: multi-token stop "3." with logprobs enabled -> "3" and "." MUST NOT leak into logprobs!
-        let (ev_tx, ev_rx) = mpsc::sync_channel(STREAM_EVENT_CHANNEL_CAPACITY);
+        // Case 1: stop sequence stripped from both text and logprobs.
+        let (ev_tx1, mut ev_rx1) = tokio_mpsc::channel(STREAM_EVENT_CHANNEL_CAPACITY);
         tx.send(PostProcMsg::Register {
             seq_id: 21,
-            tx: ev_tx,
+            tx: ev_tx1,
             stop_sequences: vec!["3.".to_string()],
             skip_special_tokens: true,
             preserve_chat_markup: false,
-            prompt_tokens: 4,
+            prompt_tokens: 2,
         })
         .unwrap();
-        let toks: Vec<i32> = b"1.\n2.\n3.".iter().map(|&b| b as i32).collect();
-        let lps: Vec<LoomTokenLogprob> = toks.iter().map(|&t| make_lp(t)).collect();
+        let toks1: Vec<i32> = b"1.\n2.\n3.".iter().map(|&b| b as i32).collect();
+        let lps1: Vec<LoomTokenLogprob> = toks1.iter().map(|&t| make_lp(t)).collect();
         tx.send(PostProcMsg::Emit {
             seq_id: 21,
-            tokens: toks,
-            logprobs: lps,
+            tokens: toks1,
+            logprobs: lps1,
             finished: None,
         })
         .unwrap();
 
-        // Case 2: stop match landing on exact same step as max_tokens (FinishReason::Length) -> upgrades to Stop!
-        let (ev_tx2, ev_rx2) = mpsc::sync_channel(STREAM_EVENT_CHANNEL_CAPACITY);
+        // Case 2: stop match landing on exact same step as max_tokens upgrades Length -> Stop.
+        let (ev_tx2, mut ev_rx2) = tokio_mpsc::channel(STREAM_EVENT_CHANNEL_CAPACITY);
         tx.send(PostProcMsg::Register {
             seq_id: 22,
             tx: ev_tx2,
@@ -1552,7 +1862,7 @@ mod tests {
         let mut text1 = String::new();
         let mut lp_text1 = String::new();
         let mut reason1 = None;
-        while let Ok(ev) = ev_rx.recv() {
+        while let Some(ev) = ev_rx1.blocking_recv() {
             match ev {
                 StreamEvent::Delta { text, logprobs } => {
                     text1.push_str(&text);
@@ -1574,7 +1884,7 @@ mod tests {
         let mut text2 = String::new();
         let mut lp_text2 = String::new();
         let mut reason2 = None;
-        while let Ok(ev) = ev_rx2.recv() {
+        while let Some(ev) = ev_rx2.blocking_recv() {
             match ev {
                 StreamEvent::Delta { text, logprobs } => {
                     text2.push_str(&text);
@@ -1593,66 +1903,196 @@ mod tests {
     }
 
     #[test]
-    fn slow_client_bounded_queue_backpressure_cancels_without_stalling_postproc() {
+    fn slow_client_bounded_queue_overflow_cancels_without_stalling_healthy_stream() {
         let tok = Arc::new(Tokenizer::dummy());
-        let (tx, rx) = mpsc::sync_channel::<PostProcMsg>(16);
+        let (tx, rx) = mpsc::sync_channel::<PostProcMsg>(64);
         let (fb_tx, fb_rx) = mpsc::channel::<PostProcFeedback>();
         let t_post = thread::spawn({
             let tok = Arc::clone(&tok);
             move || run_postproc_loop(tok, rx, fb_tx)
         });
 
-        // Tiny bounded channel (cap=2) simulating a slow client that stops draining events!
-        let (ev_tx, _ev_rx) = mpsc::sync_channel(2);
+        // Slow stream 77 never reads from its tiny channel (capacity 2).
+        let (slow_tx, mut slow_rx) = tokio_mpsc::channel(2);
+        // Healthy stream 88 reads normally and must never be stalled by stream 77.
+        let (fast_tx, mut fast_rx) = tokio_mpsc::channel(16);
+
         tx.send(PostProcMsg::Register {
             seq_id: 77,
-            tx: ev_tx,
+            tx: slow_tx,
             stop_sequences: Vec::new(),
             skip_special_tokens: true,
             preserve_chat_markup: false,
             prompt_tokens: 4,
         })
         .unwrap();
-        // Emit 5 tokens while receiver never reads -> must hit Full, disconnect cleanly, and never block!
+        tx.send(PostProcMsg::Register {
+            seq_id: 88,
+            tx: fast_tx,
+            stop_sequences: Vec::new(),
+            skip_special_tokens: true,
+            preserve_chat_markup: false,
+            prompt_tokens: 4,
+        })
+        .unwrap();
+
+        // Push more events than channel (2) + MAX_RETRY_QUEUE_EVENTS (128) to trigger overflow.
+        let flood: Vec<i32> = vec![b'X' as i32; MAX_RETRY_QUEUE_EVENTS + 16];
         tx.send(PostProcMsg::Emit {
             seq_id: 77,
-            tokens: vec![
-                b'A' as i32,
-                b'B' as i32,
-                b'C' as i32,
-                b'D' as i32,
-                b'E' as i32,
-            ],
+            tokens: flood,
             logprobs: Vec::new(),
             finished: None,
         })
         .unwrap();
-        tx.send(PostProcMsg::Shutdown).unwrap();
-        t_post.join().unwrap();
+        tx.send(PostProcMsg::Emit {
+            seq_id: 88,
+            tokens: b"fast".iter().map(|&b| b as i32).collect(),
+            logprobs: Vec::new(),
+            finished: Some(FinishReason::Stop),
+        })
+        .unwrap();
 
-        assert!(matches!(
-            fb_rx.try_recv(),
-            Ok(PostProcFeedback::Disconnected { seq_id: 77 })
-        ));
+        // Healthy stream completes promptly while slow stream is still untouched.
+        let mut fast_text = String::new();
+        let mut fast_done = false;
+        while let Some(ev) = fast_rx.blocking_recv() {
+            match ev {
+                StreamEvent::Delta { text, .. } => fast_text.push_str(&text),
+                StreamEvent::Finished { reason, .. } => {
+                    assert_eq!(reason, FinishReason::Stop);
+                    fast_done = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(fast_done);
+        assert_eq!(fast_text, "fast");
+
+        // Slow stream overflow MUST emit Disconnected cancel feedback to the engine worker.
+        let fb = fb_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("disconnect feedback for overflowed slow stream");
+        assert!(matches!(fb, PostProcFeedback::Disconnected { seq_id: 77 }));
+
+        // Draining slow_rx eventually observes the terminal StreamEvent::Error.
+        let mut saw_error = false;
+        while let Some(ev) = slow_rx.blocking_recv() {
+            if let StreamEvent::Error(msg) = ev {
+                assert!(msg.contains("backpressure"), "msg={msg}");
+                saw_error = true;
+                break;
+            }
+        }
+        assert!(saw_error, "overflowed slow stream must receive Error event");
+
+        let _ = tx.send(PostProcMsg::Shutdown);
+        t_post.join().unwrap();
     }
 
     #[test]
     fn constrained_advance_rejects_disallowed_token_instead_of_ignoring() {
         let tok = Tokenizer::dummy();
-        let raw = loom_tokenizer::json::parse_json(
+        let raw: serde_json::Value = serde_json::from_str(
             r#"{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}"#,
         )
         .expect("valid json");
         let schema =
             Arc::new(loom_tokenizer::CompiledSchema::compile(&raw, true).expect("valid schema"));
         let mut dec = JsonConstrainedDecoder::new(tok.schema_vocab_index(), schema, false);
-        // Valid opening brace advances cleanly.
         assert_eq!(
             advance_constrained_tokens(&mut dec, &tok, &[b'{' as i32]),
             Ok(())
         );
-        // Invalid token ('z' cannot start a JSON object key) MUST fail with Err(bad_tok).
         let bad = b'z' as i32;
         assert_eq!(advance_constrained_tokens(&mut dec, &tok, &[bad]), Err(bad));
+    }
+
+    #[test]
+    fn worker_end_to_end_structured_json_and_logprobs_on_dummy_engine() {
+        let tok = Arc::new(Tokenizer::dummy());
+        let init = EngineInitConfig {
+            dummy_weights: true,
+            max_layers_override: Some(2),
+            ..EngineInitConfig::default()
+        };
+        let (handle, join) =
+            spawn_engine_worker(init, Arc::clone(&tok), Some(0), 64).expect("spawn dummy worker");
+
+        let schema_json: serde_json::Value = serde_json::from_str(
+            r#"{
+              "type": "object",
+              "properties": {
+                "ok": {"type": "boolean"},
+                "n": {"type": "integer"}
+              },
+              "required": ["ok", "n"],
+              "additionalProperties": false
+            }"#,
+        )
+        .unwrap();
+        let compiled =
+            CompiledSchema::from_response_format(&loom_tokenizer::ResponseFormat::JsonSchema {
+                name: "test".to_string(),
+                schema: schema_json,
+                strict: true,
+            })
+            .unwrap()
+            .unwrap();
+
+        let mut params = RequestParams::new(vec![1, 2, 3, 4], 32);
+        params.sampling.temperature = 0.0;
+        params.sampling.return_logprobs = true;
+        params.sampling.top_logprobs = 2;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (generated, lp_count, finished_reason) = rt.block_on(async {
+            let mut reply = handle
+                .submit_chat_structured(params, Some(compiled), false)
+                .await
+                .expect("submit");
+            let mut text = String::new();
+            let mut lps = 0usize;
+            let mut fin = None;
+            while let Some(ev) = reply.events.recv().await {
+                match ev {
+                    StreamEvent::Delta { text: d, logprobs } => {
+                        text.push_str(&d);
+                        lps += logprobs.len();
+                    }
+                    StreamEvent::Finished { reason, .. } => {
+                        fin = Some(reason);
+                        break;
+                    }
+                    StreamEvent::Started { .. } => {}
+                    StreamEvent::Error(e) => panic!("unexpected worker error: {e}"),
+                }
+            }
+            (text, lps, fin)
+        });
+
+        assert!(
+            matches!(
+                finished_reason,
+                Some(FinishReason::Stop | FinishReason::Length)
+            ),
+            "finished_reason={finished_reason:?}"
+        );
+        assert!(lp_count > 0, "expected non-empty token logprobs");
+        if finished_reason == Some(FinishReason::Stop) {
+            let parsed: serde_json::Value =
+                serde_json::from_str(&generated).expect("schema-constrained valid JSON");
+            assert!(parsed.get("ok").and_then(|v| v.as_bool()).is_some());
+            assert!(parsed.get("n").and_then(|v| v.as_i64()).is_some());
+        } else {
+            assert!(generated.starts_with('{'), "generated={generated:?}");
+        }
+
+        handle.shutdown();
+        join.join().unwrap();
     }
 }

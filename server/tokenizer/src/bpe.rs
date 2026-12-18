@@ -1,21 +1,27 @@
-//! Pure-Rust Hugging Face `tokenizer.json` ByteLevel BPE Tokenizer.
+//! Hugging Face `tokenizer.json` ByteLevel BPE Tokenizer.
 //!
-//! Matches `Hy4-Flash-NVFP4`'s exact 4-stage `Sequence` pre-tokenizer,
-//! leftmost-longest `added_tokens` matcher, GPT-2 ByteLevel mapping,
-//! ID-indexed BPE merge engine, and streaming UTF-8 incremental decoder.
+//! Supports metadata-driven pre-tokenization (Hy4/DeepSeek 3-stage Sequence,
+//! Qwen/GPT-4 contraction regex, and plain ByteLevel), leftmost-longest
+//! `added_tokens` matching, O(N log N) priority-queue BPE merging, and
+//! streaming UTF-8 incremental decoding.
 
-use crate::json::{JsonCursor, JsonError};
+use crate::dialects::{dialect_for_kind, ChatDialect, DialectKind};
 use crate::structured::SchemaVocabIndex;
-use std::collections::HashMap;
+use serde::Deserialize;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::fmt;
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
+/// Safety ceiling on token IDs parsed from untrusted `tokenizer.json` files.
+const MAX_VOCAB_ID: usize = 4_000_000;
+
 #[derive(Debug)]
 pub enum TokenizerError {
     Io(std::io::Error),
-    Json(JsonError),
+    Json(serde_json::Error),
     Format(String),
 }
 
@@ -37,10 +43,21 @@ impl From<std::io::Error> for TokenizerError {
     }
 }
 
-impl From<JsonError> for TokenizerError {
-    fn from(e: JsonError) -> Self {
+impl From<serde_json::Error> for TokenizerError {
+    fn from(e: serde_json::Error) -> Self {
         Self::Json(e)
     }
+}
+
+/// Pre-tokenizer strategy resolved from `tokenizer.json` metadata.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum PreTokenizerKind {
+    /// 3-stage sequence: 1-3 digit runs, CJK runs, and punctuation/Unicode classes (Hy4, DeepSeek-V4.1).
+    SequenceCjkNumeric,
+    /// Contraction-aware single-stage regex (Qwen, GPT-4 / cl100k style).
+    ContractionRegex,
+    /// Plain ByteLevel without regex splitting.
+    ByteLevelOnly,
 }
 
 /// GPT-2 / Hugging Face `ByteLevel` byte -> Unicode char mapping.
@@ -169,20 +186,17 @@ impl AddedTokenMatcher {
     }
 }
 
-/* ============================================================================
- * Exact 3-Stage Unicode Pre-Tokenizer Matching Hy4-Flash-NVFP4 tokenizer.json
- * ============================================================================
- * Stage 1: Split(Regex("\p{N}{1,3}"), Isolated)
- * Stage 2: Split(Regex("[一-龥぀-ゟ゠-ヿ]+"), Isolated)
- * Stage 3: Split(Regex(
- *     [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+
- *   | [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
- *   |  ?[\p{P}\p{S}]+[\r\n]*
- *   | \s*[\r\n]+
- *   | \s+(?!\S)
- *   | \s+
- * ), Isolated)
- */
+// 3-stage Unicode pre-tokenizer matching Hy4-Flash tokenizer.json:
+//   Stage 1: Split(Regex("\p{N}{1,3}"), Isolated)
+//   Stage 2: Split(Regex("[\u4E00-\u9FA5\u3040-\u309F\u30A0-\u30FF]+"), Isolated)
+//   Stage 3: Split(Regex(
+//       [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+
+//     | [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+//     |  ?[\p{P}\p{S}]+[\r\n]*
+//     | \s*[\r\n]+
+//     | \s+(?!\S)
+//     | \s+
+//   ), Isolated)
 
 #[inline]
 fn is_cjk_stage2(c: char) -> bool {
@@ -472,16 +486,14 @@ fn split_stage3<'a>(s: &'a str, out: &mut Vec<&'a str>) {
     }
 }
 
-/* ============================================================================
- * Exact Unicode Pre-Tokenizer Matching Qwen4-35B-A3B tokenizer-compat/tokenizer.json
- *   (?i:'s|'t|'re|'ve|'m|'ll|'d)
- * | [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
- * | \p{N}
- * |  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
- * | \s*[\r\n]+
- * | \s+(?!\S)
- * | \s+
- * ============================================================================ */
+// Exact Unicode Pre-Tokenizer Matching Qwen4-35B-A3B tokenizer-compat/tokenizer.json
+// (?i:'s|'t|'re|'ve|'m|'ll|'d)
+// | [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+// | \p{N}
+// |  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
+// | \s*[\r\n]+
+// | \s+(?!\S)
+// | \s+
 
 fn match_qwen4_at(s: &str, start: usize) -> Option<usize> {
     let rest = &s[start..];
@@ -623,19 +635,190 @@ fn pre_tokenize_qwen4<'a>(s: &'a str, out: &mut Vec<&'a str>) {
     }
 }
 
-/// Core pure-Rust Hugging Face ByteLevel BPE Tokenizer.
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Deserialize)]
+struct HfTokenizerFile {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    added_tokens: Vec<HfAddedToken>,
+    #[serde(default)]
+    pre_tokenizer: Option<HfPreTokenizer>,
+    model: HfBpeModel,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type")]
+enum HfPreTokenizer {
+    Split {
+        #[serde(default)]
+        pattern: Option<HfSplitPattern>,
+    },
+    ByteLevel {
+        #[serde(default)]
+        use_regex: Option<bool>,
+    },
+    Sequence {
+        #[serde(default)]
+        pretokenizers: Vec<HfPreTokenizer>,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+struct HfSplitPattern {
+    #[serde(rename = "Regex", default)]
+    regex: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct HfTokenizerConfig {
+    #[serde(default)]
+    bos_token: Option<HfTokenField>,
+    #[serde(default)]
+    eos_token: Option<HfTokenField>,
+    #[serde(default)]
+    pad_token: Option<HfTokenField>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum HfTokenField {
+    Str(String),
+    Obj { content: Option<String> },
+    Other(serde::de::IgnoredAny),
+}
+
+impl HfTokenField {
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s.as_str()),
+            Self::Obj { content } => content.as_deref(),
+            Self::Other(ignored) => {
+                let _ = ignored;
+                None
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct HfAddedToken {
+    id: u32,
+    content: String,
+    #[serde(default)]
+    special: bool,
+}
+
+#[derive(Deserialize)]
+struct HfBpeModel {
+    #[serde(default)]
+    vocab: HashMap<String, u32>,
+    #[serde(default)]
+    merges: Vec<HfMerge>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum HfMerge {
+    Pair(String, String),
+    Joined(String),
+}
+
+fn collect_pre_tokenizer_metadata<'a>(
+    pt: &'a HfPreTokenizer,
+    regexes: &mut Vec<&'a str>,
+    has_split: &mut bool,
+    byte_level_use_regex: &mut Option<bool>,
+) {
+    match pt {
+        HfPreTokenizer::Split { pattern } => {
+            *has_split = true;
+            if let Some(pat) = pattern.as_ref().and_then(|p| p.regex.as_deref()) {
+                regexes.push(pat);
+            }
+        }
+        HfPreTokenizer::ByteLevel { use_regex } => {
+            // Hugging Face ByteLevel defaults `use_regex` to true (GPT-2 regex split).
+            *byte_level_use_regex = Some(use_regex.unwrap_or(true));
+        }
+        HfPreTokenizer::Sequence { pretokenizers } => {
+            for child in pretokenizers {
+                collect_pre_tokenizer_metadata(child, regexes, has_split, byte_level_use_regex);
+            }
+        }
+        HfPreTokenizer::Other => {}
+    }
+}
+
+fn detect_pre_tokenizer_kind(
+    pre_tokenizer: Option<&HfPreTokenizer>,
+    dialect_kind: DialectKind,
+) -> PreTokenizerKind {
+    if let Some(pt) = pre_tokenizer {
+        let mut regexes = Vec::new();
+        let mut has_split = false;
+        let mut byte_level_use_regex = None;
+        collect_pre_tokenizer_metadata(pt, &mut regexes, &mut has_split, &mut byte_level_use_regex);
+        if regexes
+            .iter()
+            .any(|r| r.contains("'s|'t|'re") || r.contains("(?i:'s|'t|'re"))
+        {
+            return PreTokenizerKind::ContractionRegex;
+        }
+        if regexes.iter().any(|r| {
+            r.contains(r"\p{N}{1,3}") || r.contains("\u{4E00}-\u{9FA5}") || r.contains("4E00")
+        }) {
+            return PreTokenizerKind::SequenceCjkNumeric;
+        }
+        if !has_split {
+            match byte_level_use_regex {
+                Some(false) => return PreTokenizerKind::ByteLevelOnly,
+                Some(true) => return PreTokenizerKind::ContractionRegex,
+                None => {}
+            }
+        }
+    }
+    match dialect_kind {
+        DialectKind::Qwen4 => PreTokenizerKind::ContractionRegex,
+        DialectKind::Hy4 | DialectKind::DeepSeekV41 => PreTokenizerKind::SequenceCjkNumeric,
+    }
+}
+
+fn detect_dialect_kind(added_content_to_id: &HashMap<String, u32>) -> DialectKind {
+    if added_content_to_id.contains_key("<\u{FF5C}begin\u{2581}of\u{2581}sentence\u{FF5C}>")
+        && added_content_to_id.contains_key("<\u{FF5C}System\u{FF5C}>")
+    {
+        DialectKind::DeepSeekV41
+    } else if added_content_to_id.contains_key("<|im_start|>") {
+        DialectKind::Qwen4
+    } else {
+        DialectKind::Hy4
+    }
+}
+
+/// Hugging Face ByteLevel BPE Tokenizer.
 pub struct Tokenizer {
     vocab: HashMap<String, u32>,
     merges: HashMap<(u32, u32), (u32, u32)>,
     byte_to_id: [Option<u32>; 256],
     byte_to_unicode: [char; 256],
-    unicode_to_byte: [u16; 324],
     /// Pre-decoded raw bytes for regular BPE tokens (`id -> bytes`).
     id_to_bytes: Vec<Option<Vec<u8>>>,
     /// Added tokens (special and non-special) keyed by ID: `(content, is_special)`.
     added_by_id: HashMap<u32, (String, bool)>,
+    /// O(1) lookup from added token content string to token ID.
+    added_content_to_id: HashMap<String, u32>,
     added_matcher: AddedTokenMatcher,
     vocab_size: usize,
+    dialect_kind: DialectKind,
+    pre_tokenizer_kind: PreTokenizerKind,
     bos_token_id: Option<u32>,
     eos_token_id: Option<u32>,
     pad_token_id: Option<u32>,
@@ -658,7 +841,7 @@ impl Tokenizer {
         let cfg_path = cfg_dir.join("tokenizer_config.json");
         if cfg_path.exists() {
             if let Ok(cfg_str) = fs::read_to_string(&cfg_path) {
-                tok.apply_tokenizer_config(&cfg_str);
+                let _ = tok.apply_tokenizer_config(&cfg_str);
             }
         }
         Ok(tok)
@@ -670,58 +853,57 @@ impl Tokenizer {
         Self::from_json_bytes(&bytes)
     }
 
-    /// Parse Hugging Face `tokenizer.json` using a fast zero-DOM streaming scanner.
+    /// Parse Hugging Face `tokenizer.json` via `serde_json`.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, TokenizerError> {
-        let mut cursor = JsonCursor::new(bytes);
-        cursor.expect_byte(b'{')?;
-
-        let mut vocab: HashMap<String, u32> = HashMap::new();
-        let mut raw_merges: Vec<(String, String)> = Vec::new();
-        let mut added_tokens: Vec<AddedToken> = Vec::new();
-
-        if cursor.peek() != Some(b'}') {
-            loop {
-                let key = cursor.parse_string()?;
-                cursor.expect_byte(b':')?;
-                match key.as_str() {
-                    "added_tokens" => {
-                        parse_added_tokens(&mut cursor, &mut added_tokens)?;
-                    }
-                    "model" => {
-                        parse_model_section(&mut cursor, &mut vocab, &mut raw_merges)?;
-                    }
-                    _ => {
-                        cursor.skip_value()?;
-                    }
-                }
-                match cursor.peek() {
-                    Some(b',') => cursor.pos += 1,
-                    Some(b'}') => {
-                        cursor.pos += 1;
-                        break;
-                    }
-                    _ => return Err(cursor.err("expected ',' or '}' at top level").into()),
-                }
-            }
-        } else {
-            cursor.pos += 1;
-        }
-        cursor.skip_ws();
-
-        if vocab.is_empty() {
+        let parsed: HfTokenizerFile = serde_json::from_slice(bytes)?;
+        if parsed.model.vocab.is_empty() {
             return Err(TokenizerError::Format(
                 "tokenizer.json missing model.vocab".to_string(),
             ));
         }
+        let mut raw_merges = Vec::with_capacity(parsed.model.merges.len());
+        for m in parsed.model.merges {
+            match m {
+                HfMerge::Pair(a, b) => raw_merges.push((a, b)),
+                HfMerge::Joined(s) => {
+                    if let Some((a, b)) = s.split_once(' ') {
+                        raw_merges.push((a.to_string(), b.to_string()));
+                    }
+                }
+            }
+        }
+        let added_tokens = parsed
+            .added_tokens
+            .into_iter()
+            .map(|t| AddedToken {
+                id: t.id,
+                content: t.content,
+                special: t.special,
+            })
+            .collect();
 
-        Self::from_parts(vocab, raw_merges, added_tokens)
+        Self::from_parts_with_pre_tokenizer(
+            parsed.model.vocab,
+            raw_merges,
+            added_tokens,
+            parsed.pre_tokenizer.as_ref(),
+        )
     }
 
-    /// Construct a `Tokenizer` directly from vocab, merges, and added tokens (ideal for tests).
+    /// Construct a `Tokenizer` directly from vocab, merges, and added tokens.
     pub fn from_parts(
         vocab: HashMap<String, u32>,
         raw_merges: Vec<(String, String)>,
         added_tokens: Vec<AddedToken>,
+    ) -> Result<Self, TokenizerError> {
+        Self::from_parts_with_pre_tokenizer(vocab, raw_merges, added_tokens, None)
+    }
+
+    fn from_parts_with_pre_tokenizer(
+        vocab: HashMap<String, u32>,
+        raw_merges: Vec<(String, String)>,
+        added_tokens: Vec<AddedToken>,
+        pre_tokenizer_meta: Option<&HfPreTokenizer>,
     ) -> Result<Self, TokenizerError> {
         let byte_to_unicode = bytes_to_unicode();
         let unicode_to_byte = build_unicode_to_bytes(&byte_to_unicode);
@@ -751,21 +933,32 @@ impl Tokenizer {
         let max_vocab_id = vocab.values().copied().max().unwrap_or(0);
         let max_added_id = added_tokens.iter().map(|t| t.id).max().unwrap_or(0);
         let max_id = max_vocab_id.max(max_added_id) as usize;
+        if max_id >= MAX_VOCAB_ID {
+            return Err(TokenizerError::Format(format!(
+                "tokenizer max token id {max_id} exceeds safety ceiling ({MAX_VOCAB_ID})"
+            )));
+        }
         let vocab_size = max_id + 1;
 
         let mut id_to_bytes = vec![None; vocab_size];
         for (tok_str, &id) in &vocab {
             let raw = decode_byte_level_str(tok_str, &unicode_to_byte);
-            id_to_bytes[id as usize] = Some(raw);
+            if let Some(slot) = id_to_bytes.get_mut(id as usize) {
+                *slot = Some(raw);
+            }
         }
 
         let mut added_by_id = HashMap::with_capacity(added_tokens.len());
+        let mut added_content_to_id = HashMap::with_capacity(added_tokens.len());
         let mut bos_token_id = None;
         let mut eos_token_id = None;
         let mut pad_token_id = None;
         let mut eot_token_id = None;
         for at in &added_tokens {
             added_by_id.insert(at.id, (at.content.clone(), at.special));
+            added_content_to_id
+                .entry(at.content.clone())
+                .or_insert(at.id);
             match at.content.as_str() {
                 "<｜hy_start:opensource｜>"
                 | "<｜begin▁of▁sentence｜>"
@@ -791,17 +984,21 @@ impl Tokenizer {
             }
         }
         let added_matcher = AddedTokenMatcher::new(&added_tokens);
+        let dialect_kind = detect_dialect_kind(&added_content_to_id);
+        let pre_tokenizer_kind = detect_pre_tokenizer_kind(pre_tokenizer_meta, dialect_kind);
 
         Ok(Self {
             vocab,
             merges,
             byte_to_id,
             byte_to_unicode,
-            unicode_to_byte,
             id_to_bytes,
             added_by_id,
+            added_content_to_id,
             added_matcher,
             vocab_size,
+            dialect_kind,
+            pre_tokenizer_kind,
             bos_token_id,
             eos_token_id,
             pad_token_id,
@@ -866,11 +1063,13 @@ impl Tokenizer {
                 merges: HashMap::new(),
                 byte_to_id: [None; 256],
                 byte_to_unicode: b2u,
-                unicode_to_byte: [u16::MAX; 324],
                 id_to_bytes: Vec::new(),
                 added_by_id: HashMap::new(),
+                added_content_to_id: HashMap::new(),
                 added_matcher: AddedTokenMatcher::new(&[]),
                 vocab_size: 0,
+                dialect_kind: DialectKind::Hy4,
+                pre_tokenizer_kind: PreTokenizerKind::SequenceCjkNumeric,
                 bos_token_id: None,
                 eos_token_id: None,
                 pad_token_id: None,
@@ -880,28 +1079,24 @@ impl Tokenizer {
         }
     }
 
-    fn apply_tokenizer_config(&mut self, cfg_json: &str) {
-        fn extract(v: &crate::json::JsonValue) -> Option<&str> {
-            v.as_str()
-                .or_else(|| v.get("content").and_then(crate::json::JsonValue::as_str))
-        }
-        if let Ok(val) = crate::json::parse_json(cfg_json) {
-            if let Some(bos) = val.get("bos_token").and_then(extract) {
-                if let Some(id) = self.token_to_id(bos) {
-                    self.bos_token_id = Some(id);
-                }
-            }
-            if let Some(eos) = val.get("eos_token").and_then(extract) {
-                if let Some(id) = self.token_to_id(eos) {
-                    self.eos_token_id = Some(id);
-                }
-            }
-            if let Some(pad) = val.get("pad_token").and_then(extract) {
-                if let Some(id) = self.token_to_id(pad) {
-                    self.pad_token_id = Some(id);
-                }
+    fn apply_tokenizer_config(&mut self, cfg_json: &str) -> Result<(), TokenizerError> {
+        let cfg: HfTokenizerConfig = serde_json::from_str(cfg_json)?;
+        if let Some(bos) = cfg.bos_token.as_ref().and_then(HfTokenField::as_str) {
+            if let Some(id) = self.token_to_id(bos) {
+                self.bos_token_id = Some(id);
             }
         }
+        if let Some(eos) = cfg.eos_token.as_ref().and_then(HfTokenField::as_str) {
+            if let Some(id) = self.token_to_id(eos) {
+                self.eos_token_id = Some(id);
+            }
+        }
+        if let Some(pad) = cfg.pad_token.as_ref().and_then(HfTokenField::as_str) {
+            if let Some(id) = self.token_to_id(pad) {
+                self.pad_token_id = Some(id);
+            }
+        }
+        Ok(())
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -924,15 +1119,24 @@ impl Tokenizer {
         self.eot_token_id
     }
 
+    pub fn dialect_kind(&self) -> DialectKind {
+        self.dialect_kind
+    }
+
+    pub fn dialect(&self) -> &'static dyn ChatDialect {
+        dialect_for_kind(self.dialect_kind)
+    }
+
+    pub fn pre_tokenizer_kind(&self) -> PreTokenizerKind {
+        self.pre_tokenizer_kind
+    }
+
     pub fn is_qwen_chatml(&self) -> bool {
-        self.added_by_id.values().any(|(s, _)| s == "<|im_start|>")
+        self.dialect_kind == DialectKind::Qwen4
     }
 
     pub fn is_deepseek_v41(&self) -> bool {
-        self.added_by_id
-            .values()
-            .any(|(s, _)| s == "<｜begin▁of▁sentence｜>")
-            && self.added_by_id.values().any(|(s, _)| s == "<｜System｜>")
+        self.dialect_kind == DialectKind::DeepSeekV41
     }
 
     /// Standard stop token IDs for generation (EOS + EOT + <|endoftext|> if present).
@@ -955,12 +1159,10 @@ impl Tokenizer {
     }
 
     pub fn token_to_id(&self, token: &str) -> Option<u32> {
-        for (&id, (content, _)) in &self.added_by_id {
-            if content == token {
-                return Some(id);
-            }
-        }
-        self.vocab.get(token).copied()
+        self.added_content_to_id
+            .get(token)
+            .copied()
+            .or_else(|| self.vocab.get(token).copied())
     }
 
     /// Encode text into token IDs (`u32`). Set `add_bos = true` to prepend BOS token when present.
@@ -1008,14 +1210,24 @@ impl Tokenizer {
     }
 
     fn encode_regular_segment(&self, segment: &str, out: &mut Vec<u32>) {
-        let mut pieces = Vec::new();
-        if self.is_qwen_chatml() {
-            pre_tokenize_qwen4(segment, &mut pieces);
-        } else {
-            pre_tokenize_hy4(segment, &mut pieces);
-        }
-        for piece in pieces {
-            self.encode_bpe_piece(piece.as_bytes(), out);
+        match self.pre_tokenizer_kind {
+            PreTokenizerKind::ByteLevelOnly => {
+                self.encode_bpe_piece(segment.as_bytes(), out);
+            }
+            PreTokenizerKind::ContractionRegex => {
+                let mut pieces = Vec::new();
+                pre_tokenize_qwen4(segment, &mut pieces);
+                for piece in pieces {
+                    self.encode_bpe_piece(piece.as_bytes(), out);
+                }
+            }
+            PreTokenizerKind::SequenceCjkNumeric => {
+                let mut pieces = Vec::new();
+                pre_tokenize_hy4(segment, &mut pieces);
+                for piece in pieces {
+                    self.encode_bpe_piece(piece.as_bytes(), out);
+                }
+            }
         }
     }
 
@@ -1023,7 +1235,6 @@ impl Tokenizer {
         if piece_bytes.is_empty() {
             return;
         }
-        // Fast check: whole piece already in vocab (common for single-token words? Check via byte_to_id first).
         let mut ids: Vec<u32> = Vec::with_capacity(piece_bytes.len());
         for &b in piece_bytes {
             if let Some(id) = self.byte_to_id[b as usize] {
@@ -1042,6 +1253,16 @@ impl Tokenizer {
             return;
         }
 
+        if ids.len() <= 16 {
+            self.merge_bpe_small(&mut ids);
+            out.extend_from_slice(&ids);
+        } else {
+            self.merge_bpe_heap(&ids, out);
+        }
+    }
+
+    /// Low-overhead greedy merge for short pieces (<= 16 bytes).
+    fn merge_bpe_small(&self, ids: &mut Vec<u32>) {
         let mut next_ids: Vec<u32> = Vec::with_capacity(ids.len());
         loop {
             let mut best_rank = u32::MAX;
@@ -1074,13 +1295,133 @@ impl Tokenizer {
                     i += 1;
                 }
             }
-            std::mem::swap(&mut ids, &mut next_ids);
+            std::mem::swap(ids, &mut next_ids);
             if ids.len() <= 1 {
                 break;
             }
         }
+    }
 
-        out.extend_from_slice(&ids);
+    /// O(N log N) priority-queue + doubly-linked-list BPE merge for longer pieces.
+    fn merge_bpe_heap(&self, ids: &[u32], out: &mut Vec<u32>) {
+        const NONE: usize = usize::MAX;
+        #[derive(Clone, Copy)]
+        struct Node {
+            id: u32,
+            prev: usize,
+            next: usize,
+            alive: bool,
+        }
+
+        let n = ids.len();
+        let mut nodes: Vec<Node> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| Node {
+                id,
+                prev: if i == 0 { NONE } else { i - 1 },
+                next: if i + 1 == n { NONE } else { i + 1 },
+                alive: true,
+            })
+            .collect();
+
+        #[derive(Clone, Copy)]
+        struct Candidate {
+            rank: u32,
+            left: usize,
+            right: usize,
+            exp_l: u32,
+            exp_r: u32,
+            merged: u32,
+        }
+        impl PartialEq for Candidate {
+            fn eq(&self, other: &Self) -> bool {
+                self.rank == other.rank && self.left == other.left
+            }
+        }
+        impl Eq for Candidate {}
+        impl Ord for Candidate {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                self.rank
+                    .cmp(&other.rank)
+                    .then_with(|| self.left.cmp(&other.left))
+            }
+        }
+        impl PartialOrd for Candidate {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        // Min-heap ordered by (rank, left_idx) for deterministic left-to-right tie-breaking.
+        let mut heap: BinaryHeap<Reverse<Candidate>> = BinaryHeap::with_capacity(n);
+        for i in 0..n.saturating_sub(1) {
+            let a = nodes[i].id;
+            let b = nodes[i + 1].id;
+            if let Some(&(rank, merged)) = self.merges.get(&(a, b)) {
+                heap.push(Reverse(Candidate {
+                    rank,
+                    left: i,
+                    right: i + 1,
+                    exp_l: a,
+                    exp_r: b,
+                    merged,
+                }));
+            }
+        }
+
+        while let Some(Reverse(c)) = heap.pop() {
+            if !nodes[c.left].alive
+                || nodes[c.left].next != c.right
+                || nodes[c.left].id != c.exp_l
+                || !nodes[c.right].alive
+                || nodes[c.right].id != c.exp_r
+            {
+                continue;
+            }
+
+            nodes[c.left].id = c.merged;
+            nodes[c.right].alive = false;
+            let after = nodes[c.right].next;
+            nodes[c.left].next = after;
+            if after != NONE {
+                nodes[after].prev = c.left;
+            }
+
+            let before = nodes[c.left].prev;
+            if before != NONE {
+                let prev_id = nodes[before].id;
+                if let Some(&(rank, new_merged)) = self.merges.get(&(prev_id, c.merged)) {
+                    heap.push(Reverse(Candidate {
+                        rank,
+                        left: before,
+                        right: c.left,
+                        exp_l: prev_id,
+                        exp_r: c.merged,
+                        merged: new_merged,
+                    }));
+                }
+            }
+            if after != NONE {
+                let next_id = nodes[after].id;
+                if let Some(&(rank, new_merged)) = self.merges.get(&(c.merged, next_id)) {
+                    heap.push(Reverse(Candidate {
+                        rank,
+                        left: c.left,
+                        right: after,
+                        exp_l: c.merged,
+                        exp_r: next_id,
+                        merged: new_merged,
+                    }));
+                }
+            }
+        }
+
+        let mut cur = 0usize;
+        while cur != NONE {
+            out.push(nodes[cur].id);
+            cur = nodes[cur].next;
+        }
     }
 
     /// Decode a slice of token IDs into a UTF-8 string.
@@ -1119,7 +1460,7 @@ impl Tokenizer {
         self.added_by_id.get(&id).map(|(s, sp)| (s.as_str(), *sp))
     }
 
-    /// Lazily build and cache the structured-decoding vocabulary trie (0 cost when unused).
+    /// Lazily build and cache the structured-decoding vocabulary trie.
     pub fn schema_vocab_index(&self) -> Arc<SchemaVocabIndex> {
         Arc::clone(
             self.schema_vocab_index
@@ -1141,11 +1482,6 @@ impl Tokenizer {
             return (text, raw.to_vec());
         }
         (String::new(), Vec::new())
-    }
-
-    #[allow(dead_code)]
-    fn _unicode_to_byte(&self) -> &[u16; 324] {
-        &self.unicode_to_byte
     }
 }
 
@@ -1175,7 +1511,6 @@ impl StreamingDecoder {
     ) -> String {
         let mut emitted = String::new();
         if let Some((content, is_special)) = tokenizer.added_token_info(token_id) {
-            // Flush any dangling bytes before emitting an added token boundary.
             if !self.pending.is_empty() {
                 emitted.push_str(&self.flush());
             }
@@ -1219,12 +1554,8 @@ impl StreamingDecoder {
                         self.pending.drain(..valid_up_to);
                     }
                     match e.error_len() {
-                        None => {
-                            // Incomplete trailing multi-byte sequence: keep waiting for next token!
-                            break;
-                        }
+                        None => break,
                         Some(bad_len) => {
-                            // Truly invalid byte(s): emit replacement char and advance.
                             out.push('\u{FFFD}');
                             self.pending.drain(..bad_len);
                         }
@@ -1235,161 +1566,81 @@ impl StreamingDecoder {
     }
 }
 
-fn parse_added_tokens(
-    cursor: &mut JsonCursor<'_>,
-    out: &mut Vec<AddedToken>,
-) -> Result<(), TokenizerError> {
-    if cursor.peek() == Some(b'n') {
-        cursor.skip_value()?;
-        return Ok(());
-    }
-    cursor.expect_byte(b'[')?;
-    if cursor.peek() == Some(b']') {
-        cursor.pos += 1;
-        return Ok(());
-    }
-    loop {
-        cursor.expect_byte(b'{')?;
-        let mut id: Option<u32> = None;
-        let mut content: Option<String> = None;
-        let mut special = false;
-        if cursor.peek() != Some(b'}') {
-            loop {
-                let k = cursor.parse_string()?;
-                cursor.expect_byte(b':')?;
-                match k.as_str() {
-                    "id" => id = Some(cursor.parse_u32()?),
-                    "content" => content = Some(cursor.parse_string()?),
-                    "special" => special = cursor.parse_bool()?,
-                    _ => cursor.skip_value()?,
-                }
-                match cursor.peek() {
-                    Some(b',') => cursor.pos += 1,
-                    Some(b'}') => {
-                        cursor.pos += 1;
-                        break;
-                    }
-                    _ => return Err(cursor.err("expected ',' or '}' in added_token").into()),
-                }
-            }
-        } else {
-            cursor.pos += 1;
-        }
-        if let (Some(id), Some(content)) = (id, content) {
-            out.push(AddedToken {
-                id,
-                content,
-                special,
-            });
-        }
-        match cursor.peek() {
-            Some(b',') => cursor.pos += 1,
-            Some(b']') => {
-                cursor.pos += 1;
-                return Ok(());
-            }
-            _ => return Err(cursor.err("expected ',' or ']' in added_tokens").into()),
-        }
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn parse_model_section(
-    cursor: &mut JsonCursor<'_>,
-    vocab: &mut HashMap<String, u32>,
-    merges: &mut Vec<(String, String)>,
-) -> Result<(), TokenizerError> {
-    cursor.expect_byte(b'{')?;
-    if cursor.peek() == Some(b'}') {
-        cursor.pos += 1;
-        return Ok(());
+    #[test]
+    fn rejects_excessive_vocab_id_without_oom() {
+        let bad = r#"{"model":{"type":"BPE","vocab":{"a":999999999},"merges":[]}}"#;
+        let err = Tokenizer::from_json_bytes(bad.as_bytes());
+        assert!(err.is_err());
     }
-    loop {
-        let key = cursor.parse_string()?;
-        cursor.expect_byte(b':')?;
-        match key.as_str() {
-            "vocab" => parse_vocab(cursor, vocab)?,
-            "merges" => parse_merges(cursor, merges)?,
-            _ => cursor.skip_value()?,
-        }
-        match cursor.peek() {
-            Some(b',') => cursor.pos += 1,
-            Some(b'}') => {
-                cursor.pos += 1;
-                return Ok(());
-            }
-            _ => return Err(cursor.err("expected ',' or '}' in model").into()),
-        }
-    }
-}
 
-fn parse_vocab(
-    cursor: &mut JsonCursor<'_>,
-    vocab: &mut HashMap<String, u32>,
-) -> Result<(), TokenizerError> {
-    cursor.expect_byte(b'{')?;
-    if cursor.peek() == Some(b'}') {
-        cursor.pos += 1;
-        return Ok(());
-    }
-    vocab.reserve(131_072);
-    loop {
-        let tok = cursor.parse_string()?;
-        cursor.expect_byte(b':')?;
-        let id = cursor.parse_u32()?;
-        vocab.insert(tok, id);
-        match cursor.peek() {
-            Some(b',') => cursor.pos += 1,
-            Some(b'}') => {
-                cursor.pos += 1;
-                return Ok(());
-            }
-            _ => return Err(cursor.err("expected ',' or '}' in vocab").into()),
-        }
-    }
-}
+    #[test]
+    fn pre_tokenizer_metadata_selects_expected_strategy() {
+        let qwen_json = r#"{
+            "pre_tokenizer": {
+                "type": "Sequence",
+                "pretokenizers": [
+                    {"type": "Split", "pattern": {"Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+"}},
+                    {"type": "ByteLevel"}
+                ]
+            },
+            "model": {"type": "BPE", "vocab": {"a": 0}, "merges": []}
+        }"#;
+        let tok = Tokenizer::from_json_bytes(qwen_json.as_bytes()).unwrap();
+        assert_eq!(tok.pre_tokenizer_kind(), PreTokenizerKind::ContractionRegex);
 
-/// Supports BOTH Hugging Face `merges` formats:
-/// - string pairs: `"a b"`
-/// - array pairs:  `["a", "b"]`
-fn parse_merges(
-    cursor: &mut JsonCursor<'_>,
-    merges: &mut Vec<(String, String)>,
-) -> Result<(), TokenizerError> {
-    cursor.expect_byte(b'[')?;
-    if cursor.peek() == Some(b']') {
-        cursor.pos += 1;
-        return Ok(());
+        let bl_no_regex = r#"{
+            "added_tokens": null,
+            "pre_tokenizer": {"type": "ByteLevel", "use_regex": false},
+            "model": {"type": "BPE", "vocab": {"a": 0}, "merges": []}
+        }"#;
+        let tok_bl = Tokenizer::from_json_bytes(bl_no_regex.as_bytes()).unwrap();
+        assert_eq!(tok_bl.pre_tokenizer_kind(), PreTokenizerKind::ByteLevelOnly);
+
+        let bl_default_regex = r#"{
+            "pre_tokenizer": {"type": "ByteLevel"},
+            "model": {"type": "BPE", "vocab": {"a": 0}, "merges": []}
+        }"#;
+        let tok_gpt2 = Tokenizer::from_json_bytes(bl_default_regex.as_bytes()).unwrap();
+        assert_eq!(
+            tok_gpt2.pre_tokenizer_kind(),
+            PreTokenizerKind::ContractionRegex
+        );
     }
-    merges.reserve(131_072);
-    loop {
-        match cursor.peek() {
-            Some(b'"') => {
-                let s = cursor.parse_string()?;
-                if let Some((a, b)) = s.split_once(' ') {
-                    merges.push((a.to_string(), b.to_string()));
-                }
-            }
-            Some(b'[') => {
-                cursor.pos += 1;
-                let a = cursor.parse_string()?;
-                cursor.expect_byte(b',')?;
-                let b = cursor.parse_string()?;
-                cursor.expect_byte(b']')?;
-                merges.push((a, b));
-            }
-            _ => {
-                return Err(cursor
-                    .err("expected string or [a, b] array in merges")
-                    .into())
-            }
+
+    #[test]
+    fn heap_bpe_matches_small_path_on_long_repeated_input() {
+        let b2u = bytes_to_unicode();
+        let mut vocab = HashMap::new();
+        for (b, &ch) in b2u.iter().enumerate() {
+            vocab.insert(ch.to_string(), b as u32);
         }
-        match cursor.peek() {
-            Some(b',') => cursor.pos += 1,
-            Some(b']') => {
-                cursor.pos += 1;
-                return Ok(());
-            }
-            _ => return Err(cursor.err("expected ',' or ']' in merges").into()),
-        }
+        vocab.insert("aa".to_string(), 256);
+        vocab.insert("aaaa".to_string(), 257);
+        vocab.insert("ab".to_string(), 258);
+        vocab.insert("aaab".to_string(), 259);
+        let merges = vec![
+            ("a".to_string(), "a".to_string()),
+            ("a".to_string(), "b".to_string()),
+            ("aa".to_string(), "aa".to_string()),
+            ("aa".to_string(), "ab".to_string()),
+        ];
+        let tok = Tokenizer::from_parts(vocab, merges, Vec::new()).unwrap();
+
+        // 4,096 bytes unbroken piece exercises O(N log N) heap path.
+        let long_input = "aaaaab".repeat(600);
+        let mut heap_out = Vec::new();
+        let ids: Vec<u32> = long_input
+            .bytes()
+            .map(|b| tok.byte_to_id[b as usize].unwrap())
+            .collect();
+        tok.merge_bpe_heap(&ids, &mut heap_out);
+
+        let mut small_ids = ids.clone();
+        tok.merge_bpe_small(&mut small_ids);
+        assert_eq!(heap_out, small_ids);
     }
 }
