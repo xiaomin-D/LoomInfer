@@ -1,10 +1,23 @@
 //! `Qwen4ChatTemplate` matching `Qwen4-35B-A3B-NVFP4/tokenizer-compat/chat_template.jinja`.
 
-use crate::dialects::{ChatDialect, ChatMessage, ChatRole, ChatTemplateOptions, ReasoningEffort};
-use crate::json::{parse_json, push_json_value, JsonValue};
+use crate::dialects::dialect::push_py_json;
+use crate::dialects::{
+    ChatDialect, ChatMessage, ChatRole, ChatTemplateOptions, DialectKind, ReasoningEffort,
+    ToolDefinition, THOUGHT_BEGIN_TOKEN, THOUGHT_END_TOKEN,
+};
+use serde_json::Value;
 
 pub const QWEN_TOOL_CALL_BEGIN_TOKEN: &str = "<tool_call>";
 pub const QWEN_TOOL_CALL_END_TOKEN: &str = "</tool_call>";
+
+const QWEN4_PRESERVED_TOKENS: &[&str] = &[
+    "<think>",
+    "</think>",
+    THOUGHT_BEGIN_TOKEN,
+    THOUGHT_END_TOKEN,
+    QWEN_TOOL_CALL_BEGIN_TOKEN,
+    QWEN_TOOL_CALL_END_TOKEN,
+];
 
 /// Formatter mirroring `Qwen4-35B-A3B-NVFP4/tokenizer-compat/chat_template.jinja`.
 pub struct Qwen4ChatTemplate;
@@ -16,7 +29,7 @@ impl Qwen4ChatTemplate {
 
     pub fn format_with_tools(
         messages: &[ChatMessage],
-        tools: &[JsonValue],
+        tools: &[ToolDefinition],
         opts: &ChatTemplateOptions,
     ) -> String {
         let mut out = String::new();
@@ -36,7 +49,8 @@ impl Qwen4ChatTemplate {
         if !tools.is_empty() {
             out.push_str("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
             for tool in tools {
-                push_json_value(&mut out, tool);
+                let wire = tool.to_openai_prompt_value();
+                push_py_json(&mut out, &wire);
                 out.push('\n');
             }
             out.push_str("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
@@ -75,17 +89,15 @@ impl Qwen4ChatTemplate {
                             out.push_str("\n<function=");
                             out.push_str(&tc.name);
                             out.push_str(">\n");
-                            if let Ok(JsonValue::Object(entries)) = parse_json(&tc.arguments) {
-                                for (k, v) in entries {
-                                    out.push_str("<parameter=");
-                                    out.push_str(&k);
-                                    out.push_str(">\n");
-                                    match v {
-                                        JsonValue::String(s) => out.push_str(&s),
-                                        other => push_json_value(&mut out, &other),
-                                    }
-                                    out.push_str("\n</parameter>\n");
+                            for (k, v) in &tc.arguments {
+                                out.push_str("<parameter=");
+                                out.push_str(k);
+                                out.push_str(">\n");
+                                match v {
+                                    Value::String(s) => out.push_str(s),
+                                    other => push_py_json(&mut out, other),
                                 }
+                                out.push_str("\n</parameter>\n");
                             }
                             out.push_str("</function>\n");
                             out.push_str(QWEN_TOOL_CALL_END_TOKEN);
@@ -119,6 +131,10 @@ impl Qwen4ChatTemplate {
 }
 
 impl ChatDialect for Qwen4ChatTemplate {
+    fn kind(&self) -> DialectKind {
+        DialectKind::Qwen4
+    }
+
     fn name(&self) -> &'static str {
         "qwen4"
     }
@@ -127,10 +143,14 @@ impl ChatDialect for Qwen4ChatTemplate {
         ("<think>", "</think>")
     }
 
+    fn preserved_markup_tokens(&self) -> &'static [&'static str] {
+        QWEN4_PRESERVED_TOKENS
+    }
+
     fn format_with_tools(
         &self,
         messages: &[ChatMessage],
-        tools: &[JsonValue],
+        tools: &[ToolDefinition],
         opts: &ChatTemplateOptions,
     ) -> String {
         Self::format_with_tools(messages, tools, opts)

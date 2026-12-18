@@ -1,20 +1,29 @@
-//! Zero-dependency incremental JSON / JSON-Schema constrained decoding engine.
+//! Incremental JSON / JSON-Schema constrained decoding engine.
 //!
 //! Compiles OpenAI `response_format` (`json_object` / `json_schema`) into a flat
 //! schema arena and drives an exact byte-level RFC 8259 / RFC 3629 state machine
 //! over a lazily-cached compact vocabulary trie (`OnceLock` on [`Tokenizer`]).
 //!
-//! - **Zero external crates** (pure `std` only).
 //! - **Zero startup overhead** when `response_format` is absent (lazy `VocabIndex`).
 //! - **Sub-millisecond per-step logit bitset generation**: fast-path `memcpy` of
 //!   precomputed plain-string token bitset + prefix-pruned compact CSR byte trie
 //!   + per-decoder state cache.
 
 use crate::bpe::Tokenizer;
-use crate::json::{json_escape, JsonValue};
+use crate::dialects::ALL_THINK_CLOSE_TAGS;
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
+
+fn json_escape_inner(s: &str) -> Vec<u8> {
+    let escaped = serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""));
+    escaped
+        .as_bytes()
+        .get(1..escaped.len().saturating_sub(1))
+        .unwrap_or(s.as_bytes())
+        .to_vec()
+}
 
 const MAX_SCHEMA_DEPTH: usize = 32;
 const MAX_ACTIVE_BRANCHES: usize = 32;
@@ -39,7 +48,7 @@ pub enum ResponseFormat {
     JsonObject,
     JsonSchema {
         name: String,
-        schema: JsonValue,
+        schema: Value,
         strict: bool,
     },
 }
@@ -50,9 +59,7 @@ impl ResponseFormat {
     }
 }
 
-/* ============================================================================
- * Compact CSR Byte Trie over Vocabulary Tokens
- * ============================================================================ */
+// Compact CSR Byte Trie over Vocabulary Tokens
 
 #[derive(Default)]
 struct BuildTrieNode {
@@ -262,9 +269,7 @@ fn get_bit(words: &[u64], idx: usize) -> bool {
     words.get(w).is_some_and(|&word| ((word >> b) & 1) != 0)
 }
 
-/* ============================================================================
- * JSON Schema Arena Compiler
- * ============================================================================ */
+// JSON Schema Arena Compiler
 
 #[derive(Debug, Clone)]
 struct PropSpec {
@@ -341,7 +346,7 @@ impl CompiledSchema {
         }
     }
 
-    pub fn compile(root_schema: &JsonValue, strict_default: bool) -> Result<Self, StructuredError> {
+    pub fn compile(root_schema: &Value, strict_default: bool) -> Result<Self, StructuredError> {
         let mut compiler = SchemaCompiler {
             root_doc: root_schema,
             nodes: vec![SchemaNode::AnyJson],
@@ -359,7 +364,7 @@ impl CompiledSchema {
 }
 
 struct SchemaCompiler<'a> {
-    root_doc: &'a JsonValue,
+    root_doc: &'a Value,
     nodes: Vec<SchemaNode>,
     any_json_id: usize,
     ref_cache: HashMap<String, usize>,
@@ -373,7 +378,7 @@ impl<'a> SchemaCompiler<'a> {
         id
     }
 
-    fn resolve_ref(&self, ref_str: &str) -> Result<&'a JsonValue, StructuredError> {
+    fn resolve_ref(&self, ref_str: &str) -> Result<&'a Value, StructuredError> {
         if ref_str == "#" {
             return Ok(self.root_doc);
         }
@@ -392,16 +397,16 @@ impl<'a> SchemaCompiler<'a> {
         Ok(cur)
     }
 
-    fn compile_const_value(&mut self, val: &JsonValue) -> Result<usize, StructuredError> {
+    fn compile_const_value(&mut self, val: &Value) -> Result<usize, StructuredError> {
         match val {
-            JsonValue::Null => Ok(self.alloc(SchemaNode::ConstLiteral(b"null".to_vec()))),
-            JsonValue::Bool(true) => Ok(self.alloc(SchemaNode::ConstLiteral(b"true".to_vec()))),
-            JsonValue::Bool(false) => Ok(self.alloc(SchemaNode::ConstLiteral(b"false".to_vec()))),
-            JsonValue::Number(_) | JsonValue::String(_) => {
-                let s = val.to_json_string();
+            Value::Null => Ok(self.alloc(SchemaNode::ConstLiteral(b"null".to_vec()))),
+            Value::Bool(true) => Ok(self.alloc(SchemaNode::ConstLiteral(b"true".to_vec()))),
+            Value::Bool(false) => Ok(self.alloc(SchemaNode::ConstLiteral(b"false".to_vec()))),
+            Value::Number(_) | Value::String(_) => {
+                let s = serde_json::to_string(val).map_err(|e| StructuredError(e.to_string()))?;
                 Ok(self.alloc(SchemaNode::ConstLiteral(s.into_bytes())))
             }
-            JsonValue::Object(entries) => {
+            Value::Object(entries) => {
                 let mut props = Vec::with_capacity(entries.len());
                 let mut seen = HashSet::new();
                 for (k, v) in entries {
@@ -409,14 +414,8 @@ impl<'a> SchemaCompiler<'a> {
                         continue;
                     }
                     let sub_id = self.compile_const_value(v)?;
-                    let escaped = json_escape(k);
-                    let inner = escaped
-                        .as_bytes()
-                        .get(1..escaped.len().saturating_sub(1))
-                        .unwrap_or(k.as_bytes())
-                        .to_vec();
                     props.push(PropSpec {
-                        name_json: inner,
+                        name_json: json_escape_inner(k),
                         required: true,
                         schema: sub_id,
                     });
@@ -426,7 +425,7 @@ impl<'a> SchemaCompiler<'a> {
                     additional: AdditionalProps::Disallow,
                 }))
             }
-            JsonValue::Array(items) => {
+            Value::Array(items) => {
                 if items.is_empty() {
                     Ok(self.alloc(SchemaNode::Array {
                         item: self.any_json_id,
@@ -434,7 +433,8 @@ impl<'a> SchemaCompiler<'a> {
                         max_items: Some(0),
                     }))
                 } else {
-                    let s = val.to_json_string();
+                    let s =
+                        serde_json::to_string(val).map_err(|e| StructuredError(e.to_string()))?;
                     Ok(self.alloc(SchemaNode::ConstLiteral(s.into_bytes())))
                 }
             }
@@ -594,8 +594,8 @@ impl<'a> SchemaCompiler<'a> {
         Ok(concrete[0])
     }
 
-    fn maybe_wrap_nullable(&mut self, val: &JsonValue, node_id: usize) -> usize {
-        if val.get("nullable").and_then(JsonValue::as_bool) != Some(true) {
+    fn maybe_wrap_nullable(&mut self, val: &Value, node_id: usize) -> usize {
+        if val.get("nullable").and_then(Value::as_bool) != Some(true) {
             return node_id;
         }
         match self.nodes.get(node_id) {
@@ -607,7 +607,7 @@ impl<'a> SchemaCompiler<'a> {
         }
     }
 
-    fn compile_node(&mut self, val: &JsonValue, depth: usize) -> Result<usize, StructuredError> {
+    fn compile_node(&mut self, val: &Value, depth: usize) -> Result<usize, StructuredError> {
         if depth > MAX_SCHEMA_DEPTH {
             return Err(StructuredError(
                 "JSON schema nesting depth exceeded".to_string(),
@@ -629,7 +629,7 @@ impl<'a> SchemaCompiler<'a> {
         }
 
         // 0. Handle allOf (universal in Pydantic v2 / OpenAI SDK `$ref` wrappers & schema composition).
-        if let Some(arr) = val.get("allOf").and_then(JsonValue::as_array) {
+        if let Some(arr) = val.get("allOf").and_then(Value::as_array) {
             if arr.is_empty() {
                 return Err(StructuredError("empty 'allOf' schema".to_string()));
             }
@@ -661,11 +661,11 @@ impl<'a> SchemaCompiler<'a> {
 
     fn compile_node_without_allof(
         &mut self,
-        val: &JsonValue,
+        val: &Value,
         depth: usize,
     ) -> Result<usize, StructuredError> {
         // 1. Handle $ref with recursion-safe placeholder slot.
-        if let Some(ref_str) = val.get("$ref").and_then(JsonValue::as_str) {
+        if let Some(ref_str) = val.get("$ref").and_then(Value::as_str) {
             if let Some(&existing) = self.ref_cache.get(ref_str) {
                 return Ok(existing);
             }
@@ -684,7 +684,7 @@ impl<'a> SchemaCompiler<'a> {
         }
 
         // 3. Handle enum
-        if let Some(enum_arr) = val.get("enum").and_then(JsonValue::as_array) {
+        if let Some(enum_arr) = val.get("enum").and_then(Value::as_array) {
             if enum_arr.is_empty() {
                 return Err(StructuredError(
                     "empty 'enum' schema has no valid values".to_string(),
@@ -703,7 +703,7 @@ impl<'a> SchemaCompiler<'a> {
 
         // 4. Handle anyOf / oneOf
         for kw in ["anyOf", "oneOf"] {
-            if let Some(arr) = val.get(kw).and_then(JsonValue::as_array) {
+            if let Some(arr) = val.get(kw).and_then(Value::as_array) {
                 if arr.is_empty() {
                     return Err(StructuredError(format!("empty '{kw}' schema")));
                 }
@@ -761,10 +761,22 @@ impl<'a> SchemaCompiler<'a> {
         Ok(self.any_json_id)
     }
 
+    fn json_nonneg_usize(v: &Value) -> Option<usize> {
+        if let Some(u) = v.as_u64() {
+            return usize::try_from(u).ok();
+        }
+        let f = v.as_f64()?;
+        if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= (u64::MAX as f64) {
+            usize::try_from(f as u64).ok()
+        } else {
+            None
+        }
+    }
+
     fn compile_typed(
         &mut self,
         ty: &str,
-        val: &JsonValue,
+        val: &Value,
         depth: usize,
     ) -> Result<usize, StructuredError> {
         match ty {
@@ -773,14 +785,8 @@ impl<'a> SchemaCompiler<'a> {
             "integer" => Ok(self.alloc(SchemaNode::Integer)),
             "number" => Ok(self.alloc(SchemaNode::Number)),
             "string" => {
-                let min_len = val
-                    .get("minLength")
-                    .and_then(JsonValue::as_u64)
-                    .map(|v| v as usize);
-                let max_len = val
-                    .get("maxLength")
-                    .and_then(JsonValue::as_u64)
-                    .map(|v| v as usize);
+                let min_len = val.get("minLength").and_then(Self::json_nonneg_usize);
+                let max_len = val.get("maxLength").and_then(Self::json_nonneg_usize);
                 if let (Some(mn), Some(mx)) = (min_len, max_len) {
                     if mn > mx {
                         return Err(StructuredError("string minLength > maxLength".to_string()));
@@ -794,14 +800,8 @@ impl<'a> SchemaCompiler<'a> {
                 } else {
                     self.any_json_id
                 };
-                let min_items = val
-                    .get("minItems")
-                    .and_then(JsonValue::as_u64)
-                    .map(|v| v as usize);
-                let max_items = val
-                    .get("maxItems")
-                    .and_then(JsonValue::as_u64)
-                    .map(|v| v as usize);
+                let min_items = val.get("minItems").and_then(Self::json_nonneg_usize);
+                let max_items = val.get("maxItems").and_then(Self::json_nonneg_usize);
                 if let (Some(mn), Some(mx)) = (min_items, max_items) {
                     if mn > mx {
                         return Err(StructuredError("array minItems > maxItems".to_string()));
@@ -815,7 +815,7 @@ impl<'a> SchemaCompiler<'a> {
             }
             "object" => {
                 let mut required_set = HashSet::new();
-                if let Some(req_arr) = val.get("required").and_then(JsonValue::as_array) {
+                if let Some(req_arr) = val.get("required").and_then(Value::as_array) {
                     for rv in req_arr {
                         if let Some(rs) = rv.as_str() {
                             required_set.insert(rs.to_string());
@@ -825,21 +825,14 @@ impl<'a> SchemaCompiler<'a> {
 
                 let mut props = Vec::new();
                 let mut seen_names = HashSet::new();
-                if let Some(entries) = val.get("properties").and_then(JsonValue::as_object) {
+                if let Some(entries) = val.get("properties").and_then(Value::as_object) {
                     for (k, sub_schema) in entries {
                         if !seen_names.insert(k.clone()) {
                             continue;
                         }
                         let sub_id = self.compile_node(sub_schema, depth + 1)?;
-                        // Inner escaped JSON bytes (strip outer quotes from json_escape).
-                        let escaped = json_escape(k);
-                        let inner = escaped
-                            .as_bytes()
-                            .get(1..escaped.len().saturating_sub(1))
-                            .unwrap_or(k.as_bytes())
-                            .to_vec();
                         props.push(PropSpec {
-                            name_json: inner,
+                            name_json: json_escape_inner(k),
                             required: required_set.contains(k.as_str()),
                             schema: sub_id,
                         });
@@ -847,18 +840,12 @@ impl<'a> SchemaCompiler<'a> {
                 }
 
                 // Any required key not listed in `properties` still becomes a required AnyJson property.
-                if let Some(req_arr) = val.get("required").and_then(JsonValue::as_array) {
+                if let Some(req_arr) = val.get("required").and_then(Value::as_array) {
                     for rv in req_arr {
                         if let Some(rs) = rv.as_str() {
                             if seen_names.insert(rs.to_string()) {
-                                let escaped = json_escape(rs);
-                                let inner = escaped
-                                    .as_bytes()
-                                    .get(1..escaped.len().saturating_sub(1))
-                                    .unwrap_or(rs.as_bytes())
-                                    .to_vec();
                                 props.push(PropSpec {
-                                    name_json: inner,
+                                    name_json: json_escape_inner(rs),
                                     required: true,
                                     schema: self.any_json_id,
                                 });
@@ -868,9 +855,9 @@ impl<'a> SchemaCompiler<'a> {
                 }
 
                 let additional = match val.get("additionalProperties") {
-                    Some(JsonValue::Bool(false)) => AdditionalProps::Disallow,
-                    Some(JsonValue::Bool(true)) => AdditionalProps::AllowAny,
-                    Some(sub @ JsonValue::Object(_)) => {
+                    Some(Value::Bool(false)) => AdditionalProps::Disallow,
+                    Some(Value::Bool(true)) => AdditionalProps::AllowAny,
+                    Some(sub @ Value::Object(_)) => {
                         let sid = self.compile_node(sub, depth + 1)?;
                         AdditionalProps::Schema(sid)
                     }
@@ -892,9 +879,7 @@ impl<'a> SchemaCompiler<'a> {
     }
 }
 
-/* ============================================================================
- * Incremental Byte-Level JSON / JSON-Schema Parser State Machine
- * ============================================================================ */
+// Incremental Byte-Level JSON / JSON-Schema Parser State Machine
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum StrEsc {
@@ -1850,18 +1835,14 @@ fn step_branches(schema: &CompiledSchema, branches: &[ParserState], b: u8) -> Ve
     }
 }
 
-/* ============================================================================
- * Stateful Per-Sequence Constrained JSON / JSON-Schema Decoder
- * ============================================================================ */
+// Stateful Per-Sequence Constrained JSON / JSON-Schema Decoder
 
 enum DecoderPhase {
-    /// Free generation until a closing thinking tag (`</think>`, `</think:opensource>`, `<|/thought|>`).
+    /// Free generation until a closing thinking tag (`ALL_THINK_CLOSE_TAGS`).
     Thinking { tail: Vec<u8> },
     /// Active strict JSON-Schema token masking.
     Json,
 }
-
-const THINK_CLOSE_TAGS: &[&[u8]] = &[b"</think>", b"</think:opensource>", b"<|/thought|>"];
 
 pub struct JsonConstrainedDecoder {
     vocab: Arc<SchemaVocabIndex>,
@@ -2048,7 +2029,7 @@ impl JsonConstrainedDecoder {
         match &mut self.phase {
             DecoderPhase::Thinking { tail } => {
                 if let Some((content, _)) = tokenizer.added_token_info(tid) {
-                    if THINK_CLOSE_TAGS.contains(&content.as_bytes()) {
+                    if ALL_THINK_CLOSE_TAGS.contains(&content) {
                         self.phase = DecoderPhase::Json;
                         return true;
                     }
@@ -2057,9 +2038,10 @@ impl JsonConstrainedDecoder {
                     tail.extend_from_slice(bytes);
                 }
                 // Match close tags anywhere in `tail` so BPE tokens like `"</think>\n{"` transition
-                // immediately and feed any trailing JSON bytes into the schema parser!
+                // immediately and feed any trailing JSON bytes into the schema parser.
                 let mut found_tag: Option<(usize, usize)> = None;
-                for &tag in THINK_CLOSE_TAGS {
+                for &tag_str in ALL_THINK_CLOSE_TAGS {
+                    let tag = tag_str.as_bytes();
                     if let Some(pos) = tail.windows(tag.len()).position(|w| w == tag) {
                         if found_tag.is_none_or(|(best, _)| pos < best) {
                             found_tag = Some((pos, tag.len()));
@@ -2124,7 +2106,14 @@ impl JsonConstrainedDecoder {
 mod tests {
     use super::*;
     use crate::bpe::bytes_to_unicode;
-    use crate::json::parse_json;
+
+    fn parse_json(s: &str) -> Result<Value, serde_json::Error> {
+        serde_json::from_str(s)
+    }
+
+    fn json_escape(s: &str) -> String {
+        serde_json::to_string(s).unwrap()
+    }
 
     fn make_test_tokenizer() -> Tokenizer {
         let b2u = bytes_to_unicode();
@@ -2426,8 +2415,12 @@ mod tests {
         assert!(dec.is_complete(), "rollout must reach valid complete JSON");
         let text = tok.decode(&emitted, true);
         let parsed = parse_json(&text).expect("emitted text must be valid JSON");
-        assert!(parsed.get("ok").and_then(JsonValue::as_bool).is_some());
-        assert!(parsed.get("count").and_then(JsonValue::as_i64).is_some());
+        assert!(parsed.get("ok").and_then(Value::as_bool).is_some());
+        let count = parsed.get("count").expect("count field present");
+        assert!(
+            count.is_i64() || count.as_f64().is_some_and(|v| v.fract() == 0.0),
+            "expected JSON integer for count, got {count}"
+        );
     }
 
     #[test]

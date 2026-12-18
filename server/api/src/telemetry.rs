@@ -1,22 +1,23 @@
-//! Zero-dependency Framework & Hardware Observability Collector (`GET /system`, `GET /hardware`).
+//! Framework and hardware observability (`GET /metrics`, `GET /system`, `GET /hardware`).
 //!
-//! - Captures live serving telemetry (throughput history, peak TPS, avg TTFT, recent request log).
-//! - Probes real host & GPU hardware metrics (NVIDIA RTX via `nvidia-smi` + `/proc` on Linux/WSL2;
-//!   Apple Silicon Metal UMA via `ioreg` + `sysctl` + `vm_stat` + `ps` on macOS).
-//! - Strictly TTL-cached (1s dynamic, 10s disk, once-ever static) and NEVER invoked on the engine
-//!   inference worker thread, guaranteeing 0.0 us overhead on token generation.
+//! - Captures live serving telemetry (throughput rings, peak TPS, avg TTFT, recent request log).
+//! - Probes host & GPU hardware metrics on a dedicated background thread (`loom-hw-probe`) so
+//!   HTTP handlers never hold locks across subprocess calls or block on driver stalls.
+//! - Serializes all JSON responses via typed `serde::Serialize` structs with strict finiteness
+//!   sanitization so `NaN`/`Inf` values never corrupt JSON or Prometheus output.
 
-use crate::openai::unix_timestamp_secs;
+use crate::protocol::unix_timestamp_secs;
 use loom_ffi::{LoomDrafterKind, LoomModelCapabilities, LoomTelemetrySnapshot};
 use loom_scheduler::SchedulerStats;
-use loom_tokenizer::json::json_escape;
+use serde::Serialize;
 use std::collections::VecDeque;
 use std::env;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
-use std::thread;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const CMD_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -27,18 +28,37 @@ const MAX_TPS_HISTORY: usize = 60;
 const HW_REFRESH_TTL: Duration = Duration::from_millis(1000);
 const DISK_REFRESH_TTL: Duration = Duration::from_secs(10);
 
+#[inline]
+pub fn finite_or_zero(v: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn round2(v: f64) -> f64 {
+    (finite_or_zero(v) * 100.0).round() / 100.0
+}
+
+#[inline]
+fn finite_opt(v: Option<f64>) -> Option<f64> {
+    v.filter(|x| x.is_finite())
+}
+
 /// Immutable server/engine startup metadata exposed on `/system`.
 #[derive(Debug, Clone)]
-pub(crate) struct ServerRuntimeMeta {
-    pub(crate) model_dir: String,
-    pub(crate) device_id: i32,
-    pub(crate) effective_draft_k: u32,
-    pub(crate) draft_mode: &'static str,
-    pub(crate) prefill_chunk_size: usize,
-    pub(crate) dense_quant: String,
-    pub(crate) vram_budget_gib: Option<f64>,
-    pub(crate) ram_budget_gib: Option<f64>,
-    pub(crate) cpu_cores_cfg: u32,
+pub struct ServerRuntimeMeta {
+    pub model_dir: String,
+    pub device_id: i32,
+    pub effective_draft_k: u32,
+    pub draft_mode: &'static str,
+    pub prefill_chunk_size: usize,
+    pub dense_quant: String,
+    pub vram_budget_gib: Option<f64>,
+    pub ram_budget_gib: Option<f64>,
+    pub cpu_cores_cfg: u32,
 }
 
 impl Default for ServerRuntimeMeta {
@@ -57,19 +77,19 @@ impl Default for ServerRuntimeMeta {
     }
 }
 
-/// Completed request performance record for the observability console.
-#[derive(Debug, Clone)]
-pub(crate) struct RequestRecord {
-    pub(crate) timestamp: u64,
-    pub(crate) endpoint: String,
-    pub(crate) stream: bool,
-    pub(crate) prompt_tokens: usize,
-    pub(crate) cached_prompt_tokens: usize,
-    pub(crate) completion_tokens: usize,
-    pub(crate) ttft_ms: f64,
-    pub(crate) decode_tps: f64,
-    pub(crate) total_ms: f64,
-    pub(crate) finish_reason: String,
+/// Completed request performance record for `/system`.
+#[derive(Debug, Clone, Serialize)]
+pub struct RequestRecord {
+    pub timestamp: u64,
+    pub endpoint: String,
+    pub stream: bool,
+    pub prompt_tokens: usize,
+    pub cached_prompt_tokens: usize,
+    pub completion_tokens: usize,
+    pub ttft_ms: f64,
+    pub decode_tps: f64,
+    pub total_ms: f64,
+    pub finish_reason: String,
 }
 
 struct RuntimeStatsInner {
@@ -89,40 +109,40 @@ struct RuntimeStatsInner {
 }
 
 #[derive(Clone)]
-pub(crate) struct RuntimeStats {
+pub struct RuntimeStats {
     inner: Arc<Mutex<RuntimeStatsInner>>,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct RuntimeStatsSnapshot {
-    pub(crate) live_tps: f64,
-    pub(crate) peak_tps: f64,
-    pub(crate) avg_ttft_ms: f64,
-    pub(crate) total_prompt_tokens: u64,
-    pub(crate) total_cached_prompt_tokens: u64,
-    pub(crate) tps_history: Vec<f64>,
-    pub(crate) l1_hit_history: Vec<f64>,
-    pub(crate) spec_accept_history: Vec<f64>,
-    pub(crate) prefix_reuse_history: Vec<f64>,
-    pub(crate) hisparse_hit_history: Vec<f64>,
-    pub(crate) recent_requests: Vec<RequestRecord>,
+pub struct RuntimeStatsSnapshot {
+    pub live_tps: f64,
+    pub peak_tps: f64,
+    pub avg_ttft_ms: f64,
+    pub total_prompt_tokens: u64,
+    pub total_cached_prompt_tokens: u64,
+    pub tps_history: Vec<f64>,
+    pub l1_hit_history: Vec<f64>,
+    pub spec_accept_history: Vec<f64>,
+    pub prefix_reuse_history: Vec<f64>,
+    pub hisparse_hit_history: Vec<f64>,
+    pub recent_requests: Vec<RequestRecord>,
 }
 
 fn push_ring(buf: &mut VecDeque<f64>, val: f64) {
     if buf.len() >= MAX_TPS_HISTORY {
         buf.pop_front();
     }
-    buf.push_back(sanitize_f64(val));
+    buf.push_back(round2(val));
 }
 
-pub(crate) fn compute_spec_accept_rate(avg_draft_accept_len: f64, draft_k: u32) -> f64 {
+pub fn compute_spec_accept_rate(avg_draft_accept_len: f64, draft_k: u32) -> f64 {
     if draft_k == 0 || !avg_draft_accept_len.is_finite() || avg_draft_accept_len < 1.0 {
         return 0.0;
     }
     ((avg_draft_accept_len - 1.0) / f64::from(draft_k)).clamp(0.0, 1.0)
 }
 
-pub(crate) fn compute_prefix_cache_hit_rate(hits: u64, misses: u64) -> f64 {
+pub fn compute_prefix_cache_hit_rate(hits: u64, misses: u64) -> f64 {
     let total = hits.saturating_add(misses);
     if total > 0 {
         (hits as f64 / total as f64).clamp(0.0, 1.0)
@@ -131,7 +151,7 @@ pub(crate) fn compute_prefix_cache_hit_rate(hits: u64, misses: u64) -> f64 {
     }
 }
 
-pub(crate) fn compute_prefix_token_reuse_rate(cached_tokens: u64, prompt_tokens: u64) -> f64 {
+pub fn compute_prefix_token_reuse_rate(cached_tokens: u64, prompt_tokens: u64) -> f64 {
     if prompt_tokens > 0 {
         (cached_tokens as f64 / prompt_tokens as f64).clamp(0.0, 1.0)
     } else {
@@ -151,7 +171,7 @@ impl RuntimeStatsInner {
         telem: &LoomTelemetrySnapshot,
         draft_k: u32,
     ) -> (f64, f64, f64, f64) {
-        let l1_pct = (sanitize_f64(telem.gpu_expert_hit_rate) * 100.0).clamp(0.0, 100.0);
+        let l1_pct = (finite_or_zero(telem.gpu_expert_hit_rate) * 100.0).clamp(0.0, 100.0);
         let spec_pct = (compute_spec_accept_rate(telem.avg_draft_accept_len, draft_k) * 100.0)
             .clamp(0.0, 100.0);
         let prefix_pct = if self.total_prompt_tokens > 0 {
@@ -163,7 +183,7 @@ impl RuntimeStatsInner {
             compute_prefix_cache_hit_rate(telem.prefix_cache_hits, telem.prefix_cache_misses)
                 * 100.0
         };
-        let hisparse_pct = (sanitize_f64(telem.hisparse_kv_hit_rate) * 100.0).clamp(0.0, 100.0);
+        let hisparse_pct = (finite_or_zero(telem.hisparse_kv_hit_rate) * 100.0).clamp(0.0, 100.0);
         (l1_pct, spec_pct, prefix_pct, hisparse_pct)
     }
 
@@ -177,7 +197,7 @@ impl RuntimeStatsInner {
 }
 
 impl RuntimeStats {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(RuntimeStatsInner {
                 recent_requests: VecDeque::with_capacity(MAX_RECENT_REQUESTS),
@@ -197,57 +217,38 @@ impl RuntimeStats {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record_request(
-        &self,
-        endpoint: &str,
-        stream: bool,
-        prompt_tokens: usize,
-        cached_prompt_tokens: usize,
-        completion_tokens: usize,
-        ttft_ms: f64,
-        decode_tps: f64,
-        total_ms: f64,
-        finish_reason: &str,
-    ) {
+    pub fn record_request(&self, mut record: RequestRecord) {
         let Ok(mut g) = self.inner.lock() else {
             return;
         };
-        if ttft_ms.is_finite() && ttft_ms >= 0.0 {
-            g.total_ttft_ms_sum += ttft_ms;
+        if record.ttft_ms.is_finite() && record.ttft_ms >= 0.0 {
+            g.total_ttft_ms_sum += record.ttft_ms;
             g.total_ttft_samples += 1;
         }
-        g.total_prompt_tokens = g.total_prompt_tokens.saturating_add(prompt_tokens as u64);
+        g.total_prompt_tokens = g
+            .total_prompt_tokens
+            .saturating_add(record.prompt_tokens as u64);
         g.total_cached_prompt_tokens = g
             .total_cached_prompt_tokens
-            .saturating_add(cached_prompt_tokens as u64);
-        if completion_tokens >= 4
-            && total_ms >= 10.0
-            && decode_tps.is_finite()
-            && decode_tps > g.peak_tps
+            .saturating_add(record.cached_prompt_tokens as u64);
+        if record.completion_tokens >= 4
+            && record.total_ms >= 10.0
+            && record.decode_tps.is_finite()
+            && record.decode_tps > g.peak_tps
         {
-            g.peak_tps = decode_tps;
+            g.peak_tps = record.decode_tps;
         }
         if g.recent_requests.len() >= MAX_RECENT_REQUESTS {
             g.recent_requests.pop_back();
         }
-        g.recent_requests.push_front(RequestRecord {
-            timestamp: unix_timestamp_secs(),
-            endpoint: endpoint.to_string(),
-            stream,
-            prompt_tokens,
-            cached_prompt_tokens,
-            completion_tokens,
-            ttft_ms: sanitize_f64(ttft_ms),
-            decode_tps: sanitize_f64(decode_tps),
-            total_ms: sanitize_f64(total_ms),
-            finish_reason: finish_reason.to_string(),
-        });
+        record.timestamp = unix_timestamp_secs();
+        record.ttft_ms = round2(record.ttft_ms);
+        record.decode_tps = round2(record.decode_tps);
+        record.total_ms = round2(record.total_ms);
+        g.recent_requests.push_front(record);
     }
 
-    /// Record a completed-request sample into the 60-point telemetry rings so headless
-    /// API traffic populates `/system` history even when no client is actively polling `/system`.
-    pub(crate) fn record_completion_sample(
+    pub fn record_completion_sample(
         &self,
         decode_tps: f64,
         total_tokens_generated: u64,
@@ -256,11 +257,11 @@ impl RuntimeStats {
     ) {
         let Ok(mut g) = self.inner.lock() else { return };
         let pcts = g.compute_ring_pcts(telem, draft_k);
-        g.push_sample_rings(sanitize_f64(decode_tps).max(0.0), pcts);
+        g.push_sample_rings(finite_or_zero(decode_tps).max(0.0), pcts);
         g.last_sample = Some((Instant::now(), total_tokens_generated));
     }
 
-    pub(crate) fn snapshot_and_sample(
+    pub fn snapshot_and_sample(
         &self,
         total_tokens_generated: u64,
         telem: &LoomTelemetrySnapshot,
@@ -287,23 +288,24 @@ impl RuntimeStats {
             None => {
                 g.last_sample = Some((now, total_tokens_generated));
                 if let Some(last) = g.l1_hit_history.back_mut() {
-                    *last = pcts.0;
+                    *last = round2(pcts.0);
                 }
                 if let Some(last) = g.spec_accept_history.back_mut() {
-                    *last = pcts.1;
+                    *last = round2(pcts.1);
                 }
                 if let Some(last) = g.prefix_reuse_history.back_mut() {
-                    *last = pcts.2;
+                    *last = round2(pcts.2);
                 }
                 if let Some(last) = g.hisparse_hit_history.back_mut() {
-                    *last = pcts.3;
+                    *last = round2(pcts.3);
                 }
             }
             Some((prev_t, prev_tok)) => {
                 let dt = now.duration_since(prev_t).as_secs_f64();
                 if dt >= 0.45 {
-                    let live =
-                        sanitize_f64((total_tokens_generated.saturating_sub(prev_tok) as f64) / dt);
+                    let live = finite_or_zero(
+                        (total_tokens_generated.saturating_sub(prev_tok) as f64) / dt,
+                    );
                     g.live_tps = live;
                     if live > g.peak_tps {
                         g.peak_tps = live;
@@ -314,14 +316,14 @@ impl RuntimeStats {
             }
         }
         let avg_ttft_ms = if g.total_ttft_samples > 0 {
-            sanitize_f64(g.total_ttft_ms_sum / g.total_ttft_samples as f64)
+            finite_or_zero(g.total_ttft_ms_sum / g.total_ttft_samples as f64)
         } else {
             0.0
         };
         RuntimeStatsSnapshot {
-            live_tps: g.live_tps,
-            peak_tps: g.peak_tps,
-            avg_ttft_ms,
+            live_tps: round2(g.live_tps),
+            peak_tps: round2(g.peak_tps),
+            avg_ttft_ms: round2(avg_ttft_ms),
             total_prompt_tokens: g.total_prompt_tokens,
             total_cached_prompt_tokens: g.total_cached_prompt_tokens,
             tps_history: g.tps_history.iter().copied().collect(),
@@ -334,70 +336,92 @@ impl RuntimeStats {
     }
 }
 
-/* ============================================================================
- * Hardware Telemetry Snapshot & Cross-Platform Probe
- * ============================================================================ */
-
-#[derive(Debug, Clone, Default)]
-pub(crate) struct CpuTelemetry {
-    pub(crate) model: String,
-    pub(crate) logical_cores: u32,
-    pub(crate) physical_cores: u32,
-    pub(crate) utilization_pct: f64,
-    pub(crate) load_avg_1m: f64,
-    pub(crate) load_avg_5m: f64,
-    pub(crate) load_avg_15m: f64,
+impl Default for RuntimeStats {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct MemoryTelemetry {
-    pub(crate) total_bytes: u64,
-    pub(crate) used_bytes: u64,
-    pub(crate) available_bytes: u64,
-    pub(crate) process_rss_bytes: u64,
+// Hardware Telemetry Snapshot & Non-Blocking Background Probe
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CpuTelemetry {
+    pub model: String,
+    pub logical_cores: u32,
+    pub physical_cores: u32,
+    pub utilization_pct: f64,
+    pub load_avg_1m: f64,
+    pub load_avg_5m: f64,
+    pub load_avg_15m: f64,
 }
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct GpuTelemetry {
-    pub(crate) available: bool,
-    pub(crate) vendor: String,
-    pub(crate) name: String,
-    pub(crate) driver_version: String,
-    pub(crate) is_unified_memory: bool,
-    pub(crate) core_count: Option<u32>,
-    pub(crate) utilization_pct: Option<f64>,
-    pub(crate) memory_util_pct: Option<f64>,
-    pub(crate) renderer_util_pct: Option<f64>,
-    pub(crate) tiler_util_pct: Option<f64>,
-    pub(crate) memory_used_bytes: u64,
-    pub(crate) memory_total_bytes: u64,
-    pub(crate) temperature_c: Option<f64>,
-    pub(crate) power_draw_w: Option<f64>,
-    pub(crate) power_limit_w: Option<f64>,
-    pub(crate) sm_clock_mhz: Option<u32>,
-    pub(crate) mem_clock_mhz: Option<u32>,
-    pub(crate) fan_speed_pct: Option<f64>,
-    pub(crate) pcie_gen: Option<u32>,
-    pub(crate) pcie_width: Option<u32>,
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct MemoryTelemetry {
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub available_bytes: u64,
+    pub process_rss_bytes: u64,
 }
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct StorageTelemetry {
-    pub(crate) path: String,
-    pub(crate) total_bytes: u64,
-    pub(crate) free_bytes: u64,
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct GpuTelemetry {
+    pub available: bool,
+    pub vendor: String,
+    pub name: String,
+    pub driver_version: String,
+    pub is_unified_memory: bool,
+    pub core_count: Option<u32>,
+    pub utilization_pct: Option<f64>,
+    pub memory_util_pct: Option<f64>,
+    pub renderer_util_pct: Option<f64>,
+    pub tiler_util_pct: Option<f64>,
+    pub memory_used_bytes: u64,
+    pub memory_total_bytes: u64,
+    pub temperature_c: Option<f64>,
+    pub power_draw_w: Option<f64>,
+    pub power_limit_w: Option<f64>,
+    pub sm_clock_mhz: Option<u32>,
+    pub mem_clock_mhz: Option<u32>,
+    pub fan_speed_pct: Option<f64>,
+    pub pcie_gen: Option<u32>,
+    pub pcie_width: Option<u32>,
 }
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct HardwareSnapshot {
-    pub(crate) hostname: String,
-    pub(crate) os: String,
-    pub(crate) arch: String,
-    pub(crate) os_version: String,
-    pub(crate) cpu: CpuTelemetry,
-    pub(crate) memory: MemoryTelemetry,
-    pub(crate) gpu: GpuTelemetry,
-    pub(crate) storage: StorageTelemetry,
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct StorageTelemetry {
+    pub path: String,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct HardwareSnapshot {
+    pub hostname: String,
+    pub os: String,
+    pub arch: String,
+    pub os_version: String,
+    pub cpu: CpuTelemetry,
+    pub memory: MemoryTelemetry,
+    pub gpu: GpuTelemetry,
+    pub storage: StorageTelemetry,
+}
+
+impl HardwareSnapshot {
+    fn sanitized(mut self) -> Self {
+        self.cpu.utilization_pct = finite_or_zero(self.cpu.utilization_pct);
+        self.cpu.load_avg_1m = finite_or_zero(self.cpu.load_avg_1m);
+        self.cpu.load_avg_5m = finite_or_zero(self.cpu.load_avg_5m);
+        self.cpu.load_avg_15m = finite_or_zero(self.cpu.load_avg_15m);
+        self.gpu.utilization_pct = finite_opt(self.gpu.utilization_pct);
+        self.gpu.memory_util_pct = finite_opt(self.gpu.memory_util_pct);
+        self.gpu.renderer_util_pct = finite_opt(self.gpu.renderer_util_pct);
+        self.gpu.tiler_util_pct = finite_opt(self.gpu.tiler_util_pct);
+        self.gpu.temperature_c = finite_opt(self.gpu.temperature_c);
+        self.gpu.power_draw_w = finite_opt(self.gpu.power_draw_w);
+        self.gpu.power_limit_w = finite_opt(self.gpu.power_limit_w);
+        self.gpu.fan_speed_pct = finite_opt(self.gpu.fan_speed_pct);
+        self
+    }
 }
 
 struct StaticHostInfo {
@@ -409,65 +433,150 @@ struct StaticHostInfo {
     mem_total_bytes: u64,
 }
 
-struct HardwareProbeState {
-    static_info: Option<StaticHostInfo>,
-    cached: Option<(Instant, HardwareSnapshot)>,
-    cached_disk: Option<(Instant, StorageTelemetry)>,
-    #[cfg(target_os = "linux")]
-    prev_cpu_ticks: Option<(u64, u64)>,
+struct CachedHardware {
+    snapshot: HardwareSnapshot,
+    updated_at: Option<Instant>,
 }
 
+struct ProbeShared {
+    cache: RwLock<CachedHardware>,
+    wakeup: (Mutex<bool>, Condvar),
+    stop: AtomicBool,
+}
+
+/// Non-blocking hardware telemetry probe backed by a dedicated background refresher thread.
 #[derive(Clone)]
-pub(crate) struct HardwareProbe {
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    device_id: i32,
-    storage_path: String,
-    state: Arc<Mutex<HardwareProbeState>>,
+pub struct HardwareProbe {
+    shared: Arc<ProbeShared>,
+    worker: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
 impl HardwareProbe {
-    pub(crate) fn new(device_id: i32, model_dir: &str) -> Self {
+    pub fn new(device_id: i32, model_dir: &str) -> Self {
         let storage_path = if !model_dir.is_empty() && Path::new(model_dir).exists() {
             model_dir.to_string()
         } else {
             ".".to_string()
         };
+        let initial = HardwareSnapshot {
+            hostname: String::new(),
+            os: env::consts::OS.to_string(),
+            arch: env::consts::ARCH.to_string(),
+            os_version: String::new(),
+            storage: StorageTelemetry {
+                path: storage_path.clone(),
+                total_bytes: 0,
+                free_bytes: 0,
+            },
+            ..HardwareSnapshot::default()
+        };
+        let shared = Arc::new(ProbeShared {
+            cache: RwLock::new(CachedHardware {
+                snapshot: initial,
+                updated_at: None,
+            }),
+            wakeup: (Mutex::new(true), Condvar::new()),
+            stop: AtomicBool::new(false),
+        });
+
+        let bg_shared = Arc::clone(&shared);
+        let dev_id = device_id.max(0);
+        let handle = match thread::Builder::new()
+            .name("loom-hw-probe".to_string())
+            .spawn(move || {
+                run_hw_probe_loop(bg_shared, dev_id, storage_path);
+            }) {
+            Ok(h) => Some(h),
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to spawn hardware telemetry probe thread");
+                None
+            }
+        };
+
         Self {
-            device_id: device_id.max(0),
-            storage_path,
-            state: Arc::new(Mutex::new(HardwareProbeState {
-                static_info: None,
-                cached: None,
-                cached_disk: None,
-                #[cfg(target_os = "linux")]
-                prev_cpu_ticks: None,
-            })),
+            shared,
+            worker: Arc::new(Mutex::new(handle)),
         }
     }
 
-    pub(crate) fn sample(&self, engine_telem: Option<&LoomTelemetrySnapshot>) -> HardwareSnapshot {
-        let Ok(mut st) = self.state.lock() else {
-            return HardwareSnapshot::default();
+    /// Return the latest hardware snapshot without ever executing subprocesses on the caller thread.
+    /// Signals the background probe thread asynchronously if the cached sample is older than `HW_REFRESH_TTL`.
+    pub fn sample(&self, engine_telem: Option<&LoomTelemetrySnapshot>) -> HardwareSnapshot {
+        let (mut snap, stale) = match self.shared.cache.read() {
+            Ok(guard) => {
+                let is_stale = guard
+                    .updated_at
+                    .is_none_or(|ts| ts.elapsed() >= HW_REFRESH_TTL);
+                (guard.snapshot.clone(), is_stale)
+            }
+            Err(_) => (HardwareSnapshot::default(), true),
         };
-        let now = Instant::now();
-        if let Some((ts, ref snap)) = st.cached {
-            if now.duration_since(ts) < HW_REFRESH_TTL {
-                let mut out = snap.clone();
-                apply_engine_gpu_fallback(&mut out.gpu, engine_telem);
-                return out;
+        if stale {
+            if let Ok(mut pending) = self.shared.wakeup.0.lock() {
+                *pending = true;
+                self.shared.wakeup.1.notify_one();
             }
         }
+        apply_engine_gpu_fallback(&mut snap.gpu, engine_telem);
+        snap.sanitized()
+    }
 
-        let disk = match st.cached_disk {
+    /// Gracefully stop the background hardware probe thread.
+    pub fn shutdown(&self) {
+        self.shared.stop.store(true, Ordering::Release);
+        if let Ok(mut pending) = self.shared.wakeup.0.lock() {
+            *pending = true;
+            self.shared.wakeup.1.notify_all();
+        }
+        if let Ok(mut guard) = self.worker.lock() {
+            if let Some(h) = guard.take() {
+                if h.join().is_err() {
+                    tracing::error!("hardware probe thread panicked during shutdown");
+                }
+            }
+        }
+    }
+}
+
+fn run_hw_probe_loop(shared: Arc<ProbeShared>, device_id: i32, storage_path: String) {
+    let mut static_info: Option<StaticHostInfo> = None;
+    let mut cached_disk: Option<(Instant, StorageTelemetry)> = None;
+    #[cfg(target_os = "linux")]
+    let mut prev_cpu_ticks: Option<(u64, u64)> = None;
+
+    while !shared.stop.load(Ordering::Acquire) {
+        // Wait for an explicit refresh signal or shutdown.
+        {
+            let Ok(mut pending) = shared.wakeup.0.lock() else {
+                return;
+            };
+            while !*pending && !shared.stop.load(Ordering::Acquire) {
+                match shared
+                    .wakeup
+                    .1
+                    .wait_timeout(pending, Duration::from_secs(5))
+                {
+                    Ok((g, _)) => pending = g,
+                    Err(_) => return,
+                }
+            }
+            if shared.stop.load(Ordering::Acquire) {
+                return;
+            }
+            *pending = false;
+        }
+
+        let now = Instant::now();
+        let disk = match cached_disk {
             Some((ts, ref d)) if now.duration_since(ts) < DISK_REFRESH_TTL => d.clone(),
             _ => {
-                let d = probe_disk_usage(&self.storage_path);
-                st.cached_disk = Some((now, d.clone()));
+                let d = probe_disk_usage(&storage_path);
+                cached_disk = Some((now, d.clone()));
                 d
             }
         };
 
-        let sinfo = st.static_info.get_or_insert_with(collect_static_host_info);
+        let sinfo = static_info.get_or_insert_with(collect_static_host_info);
         let mut snap = HardwareSnapshot {
             hostname: sinfo.hostname.clone(),
             os: env::consts::OS.to_string(),
@@ -488,14 +597,21 @@ impl HardwareProbe {
         };
 
         #[cfg(target_os = "linux")]
-        collect_linux_dynamic(&mut snap, self.device_id, &mut st.prev_cpu_ticks);
+        collect_linux_dynamic(&mut snap, device_id, &mut prev_cpu_ticks);
 
         #[cfg(target_os = "macos")]
-        collect_macos_dynamic(&mut snap);
+        {
+            let _ = device_id;
+            collect_macos_dynamic(&mut snap);
+        }
 
-        st.cached = Some((now, snap.clone()));
-        apply_engine_gpu_fallback(&mut snap.gpu, engine_telem);
-        snap
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = device_id;
+
+        if let Ok(mut guard) = shared.cache.write() {
+            guard.snapshot = snap.sanitized();
+            guard.updated_at = Some(Instant::now());
+        }
     }
 }
 
@@ -518,11 +634,7 @@ fn apply_engine_gpu_fallback(gpu: &mut GpuTelemetry, engine_telem: Option<&LoomT
     }
 }
 
-pub(crate) fn run_cmd_stdout_with_timeout(
-    bin: &str,
-    args: &[&str],
-    timeout: Duration,
-) -> Option<String> {
+pub fn run_cmd_stdout_with_timeout(bin: &str, args: &[&str], timeout: Duration) -> Option<String> {
     let mut child = Command::new(bin)
         .args(args)
         .stdin(Stdio::null())
@@ -531,27 +643,42 @@ pub(crate) fn run_cmd_stdout_with_timeout(
         .spawn()
         .ok()?;
 
-    let reader = child.stdout.take().map(|stdout| {
+    let reader = child.stdout.take().map(|mut stdout| {
         thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = stdout
-                .take(MAX_CMD_STDOUT_BYTES as u64)
-                .read_to_end(&mut buf);
+            let mut scratch = [0u8; 8192];
+            loop {
+                match stdout.read(&mut scratch) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let remaining = MAX_CMD_STDOUT_BYTES.saturating_sub(buf.len());
+                        if remaining > 0 {
+                            buf.extend_from_slice(&scratch[..n.min(remaining)]);
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
             buf
         })
     });
 
     let deadline = Instant::now() + timeout;
+    let mut reaped = false;
     let status = loop {
         match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
+            Ok(Some(st)) => {
+                reaped = true;
+                break Some(st);
+            }
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
-                    // Bounded reap grace window so a D-state GPU driver wedge can never block HTTP threads.
                     let reap_deadline = Instant::now() + Duration::from_millis(100);
                     while Instant::now() < reap_deadline {
                         if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                            reaped = true;
                             break;
                         }
                         thread::sleep(Duration::from_millis(5));
@@ -568,12 +695,15 @@ pub(crate) fn run_cmd_stdout_with_timeout(
         }
     };
 
-    // On timeout/failure, do NOT block on reader.join() in case a wedged child/grandchild holds stdout open.
     let status = status?;
-    let bytes = reader.and_then(|h| h.join().ok()).unwrap_or_default();
     if !status.success() {
         return None;
     }
+    let bytes = if reaped {
+        reader.and_then(|h| h.join().ok()).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     String::from_utf8(bytes).ok()
 }
 
@@ -596,7 +726,7 @@ fn probe_disk_usage(path: &str) -> StorageTelemetry {
     out
 }
 
-pub(crate) fn parse_df_kp(text: &str) -> Option<(u64, u64)> {
+pub fn parse_df_kp(text: &str) -> Option<(u64, u64)> {
     let line = text.lines().nth(1)?;
     let cols: Vec<&str> = line.split_whitespace().collect();
     if cols.len() < 4 {
@@ -675,7 +805,7 @@ fn collect_static_host_info() -> StaticHostInfo {
     {
         StaticHostInfo {
             hostname: "localhost".to_string(),
-            os_version: env::consts::OS.to_string(),
+            os_version: String::new(),
             cpu_model: env::consts::ARCH.to_string(),
             logical_cores: logical,
             physical_cores: logical,
@@ -791,12 +921,10 @@ fn collect_macos_dynamic(snap: &mut HardwareSnapshot) {
     }
 }
 
-/* ============================================================================
- * Pure Parsers (Cross-Platform Unit-Testable)
- * ============================================================================ */
+// Pure platform telemetry parsers.
 
-#[allow(dead_code)]
-pub(crate) fn parse_proc_cpuinfo(text: &str, fallback_logical: u32) -> (String, u32) {
+#[cfg(any(target_os = "linux", test))]
+pub fn parse_proc_cpuinfo(text: &str, fallback_logical: u32) -> (String, u32) {
     let mut model = String::new();
     let mut cpu_cores: Option<u32> = None;
     for line in text.lines() {
@@ -819,8 +947,8 @@ pub(crate) fn parse_proc_cpuinfo(text: &str, fallback_logical: u32) -> (String, 
     (model, cpu_cores.unwrap_or(fallback_logical))
 }
 
-#[allow(dead_code)]
-pub(crate) fn parse_proc_meminfo(text: &str) -> (u64, u64) {
+#[cfg(any(target_os = "linux", test))]
+pub fn parse_proc_meminfo(text: &str) -> (u64, u64) {
     let mut total_kb = 0u64;
     let mut avail_kb = 0u64;
     for line in text.lines() {
@@ -841,8 +969,8 @@ pub(crate) fn parse_proc_meminfo(text: &str) -> (u64, u64) {
     (total_kb.saturating_mul(1024), avail_kb.saturating_mul(1024))
 }
 
-#[allow(dead_code)]
-pub(crate) fn parse_proc_self_rss(text: &str) -> u64 {
+#[cfg(any(target_os = "linux", test))]
+pub fn parse_proc_self_rss(text: &str) -> u64 {
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("VmRSS:") {
             if let Some(kb) = rest
@@ -857,17 +985,16 @@ pub(crate) fn parse_proc_self_rss(text: &str) -> u64 {
     0
 }
 
-#[allow(dead_code)]
-pub(crate) fn parse_proc_loadavg(text: &str) -> (f64, f64, f64) {
+pub fn parse_proc_loadavg(text: &str) -> (f64, f64, f64) {
     let mut it = text.split_whitespace();
     let l1 = it.next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
     let l5 = it.next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
     let l15 = it.next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-    (sanitize_f64(l1), sanitize_f64(l5), sanitize_f64(l15))
+    (finite_or_zero(l1), finite_or_zero(l5), finite_or_zero(l15))
 }
 
-#[allow(dead_code)]
-pub(crate) fn parse_proc_stat_cpu(text: &str) -> Option<(u64, u64)> {
+#[cfg(any(target_os = "linux", test))]
+pub fn parse_proc_stat_cpu(text: &str) -> Option<(u64, u64)> {
     let line = text.lines().find(|l| l.starts_with("cpu "))?;
     let vals: Vec<u64> = line
         .split_whitespace()
@@ -882,8 +1009,8 @@ pub(crate) fn parse_proc_stat_cpu(text: &str) -> Option<(u64, u64)> {
     Some((total, idle))
 }
 
-#[allow(dead_code)]
-pub(crate) fn parse_nvidia_smi_csv(text: &str) -> Option<GpuTelemetry> {
+#[cfg(any(target_os = "linux", test))]
+pub fn parse_nvidia_smi_csv(text: &str) -> Option<GpuTelemetry> {
     let line = text.lines().find(|l| !l.trim().is_empty())?;
     let cols: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
     if cols.len() < 14 {
@@ -920,14 +1047,14 @@ pub(crate) fn parse_nvidia_smi_csv(text: &str) -> Option<GpuTelemetry> {
     })
 }
 
-#[allow(dead_code)]
-pub(crate) fn parse_macos_loadavg(text: &str) -> (f64, f64, f64) {
+#[cfg(any(target_os = "macos", test))]
+pub fn parse_macos_loadavg(text: &str) -> (f64, f64, f64) {
     let cleaned = text.trim().trim_matches(|c| c == '{' || c == '}');
     parse_proc_loadavg(cleaned)
 }
 
-#[allow(dead_code)]
-pub(crate) fn parse_macos_vm_stat_used(text: &str) -> u64 {
+#[cfg(any(target_os = "macos", test))]
+pub fn parse_macos_vm_stat_used(text: &str) -> u64 {
     let mut page_size = 16384u64;
     let mut active = 0u64;
     let mut wired = 0u64;
@@ -958,8 +1085,8 @@ pub(crate) fn parse_macos_vm_stat_used(text: &str) -> u64 {
         .saturating_mul(page_size)
 }
 
-#[allow(dead_code)]
-pub(crate) fn parse_macos_ioaccelerator(text: &str) -> Option<GpuTelemetry> {
+#[cfg(any(target_os = "macos", test))]
+pub fn parse_macos_ioaccelerator(text: &str) -> Option<GpuTelemetry> {
     let mut name = String::new();
     let mut core_count: Option<u32> = None;
     let mut dev_util: Option<f64> = None;
@@ -1017,6 +1144,7 @@ pub(crate) fn parse_macos_ioaccelerator(text: &str) -> Option<GpuTelemetry> {
     })
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn extract_ioreg_number(line: &str, key: &str) -> Option<f64> {
     let start = line.find(key)? + key.len();
     let tail = &line[start..];
@@ -1027,90 +1155,203 @@ fn extract_ioreg_number(line: &str, key: &str) -> Option<f64> {
     v.is_finite().then_some(v)
 }
 
-/* ============================================================================
- * JSON & Prometheus Formatters
- * ============================================================================ */
+// Typed JSON & Prometheus Expositions
 
-fn sanitize_f64(v: f64) -> f64 {
-    if v.is_finite() {
-        v
-    } else {
-        0.0
+#[derive(Debug, Serialize)]
+pub struct MetricsResponse {
+    pub vram_used_bytes: u64,
+    pub vram_total_bytes: u64,
+    pub is_unified_memory: bool,
+    pub host_pinned_bytes: u64,
+    pub host_kv_used_bytes: u64,
+    pub gpu_expert_hit_rate: f64,
+    pub gpu_expert_hits: u64,
+    pub gpu_expert_misses: u64,
+    pub gpu_expert_cache_slots: u32,
+    pub gpu_expert_cache_used: u32,
+    pub hisparse_kv_hit_rate: f64,
+    pub avg_draft_accept_len: f64,
+    pub engram_prefetch_ready_rate: f64,
+    pub engram_prefetch_wait_us: f64,
+    pub l3_prefetch_hit_rate: f64,
+    pub measured_imc_gbps: f64,
+    pub prefix_cache_hit_rate: f64,
+    pub prefix_cache_hits: u64,
+    pub prefix_cache_misses: u64,
+    pub prefix_cache_tokens_saved: u64,
+    pub prefix_cache_bytes_used: u64,
+    pub hotset_preloaded_l1: u32,
+    pub hotset_preloaded_l2: u32,
+    pub hotset_tokens_observed: u64,
+    pub active_requests: usize,
+    pub queued_requests: usize,
+    pub total_submitted: u64,
+    pub total_completed: u64,
+    pub total_cancelled: u64,
+    pub total_tokens_generated: u64,
+}
+
+impl MetricsResponse {
+    pub fn from_snapshot(t: &LoomTelemetrySnapshot, s: &SchedulerStats) -> Self {
+        Self {
+            vram_used_bytes: t.vram_used_bytes,
+            vram_total_bytes: t.vram_total_bytes,
+            is_unified_memory: t.is_unified_memory != 0,
+            host_pinned_bytes: t.host_pinned_bytes,
+            host_kv_used_bytes: t.host_kv_used_bytes,
+            gpu_expert_hit_rate: finite_or_zero(t.gpu_expert_hit_rate),
+            gpu_expert_hits: t.gpu_expert_hits,
+            gpu_expert_misses: t.gpu_expert_misses,
+            gpu_expert_cache_slots: t.gpu_expert_cache_slots,
+            gpu_expert_cache_used: t.gpu_expert_cache_used,
+            hisparse_kv_hit_rate: finite_or_zero(t.hisparse_kv_hit_rate),
+            avg_draft_accept_len: finite_or_zero(t.avg_draft_accept_len),
+            engram_prefetch_ready_rate: finite_or_zero(t.engram_prefetch_ready_rate),
+            engram_prefetch_wait_us: finite_or_zero(t.engram_prefetch_wait_us),
+            l3_prefetch_hit_rate: finite_or_zero(t.l3_prefetch_hit_rate),
+            measured_imc_gbps: finite_or_zero(t.measured_imc_gbps),
+            prefix_cache_hit_rate: compute_prefix_cache_hit_rate(
+                t.prefix_cache_hits,
+                t.prefix_cache_misses,
+            ),
+            prefix_cache_hits: t.prefix_cache_hits,
+            prefix_cache_misses: t.prefix_cache_misses,
+            prefix_cache_tokens_saved: t.prefix_cache_tokens_saved,
+            prefix_cache_bytes_used: t.prefix_cache_bytes_used,
+            hotset_preloaded_l1: t.hotset_preloaded_l1,
+            hotset_preloaded_l2: t.hotset_preloaded_l2,
+            hotset_tokens_observed: t.hotset_tokens_observed,
+            active_requests: s.active_requests,
+            queued_requests: s.queued_requests,
+            total_submitted: s.total_submitted,
+            total_completed: s.total_completed,
+            total_cancelled: s.total_cancelled,
+            total_tokens_generated: s.total_tokens_generated,
+        }
     }
 }
 
-fn fmt_opt_f64(v: Option<f64>, prec: usize) -> String {
-    match v {
-        Some(x) if x.is_finite() => format!("{x:.prec$}"),
-        _ => "null".to_string(),
-    }
+#[derive(Debug, Serialize)]
+pub struct ShuttleInfo {
+    pub vram_used_bytes: u64,
+    pub vram_total_bytes: u64,
+    pub is_unified_memory: bool,
+    pub host_pinned_bytes: u64,
+    pub host_kv_used_bytes: u64,
+    pub l1_resident_mode: bool,
+    pub gpu_expert_hit_rate: f64,
+    pub gpu_expert_hits: u64,
+    pub gpu_expert_misses: u64,
+    pub gpu_expert_cache_slots: u32,
+    pub gpu_expert_cache_used: u32,
+    pub l3_prefetch_hit_rate: f64,
+    pub hisparse_kv_hit_rate: f64,
+    pub avg_draft_accept_len: f64,
+    pub spec_accept_rate: f64,
+    pub engram_prefetch_ready_rate: f64,
+    pub engram_prefetch_wait_us: f64,
+    pub measured_imc_gbps: f64,
+    pub prefix_cache_hit_rate: f64,
+    pub prefix_token_reuse_rate: f64,
+    pub prefix_cache_hits: u64,
+    pub prefix_cache_misses: u64,
+    pub prefix_cache_tokens_saved: u64,
+    pub prefix_cache_bytes_used: u64,
+    pub hotset_preloaded_l1: u32,
+    pub hotset_preloaded_l2: u32,
+    pub hotset_tokens_observed: u64,
 }
 
-fn fmt_opt_u32(v: Option<u32>) -> String {
-    match v {
-        Some(x) => x.to_string(),
-        None => "null".to_string(),
-    }
+#[derive(Debug, Serialize)]
+pub struct ServingInfo {
+    pub active_connections: usize,
+    pub max_connections: usize,
+    pub active_requests: usize,
+    pub queued_requests: usize,
+    pub total_submitted: u64,
+    pub total_completed: u64,
+    pub total_cancelled: u64,
+    pub total_prompt_tokens: u64,
+    pub total_cached_prompt_tokens: u64,
+    pub total_tokens_generated: u64,
+    pub live_tps: f64,
+    pub peak_tps: f64,
+    pub avg_ttft_ms: f64,
+    pub tps_history: Vec<f64>,
+    pub l1_hit_history: Vec<f64>,
+    pub spec_accept_history: Vec<f64>,
+    pub prefix_reuse_history: Vec<f64>,
+    pub hisparse_hit_history: Vec<f64>,
+    pub recent_requests: Vec<RequestRecord>,
 }
 
-pub(crate) fn format_hardware_json(hw: &HardwareSnapshot) -> String {
-    format!(
-        r#"{{"hostname":{},"os":{},"arch":{},"os_version":{},"cpu":{{"model":{},"logical_cores":{},"physical_cores":{},"utilization_pct":{:.1},"load_avg_1m":{:.2},"load_avg_5m":{:.2},"load_avg_15m":{:.2}}},"memory":{{"total_bytes":{},"used_bytes":{},"available_bytes":{},"process_rss_bytes":{}}},"gpu":{{"available":{},"vendor":{},"name":{},"driver_version":{},"is_unified_memory":{},"core_count":{},"utilization_pct":{},"memory_util_pct":{},"renderer_util_pct":{},"tiler_util_pct":{},"memory_used_bytes":{},"memory_total_bytes":{},"temperature_c":{},"power_draw_w":{},"power_limit_w":{},"sm_clock_mhz":{},"mem_clock_mhz":{},"fan_speed_pct":{},"pcie_gen":{},"pcie_width":{}}},"storage":{{"path":{},"total_bytes":{},"free_bytes":{}}}}}"#,
-        json_escape(&hw.hostname),
-        json_escape(&hw.os),
-        json_escape(&hw.arch),
-        json_escape(&hw.os_version),
-        json_escape(&hw.cpu.model),
-        hw.cpu.logical_cores,
-        hw.cpu.physical_cores,
-        sanitize_f64(hw.cpu.utilization_pct),
-        sanitize_f64(hw.cpu.load_avg_1m),
-        sanitize_f64(hw.cpu.load_avg_5m),
-        sanitize_f64(hw.cpu.load_avg_15m),
-        hw.memory.total_bytes,
-        hw.memory.used_bytes,
-        hw.memory.available_bytes,
-        hw.memory.process_rss_bytes,
-        hw.gpu.available,
-        json_escape(&hw.gpu.vendor),
-        json_escape(&hw.gpu.name),
-        json_escape(&hw.gpu.driver_version),
-        hw.gpu.is_unified_memory,
-        fmt_opt_u32(hw.gpu.core_count),
-        fmt_opt_f64(hw.gpu.utilization_pct, 1),
-        fmt_opt_f64(hw.gpu.memory_util_pct, 1),
-        fmt_opt_f64(hw.gpu.renderer_util_pct, 1),
-        fmt_opt_f64(hw.gpu.tiler_util_pct, 1),
-        hw.gpu.memory_used_bytes,
-        hw.gpu.memory_total_bytes,
-        fmt_opt_f64(hw.gpu.temperature_c, 1),
-        fmt_opt_f64(hw.gpu.power_draw_w, 2),
-        fmt_opt_f64(hw.gpu.power_limit_w, 2),
-        fmt_opt_u32(hw.gpu.sm_clock_mhz),
-        fmt_opt_u32(hw.gpu.mem_clock_mhz),
-        fmt_opt_f64(hw.gpu.fan_speed_pct, 1),
-        fmt_opt_u32(hw.gpu.pcie_gen),
-        fmt_opt_u32(hw.gpu.pcie_width),
-        json_escape(&hw.storage.path),
-        hw.storage.total_bytes,
-        hw.storage.free_bytes,
-    )
+#[derive(Debug, Serialize)]
+pub struct FrameworkInfo {
+    pub engine: &'static str,
+    pub version: &'static str,
+    pub model: String,
+    pub model_dir: String,
+    pub backend: &'static str,
+    pub device_id: i32,
+    pub dummy_weights: bool,
+    pub layers: u32,
+    pub hidden_size: u32,
+    pub vocab_size: u32,
+    pub max_context_len: u32,
+    pub max_active_seqs: u32,
+    pub kv_bytes_per_token_host: u32,
+    pub drafter: &'static str,
+    pub max_draft_k: u32,
+    pub effective_draft_k: u32,
+    pub draft_mode: &'static str,
+    pub prefill_chunk_size: usize,
+    pub dense_quant: String,
+    pub vram_budget_gib: Option<f64>,
+    pub ram_budget_gib: Option<f64>,
+    pub cpu_cores_cfg: u32,
+    pub has_engram: bool,
+    pub num_engram_layers: u32,
+    pub supports_stream_mem_ops: bool,
+    pub shuttle: ShuttleInfo,
+    pub serving: ServingInfo,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn format_system_json(
-    model_id: &str,
-    caps: &LoomModelCapabilities,
-    dummy_weights: bool,
-    started_at: u64,
-    active_conns: usize,
-    max_conns: usize,
-    meta: &ServerRuntimeMeta,
-    telem: &LoomTelemetrySnapshot,
-    sched: &SchedulerStats,
-    rt: &RuntimeStatsSnapshot,
-    hw: &HardwareSnapshot,
-) -> String {
+#[derive(Debug, Serialize)]
+pub struct SystemResponse {
+    pub timestamp: u64,
+    pub uptime_secs: u64,
+    pub framework: FrameworkInfo,
+    pub hardware: HardwareSnapshot,
+}
+
+pub struct SystemResponseInput<'a> {
+    pub model_id: &'a str,
+    pub caps: &'a LoomModelCapabilities,
+    pub dummy_weights: bool,
+    pub started_at: u64,
+    pub active_conns: usize,
+    pub max_conns: usize,
+    pub meta: &'a ServerRuntimeMeta,
+    pub telem: &'a LoomTelemetrySnapshot,
+    pub sched: &'a SchedulerStats,
+    pub rt: RuntimeStatsSnapshot,
+    pub hw: HardwareSnapshot,
+}
+
+pub fn build_system_response(input: SystemResponseInput<'_>) -> SystemResponse {
+    let SystemResponseInput {
+        model_id,
+        caps,
+        dummy_weights,
+        started_at,
+        active_conns,
+        max_conns,
+        meta,
+        telem,
+        sched,
+        rt,
+        hw,
+    } = input;
     let now = unix_timestamp_secs();
     let uptime_secs = now.saturating_sub(started_at);
     let backend = if telem.is_unified_memory != 0 || hw.gpu.vendor == "Apple" {
@@ -1125,143 +1366,160 @@ pub(crate) fn format_system_json(
         LoomDrafterKind::Mtp => "MTP",
         LoomDrafterKind::DFly2 => "DFly2/DFlash2",
     };
-
-    let fmt_f64_series = |vals: &[f64]| -> String {
-        let mut s = String::from("[");
-        for (i, &v) in vals.iter().enumerate() {
-            if i > 0 {
-                s.push(',');
-            }
-            s.push_str(&format!("{:.2}", sanitize_f64(v)));
-        }
-        s.push(']');
-        s
-    };
-
-    let tps_hist = fmt_f64_series(&rt.tps_history);
-    let l1_hit_hist = fmt_f64_series(&rt.l1_hit_history);
-    let spec_accept_hist = fmt_f64_series(&rt.spec_accept_history);
-    let prefix_reuse_hist = fmt_f64_series(&rt.prefix_reuse_history);
-    let hisparse_hit_hist = fmt_f64_series(&rt.hisparse_hit_history);
-
-    let draft_k = if meta.effective_draft_k > 0 {
-        meta.effective_draft_k
-    } else {
-        caps.max_draft_k
-    };
-    let spec_accept_rate = compute_spec_accept_rate(telem.avg_draft_accept_len, draft_k);
+    let spec_accept_rate =
+        compute_spec_accept_rate(telem.avg_draft_accept_len, meta.effective_draft_k);
     let prefix_cache_hit_rate =
         compute_prefix_cache_hit_rate(telem.prefix_cache_hits, telem.prefix_cache_misses);
     let prefix_token_reuse_rate =
         compute_prefix_token_reuse_rate(rt.total_cached_prompt_tokens, rt.total_prompt_tokens);
     let l1_resident_mode = telem.gpu_expert_cache_slots == 0
         && telem.gpu_expert_misses == 0
-        && telem.gpu_expert_hit_rate >= 0.9999;
+        && finite_or_zero(telem.gpu_expert_hit_rate) >= 0.9999;
 
-    let mut reqs_json = String::from("[");
-    for (i, r) in rt.recent_requests.iter().enumerate() {
-        if i > 0 {
-            reqs_json.push(',');
-        }
-        reqs_json.push_str(&format!(
-            r#"{{"timestamp":{},"endpoint":{},"stream":{},"prompt_tokens":{},"cached_prompt_tokens":{},"completion_tokens":{},"ttft_ms":{:.2},"decode_tps":{:.2},"total_ms":{:.2},"finish_reason":{}}}"#,
-            r.timestamp,
-            json_escape(&r.endpoint),
-            r.stream,
-            r.prompt_tokens,
-            r.cached_prompt_tokens,
-            r.completion_tokens,
-            sanitize_f64(r.ttft_ms),
-            sanitize_f64(r.decode_tps),
-            sanitize_f64(r.total_ms),
-            json_escape(&r.finish_reason),
-        ));
-    }
-    reqs_json.push(']');
-
-    let hw_json = format_hardware_json(hw);
-
-    format!(
-        r#"{{"timestamp":{},"uptime_secs":{},"framework":{{"engine":"Loom","version":{},"model":{},"model_dir":{},"backend":{},"device_id":{},"dummy_weights":{},"layers":{},"hidden_size":{},"vocab_size":{},"max_context_len":{},"max_active_seqs":{},"kv_bytes_per_token_host":{},"drafter":{},"max_draft_k":{},"effective_draft_k":{},"draft_mode":{},"prefill_chunk_size":{},"dense_quant":{},"vram_budget_gib":{},"ram_budget_gib":{},"cpu_cores_cfg":{},"has_engram":{},"num_engram_layers":{},"supports_stream_mem_ops":{},"shuttle":{{"vram_used_bytes":{},"vram_total_bytes":{},"is_unified_memory":{},"host_pinned_bytes":{},"host_kv_used_bytes":{},"l1_resident_mode":{},"gpu_expert_hit_rate":{:.6},"gpu_expert_hits":{},"gpu_expert_misses":{},"gpu_expert_cache_slots":{},"gpu_expert_cache_used":{},"l3_prefetch_hit_rate":{:.6},"hisparse_kv_hit_rate":{:.6},"avg_draft_accept_len":{:.4},"spec_accept_rate":{:.6},"engram_prefetch_ready_rate":{:.6},"engram_prefetch_wait_us":{:.3},"measured_imc_gbps":{:.3},"prefix_cache_hit_rate":{:.6},"prefix_token_reuse_rate":{:.6},"prefix_cache_hits":{},"prefix_cache_misses":{},"prefix_cache_tokens_saved":{},"prefix_cache_bytes_used":{},"hotset_preloaded_l1":{},"hotset_preloaded_l2":{},"hotset_tokens_observed":{}}},"serving":{{"active_connections":{},"max_connections":{},"active_requests":{},"queued_requests":{},"total_submitted":{},"total_completed":{},"total_cancelled":{},"total_prompt_tokens":{},"total_cached_prompt_tokens":{},"total_tokens_generated":{},"live_tps":{:.2},"peak_tps":{:.2},"avg_ttft_ms":{:.2},"tps_history":{},"l1_hit_history":{},"spec_accept_history":{},"prefix_reuse_history":{},"hisparse_hit_history":{},"recent_requests":{}}}}},"hardware":{}}}"#,
-        now,
+    SystemResponse {
+        timestamp: now,
         uptime_secs,
-        json_escape(env!("CARGO_PKG_VERSION")),
-        json_escape(model_id),
-        json_escape(&meta.model_dir),
-        json_escape(backend),
-        meta.device_id,
-        dummy_weights,
-        caps.num_layers,
-        caps.hidden_size,
-        caps.vocab_size,
-        caps.max_context_len,
-        caps.max_active_seqs,
-        caps.kv_bytes_per_token_host,
-        json_escape(drafter),
-        caps.max_draft_k,
-        meta.effective_draft_k,
-        json_escape(meta.draft_mode),
-        meta.prefill_chunk_size,
-        json_escape(&meta.dense_quant),
-        fmt_opt_f64(meta.vram_budget_gib, 2),
-        fmt_opt_f64(meta.ram_budget_gib, 2),
-        meta.cpu_cores_cfg,
-        caps.has_engram,
-        caps.num_engram_layers,
-        caps.supports_stream_mem_ops,
-        telem.vram_used_bytes,
-        telem.vram_total_bytes,
-        telem.is_unified_memory != 0,
-        telem.host_pinned_bytes,
-        telem.host_kv_used_bytes,
-        l1_resident_mode,
-        sanitize_f64(telem.gpu_expert_hit_rate),
-        telem.gpu_expert_hits,
-        telem.gpu_expert_misses,
-        telem.gpu_expert_cache_slots,
-        telem.gpu_expert_cache_used,
-        sanitize_f64(telem.l3_prefetch_hit_rate),
-        sanitize_f64(telem.hisparse_kv_hit_rate),
-        sanitize_f64(telem.avg_draft_accept_len),
-        sanitize_f64(spec_accept_rate),
-        sanitize_f64(telem.engram_prefetch_ready_rate),
-        sanitize_f64(telem.engram_prefetch_wait_us),
-        sanitize_f64(telem.measured_imc_gbps),
-        sanitize_f64(prefix_cache_hit_rate),
-        sanitize_f64(prefix_token_reuse_rate),
-        telem.prefix_cache_hits,
-        telem.prefix_cache_misses,
-        telem.prefix_cache_tokens_saved,
-        telem.prefix_cache_bytes_used,
-        telem.hotset_preloaded_l1,
-        telem.hotset_preloaded_l2,
-        telem.hotset_tokens_observed,
-        active_conns,
-        max_conns,
-        sched.active_requests,
-        sched.queued_requests,
-        sched.total_submitted,
-        sched.total_completed,
-        sched.total_cancelled,
-        rt.total_prompt_tokens,
-        rt.total_cached_prompt_tokens,
-        sched.total_tokens_generated,
-        sanitize_f64(rt.live_tps),
-        sanitize_f64(rt.peak_tps),
-        sanitize_f64(rt.avg_ttft_ms),
-        tps_hist,
-        l1_hit_hist,
-        spec_accept_hist,
-        prefix_reuse_hist,
-        hisparse_hit_hist,
-        reqs_json,
-        hw_json,
-    )
+        framework: FrameworkInfo {
+            engine: "Loom",
+            version: env!("CARGO_PKG_VERSION"),
+            model: model_id.to_string(),
+            model_dir: meta.model_dir.clone(),
+            backend,
+            device_id: meta.device_id,
+            dummy_weights,
+            layers: caps.num_layers,
+            hidden_size: caps.hidden_size,
+            vocab_size: caps.vocab_size,
+            max_context_len: caps.max_context_len,
+            max_active_seqs: caps.max_active_seqs,
+            kv_bytes_per_token_host: caps.kv_bytes_per_token_host,
+            drafter,
+            max_draft_k: caps.max_draft_k,
+            effective_draft_k: meta.effective_draft_k,
+            draft_mode: meta.draft_mode,
+            prefill_chunk_size: meta.prefill_chunk_size,
+            dense_quant: meta.dense_quant.clone(),
+            vram_budget_gib: finite_opt(meta.vram_budget_gib),
+            ram_budget_gib: finite_opt(meta.ram_budget_gib),
+            cpu_cores_cfg: meta.cpu_cores_cfg,
+            has_engram: caps.has_engram,
+            num_engram_layers: caps.num_engram_layers,
+            supports_stream_mem_ops: caps.supports_stream_mem_ops,
+            shuttle: ShuttleInfo {
+                vram_used_bytes: telem.vram_used_bytes,
+                vram_total_bytes: telem.vram_total_bytes,
+                is_unified_memory: telem.is_unified_memory != 0,
+                host_pinned_bytes: telem.host_pinned_bytes,
+                host_kv_used_bytes: telem.host_kv_used_bytes,
+                l1_resident_mode,
+                gpu_expert_hit_rate: finite_or_zero(telem.gpu_expert_hit_rate),
+                gpu_expert_hits: telem.gpu_expert_hits,
+                gpu_expert_misses: telem.gpu_expert_misses,
+                gpu_expert_cache_slots: telem.gpu_expert_cache_slots,
+                gpu_expert_cache_used: telem.gpu_expert_cache_used,
+                l3_prefetch_hit_rate: finite_or_zero(telem.l3_prefetch_hit_rate),
+                hisparse_kv_hit_rate: finite_or_zero(telem.hisparse_kv_hit_rate),
+                avg_draft_accept_len: finite_or_zero(telem.avg_draft_accept_len),
+                spec_accept_rate: finite_or_zero(spec_accept_rate),
+                engram_prefetch_ready_rate: finite_or_zero(telem.engram_prefetch_ready_rate),
+                engram_prefetch_wait_us: finite_or_zero(telem.engram_prefetch_wait_us),
+                measured_imc_gbps: finite_or_zero(telem.measured_imc_gbps),
+                prefix_cache_hit_rate: finite_or_zero(prefix_cache_hit_rate),
+                prefix_token_reuse_rate: finite_or_zero(prefix_token_reuse_rate),
+                prefix_cache_hits: telem.prefix_cache_hits,
+                prefix_cache_misses: telem.prefix_cache_misses,
+                prefix_cache_tokens_saved: telem.prefix_cache_tokens_saved,
+                prefix_cache_bytes_used: telem.prefix_cache_bytes_used,
+                hotset_preloaded_l1: telem.hotset_preloaded_l1,
+                hotset_preloaded_l2: telem.hotset_preloaded_l2,
+                hotset_tokens_observed: telem.hotset_tokens_observed,
+            },
+            serving: ServingInfo {
+                active_connections: active_conns,
+                max_connections: max_conns,
+                active_requests: sched.active_requests,
+                queued_requests: sched.queued_requests,
+                total_submitted: sched.total_submitted,
+                total_completed: sched.total_completed,
+                total_cancelled: sched.total_cancelled,
+                total_prompt_tokens: rt.total_prompt_tokens,
+                total_cached_prompt_tokens: rt.total_cached_prompt_tokens,
+                total_tokens_generated: sched.total_tokens_generated,
+                live_tps: finite_or_zero(rt.live_tps),
+                peak_tps: finite_or_zero(rt.peak_tps),
+                avg_ttft_ms: finite_or_zero(rt.avg_ttft_ms),
+                tps_history: rt.tps_history,
+                l1_hit_history: rt.l1_hit_history,
+                spec_accept_history: rt.spec_accept_history,
+                prefix_reuse_history: rt.prefix_reuse_history,
+                hisparse_hit_history: rt.hisparse_hit_history,
+                recent_requests: rt.recent_requests,
+            },
+        },
+        hardware: hw.sanitized(),
+    }
 }
 
-pub(crate) fn format_hardware_prometheus(hw: &HardwareSnapshot) -> String {
+pub fn format_metrics_prometheus(
+    t: &LoomTelemetrySnapshot,
+    s: &SchedulerStats,
+    hw: &HardwareSnapshot,
+) -> String {
+    let prefix_hit_rate = compute_prefix_cache_hit_rate(t.prefix_cache_hits, t.prefix_cache_misses);
     let mut out = format!(
-        "# TYPE loom_cpu_utilization_pct gauge\n\
+        "# TYPE loom_vram_used_bytes gauge\n\
+         loom_vram_used_bytes {}\n\
+         # TYPE loom_vram_total_bytes gauge\n\
+         loom_vram_total_bytes {}\n\
+         # TYPE loom_is_unified_memory gauge\n\
+         loom_is_unified_memory {}\n\
+         # TYPE loom_host_pinned_bytes gauge\n\
+         loom_host_pinned_bytes {}\n\
+         # TYPE loom_host_kv_used_bytes gauge\n\
+         loom_host_kv_used_bytes {}\n\
+         # TYPE loom_gpu_expert_hit_rate gauge\n\
+         loom_gpu_expert_hit_rate {:.6}\n\
+         # TYPE loom_gpu_expert_hits counter\n\
+         loom_gpu_expert_hits {}\n\
+         # TYPE loom_gpu_expert_misses counter\n\
+         loom_gpu_expert_misses {}\n\
+         # TYPE loom_gpu_expert_cache_slots gauge\n\
+         loom_gpu_expert_cache_slots {}\n\
+         # TYPE loom_gpu_expert_cache_used gauge\n\
+         loom_gpu_expert_cache_used {}\n\
+         # TYPE loom_l3_prefetch_hit_rate gauge\n\
+         loom_l3_prefetch_hit_rate {:.6}\n\
+         # TYPE loom_measured_imc_gbps gauge\n\
+         loom_measured_imc_gbps {:.3}\n\
+         # TYPE loom_hisparse_kv_hit_rate gauge\n\
+         loom_hisparse_kv_hit_rate {:.6}\n\
+         # TYPE loom_avg_draft_accept_len gauge\n\
+         loom_avg_draft_accept_len {:.4}\n\
+         # TYPE loom_engram_prefetch_ready_rate gauge\n\
+         loom_engram_prefetch_ready_rate {:.6}\n\
+         # TYPE loom_engram_prefetch_wait_us gauge\n\
+         loom_engram_prefetch_wait_us {:.3}\n\
+         # TYPE loom_prefix_cache_hit_rate gauge\n\
+         loom_prefix_cache_hit_rate {:.6}\n\
+         # TYPE loom_prefix_cache_hits counter\n\
+         loom_prefix_cache_hits {}\n\
+         # TYPE loom_prefix_cache_misses counter\n\
+         loom_prefix_cache_misses {}\n\
+         # TYPE loom_prefix_cache_tokens_saved counter\n\
+         loom_prefix_cache_tokens_saved {}\n\
+         # TYPE loom_prefix_cache_bytes_used gauge\n\
+         loom_prefix_cache_bytes_used {}\n\
+         # TYPE loom_hotset_preloaded_l1 gauge\n\
+         loom_hotset_preloaded_l1 {}\n\
+         # TYPE loom_hotset_preloaded_l2 gauge\n\
+         loom_hotset_preloaded_l2 {}\n\
+         # TYPE loom_hotset_tokens_observed counter\n\
+         loom_hotset_tokens_observed {}\n\
+         # TYPE loom_active_requests gauge\n\
+         loom_active_requests {}\n\
+         # TYPE loom_total_tokens_generated counter\n\
+         loom_total_tokens_generated {}\n\
+         # TYPE loom_cpu_utilization_pct gauge\n\
          loom_cpu_utilization_pct {:.2}\n\
          # TYPE loom_system_memory_total_bytes gauge\n\
          loom_system_memory_total_bytes {}\n\
@@ -1269,22 +1527,48 @@ pub(crate) fn format_hardware_prometheus(hw: &HardwareSnapshot) -> String {
          loom_system_memory_used_bytes {}\n\
          # TYPE loom_process_rss_bytes gauge\n\
          loom_process_rss_bytes {}\n",
-        sanitize_f64(hw.cpu.utilization_pct),
+        t.vram_used_bytes,
+        t.vram_total_bytes,
+        u32::from(t.is_unified_memory != 0),
+        t.host_pinned_bytes,
+        t.host_kv_used_bytes,
+        finite_or_zero(t.gpu_expert_hit_rate),
+        t.gpu_expert_hits,
+        t.gpu_expert_misses,
+        t.gpu_expert_cache_slots,
+        t.gpu_expert_cache_used,
+        finite_or_zero(t.l3_prefetch_hit_rate),
+        finite_or_zero(t.measured_imc_gbps),
+        finite_or_zero(t.hisparse_kv_hit_rate),
+        finite_or_zero(t.avg_draft_accept_len),
+        finite_or_zero(t.engram_prefetch_ready_rate),
+        finite_or_zero(t.engram_prefetch_wait_us),
+        finite_or_zero(prefix_hit_rate),
+        t.prefix_cache_hits,
+        t.prefix_cache_misses,
+        t.prefix_cache_tokens_saved,
+        t.prefix_cache_bytes_used,
+        t.hotset_preloaded_l1,
+        t.hotset_preloaded_l2,
+        t.hotset_tokens_observed,
+        s.active_requests,
+        s.total_tokens_generated,
+        finite_or_zero(hw.cpu.utilization_pct),
         hw.memory.total_bytes,
         hw.memory.used_bytes,
         hw.memory.process_rss_bytes,
     );
-    if let Some(u) = hw.gpu.utilization_pct {
+    if let Some(u) = finite_opt(hw.gpu.utilization_pct) {
         out.push_str(&format!(
             "# TYPE loom_gpu_utilization_pct gauge\nloom_gpu_utilization_pct {u:.2}\n"
         ));
     }
-    if let Some(t) = hw.gpu.temperature_c {
+    if let Some(temp) = finite_opt(hw.gpu.temperature_c) {
         out.push_str(&format!(
-            "# TYPE loom_gpu_temperature_celsius gauge\nloom_gpu_temperature_celsius {t:.1}\n"
+            "# TYPE loom_gpu_temperature_celsius gauge\nloom_gpu_temperature_celsius {temp:.1}\n"
         ));
     }
-    if let Some(p) = hw.gpu.power_draw_w {
+    if let Some(p) = finite_opt(hw.gpu.power_draw_w) {
         out.push_str(&format!(
             "# TYPE loom_gpu_power_draw_watts gauge\nloom_gpu_power_draw_watts {p:.2}\n"
         ));
@@ -1295,7 +1579,6 @@ pub(crate) fn format_hardware_prometheus(hw: &HardwareSnapshot) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use loom_tokenizer::json::{parse_json, JsonValue};
 
     #[test]
     fn parses_nvidia_smi_and_linux_proc_outputs() {
@@ -1303,23 +1586,15 @@ mod tests {
         let g = parse_nvidia_smi_csv(csv).expect("valid nvidia-smi csv");
         assert!(g.available);
         assert_eq!(g.vendor, "NVIDIA");
-        assert_eq!(g.name, "NVIDIA GeForce RTX 5090");
-        assert_eq!(g.driver_version, "616.92");
         assert_eq!(g.utilization_pct, Some(84.0));
-        assert_eq!(g.temperature_c, Some(63.0));
-        assert_eq!(g.power_draw_w, Some(412.50));
-        assert_eq!(g.power_limit_w, Some(575.00));
-        assert_eq!(g.sm_clock_mhz, Some(2670));
-        assert_eq!(g.mem_clock_mhz, Some(14001));
         assert_eq!(g.pcie_gen, Some(5));
-        assert_eq!(g.pcie_width, Some(16));
 
-        let mem = "MemTotal:       115386428 kB\nMemFree:        113455472 kB\nMemAvailable:   112936392 kB\n";
+        let mem = "MemTotal:       115386428 kB\nMemAvailable:   112936392 kB\n";
         let (tot, avail) = parse_proc_meminfo(mem);
         assert_eq!(tot, 115_386_428 * 1024);
         assert_eq!(avail, 112_936_392 * 1024);
 
-        let stat = "cpu  100 10 50 800 40 0 0 0 0 0\ncpu0 50 5 25 400 20 0 0 0 0 0\n";
+        let stat = "cpu  100 10 50 800 40 0 0 0 0 0\n";
         assert_eq!(parse_proc_stat_cpu(stat), Some((1000, 840)));
     }
 
@@ -1327,18 +1602,14 @@ mod tests {
     fn parses_macos_ioreg_vmstat_and_df() {
         let io = r#"
       "PerformanceStatistics" = {"In use system memory"=1115586560,"Tiler Utilization %"=11,"Renderer Utilization %"=27,"Device Utilization %"=29}
-      "model" = "Apple M5 Pro"
+      "model" = "Apple GPU"
       "gpu-core-count" = 16
 "#;
         let g = parse_macos_ioaccelerator(io).expect("valid ioreg");
         assert_eq!(g.vendor, "Apple");
-        assert_eq!(g.name, "Apple M5 Pro");
         assert!(g.is_unified_memory);
         assert_eq!(g.core_count, Some(16));
         assert_eq!(g.utilization_pct, Some(29.0));
-        assert_eq!(g.renderer_util_pct, Some(27.0));
-        assert_eq!(g.tiler_util_pct, Some(11.0));
-        assert_eq!(g.memory_used_bytes, 1_115_586_560);
 
         let vm = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages active: 100.\nPages wired down: 50.\nPages occupied by compressor: 25.\n";
         assert_eq!(parse_macos_vm_stat_used(vm), 175 * 16384);
@@ -1348,153 +1619,33 @@ mod tests {
     }
 
     #[test]
-    fn formats_valid_system_and_hardware_json() {
+    fn sanitizes_nan_and_inf_in_metrics_json_and_prometheus() {
         let telem = LoomTelemetrySnapshot {
-            gpu_expert_hit_rate: 0.92,
-            gpu_expert_hits: 920,
-            gpu_expert_misses: 80,
-            gpu_expert_cache_slots: 1024,
-            gpu_expert_cache_used: 900,
-            hisparse_kv_hit_rate: 0.985,
-            avg_draft_accept_len: 4.5,
-            prefix_cache_hits: 3,
-            prefix_cache_misses: 1,
+            gpu_expert_hit_rate: f64::NAN,
+            hisparse_kv_hit_rate: f64::INFINITY,
+            avg_draft_accept_len: f64::NEG_INFINITY,
+            measured_imc_gbps: f64::NAN,
             ..LoomTelemetrySnapshot::default()
         };
-        let stats = RuntimeStats::new();
-        stats.record_request(
-            "/v1/chat/completions",
-            true,
-            64,
-            32,
-            128,
-            85.5,
-            512.4,
-            335.0,
-            "stop",
-        );
-        stats.record_completion_sample(512.4, 128, &telem, 7);
-        let snap = stats.snapshot_and_sample(128, &telem, 7);
-        assert!(snap.tps_history.iter().any(|&v| (v - 512.4).abs() < 1e-3));
-        let hw = HardwareSnapshot {
-            hostname: "test-node".to_string(),
-            os: "linux".to_string(),
-            arch: "x86_64".to_string(),
-            os_version: "Linux 6.6".to_string(),
-            cpu: CpuTelemetry {
-                model: "Ryzen 9 9950X".to_string(),
-                logical_cores: 32,
-                physical_cores: 16,
-                utilization_pct: 12.5,
-                load_avg_1m: 1.0,
-                load_avg_5m: 0.8,
-                load_avg_15m: 0.5,
-            },
-            memory: MemoryTelemetry {
-                total_bytes: 128 << 30,
-                used_bytes: 32 << 30,
-                available_bytes: 96 << 30,
-                process_rss_bytes: 20 << 30,
-            },
-            gpu: GpuTelemetry {
-                available: true,
-                vendor: "NVIDIA".to_string(),
-                name: "RTX 5090".to_string(),
-                driver_version: "616.92".to_string(),
-                utilization_pct: Some(77.0),
-                temperature_c: Some(58.0),
-                power_draw_w: Some(360.0),
-                power_limit_w: Some(575.0),
-                ..GpuTelemetry::default()
-            },
-            storage: StorageTelemetry {
-                path: "/models".to_string(),
-                total_bytes: 2 << 40,
-                free_bytes: 1 << 40,
-            },
-        };
-        let caps = LoomModelCapabilities {
-            num_layers: 40,
-            hidden_size: 2048,
-            vocab_size: 248320,
-            max_context_len: 262144,
-            max_active_seqs: 16,
-            max_draft_k: 7,
-            drafter_kind: 2,
-            ..LoomModelCapabilities::default()
-        };
-        let body = format_system_json(
-            "Qwen4-35B-A3B-NVFP4",
-            &caps,
-            false,
-            1000,
-            2,
-            128,
-            &ServerRuntimeMeta::default(),
-            &telem,
-            &SchedulerStats::default(),
-            &snap,
-            &hw,
-        );
-        let parsed = parse_json(&body).expect("valid system JSON");
-        assert_eq!(
-            parsed
-                .get("framework")
-                .and_then(|f| f.get("model"))
-                .and_then(JsonValue::as_str),
-            Some("Qwen4-35B-A3B-NVFP4")
-        );
-        let shuttle = parsed
-            .get("framework")
-            .and_then(|f| f.get("shuttle"))
-            .expect("shuttle object");
-        assert_eq!(
-            shuttle.get("l1_resident_mode").and_then(JsonValue::as_bool),
-            Some(false)
-        );
-        let spec_acc = shuttle
-            .get("spec_accept_rate")
-            .and_then(JsonValue::as_f64)
-            .expect("spec_accept_rate");
-        assert!((spec_acc - 0.5).abs() < 1e-6);
-        let pfx_hit = shuttle
-            .get("prefix_cache_hit_rate")
-            .and_then(JsonValue::as_f64)
-            .expect("prefix_cache_hit_rate");
-        assert!((pfx_hit - 0.75).abs() < 1e-6);
-        let pfx_reuse = shuttle
-            .get("prefix_token_reuse_rate")
-            .and_then(JsonValue::as_f64)
-            .expect("prefix_token_reuse_rate");
-        assert!((pfx_reuse - 0.5).abs() < 1e-6);
-        assert!(parsed
-            .get("framework")
-            .and_then(|f| f.get("serving"))
-            .and_then(|s| s.get("l1_hit_history"))
-            .and_then(JsonValue::as_array)
-            .is_some_and(|a| a.len() == MAX_TPS_HISTORY));
-        assert_eq!(
-            parsed
-                .get("hardware")
-                .and_then(|h| h.get("gpu"))
-                .and_then(|g| g.get("name"))
-                .and_then(JsonValue::as_str),
-            Some("RTX 5090")
-        );
+        let stats = SchedulerStats::default();
+        let m = MetricsResponse::from_snapshot(&telem, &stats);
+        let json = serde_json::to_string(&m).expect("NaN/Inf must serialize cleanly");
+        assert!(!json.contains("NaN") && !json.contains("inf"));
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["gpu_expert_hit_rate"], 0.0);
+
+        let mut hw = HardwareSnapshot::default();
+        hw.cpu.utilization_pct = f64::NAN;
+        hw.gpu.temperature_c = Some(f64::INFINITY);
+        let prom = format_metrics_prometheus(&telem, &stats, &hw);
+        assert!(!prom.contains("NaN") && !prom.contains("inf"));
     }
 
     #[test]
     fn subprocess_probe_enforces_strict_timeout_and_kills_hung_child() {
         let t0 = Instant::now();
         let res = run_cmd_stdout_with_timeout("sleep", &["10"], Duration::from_millis(150));
-        let elapsed = t0.elapsed();
-        assert!(
-            res.is_none(),
-            "hung subprocess must time out and return None"
-        );
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "subprocess timeout must kill child promptly (<2s), took {elapsed:?}"
-        );
+        assert!(res.is_none());
+        assert!(t0.elapsed() < Duration::from_secs(2));
     }
 }

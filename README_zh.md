@@ -124,7 +124,7 @@ OPENAI_BASE_URL=http://127.0.0.1:8080/v1 OPENAI_API_KEY=loom pi
 
 ## 源码构建
 
-需要 CMake 3.24+、Ninja、C++20、Rust 1.82+（Linux CUDA 构建另需 CUDA 12.8+ 与位于 `kernels/third_party/cutlass` 的 CUTLASS `v4.0.0`）；测试与接口自检脚本额外需要 `python3`。
+需要 CMake 3.24+、Ninja、C++20、Rust 1.85+（Linux CUDA 构建另需 CUDA 12.8+ 与位于 `kernels/third_party/cutlass` 的 CUTLASS `v4.0.0`）；测试与接口自检脚本额外需要 `python3`。
 
 ```bash
 make doctor && make build && make serve-dummy
