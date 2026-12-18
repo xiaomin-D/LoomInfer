@@ -3,6 +3,8 @@
 #include "engram/unicode_nfkd_tables.hpp"
 #include "memory/cache_paths.hpp"
 #include "memory/pal.hpp"
+#include "runtime/checksum.hpp"
+#include "runtime/json_cursor.hpp"
 #include "runtime/mini_json.hpp"
 
 #include <algorithm>
@@ -20,27 +22,8 @@ namespace loom::engram {
 
 namespace {
 
-/* ---------------- UTF-8 Codec (RFC-3629 maximal-subpart U+FFFD replacement) ---------------- */
-
-void append_utf8(std::string& out, uint32_t cp) {
-  if (cp <= 0x7Fu) {
-    out.push_back(static_cast<char>(cp));
-  } else if (cp <= 0x7FFu) {
-    out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
-    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-  } else if (cp <= 0xFFFFu) {
-    out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
-    out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-  } else if (cp <= 0x10FFFFu) {
-    out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
-    out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
-    out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-  } else {
-    append_utf8(out, 0xFFFDu);
-  }
-}
+using loom::runtime::append_utf8;
+using loom::runtime::JsonCursor;
 
 /* Decode raw bytes as UTF-8, replacing any ill-formed subsequence with U+FFFD.
  * Sets *out_had_replacement = true if any U+FFFD was emitted (from invalid bytes or literal U+FFFD). */
@@ -272,156 +255,6 @@ struct TokenizerVocabData {
   uint32_t max_id_plus_1 = 0;
 };
 
-class FastJsonScanner {
- public:
-  FastJsonScanner(const char* data, size_t len) : p_(data), end_(data + len) {}
-
-  void skip_ws() {
-    while (p_ < end_ && (*p_ == ' ' || *p_ == '\t' || *p_ == '\r' || *p_ == '\n')) ++p_;
-  }
-
-  bool eof() const { return p_ >= end_; }
-  char peek() const { return p_ < end_ ? *p_ : '\0'; }
-  void advance() { if (p_ < end_) ++p_; }
-
-  bool match_char(char c) {
-    skip_ws();
-    if (p_ < end_ && *p_ == c) { ++p_; return true; }
-    return false;
-  }
-
-  static int hex_val(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-    return -1;
-  }
-
-  bool parse_hex4(uint32_t& out) {
-    if (end_ - p_ < 4) return false;
-    uint32_t v = 0;
-    for (int i = 0; i < 4; ++i) {
-      const int h = hex_val(p_[i]);
-      if (h < 0) return false;
-      v = (v << 4) | static_cast<uint32_t>(h);
-    }
-    p_ += 4;
-    out = v;
-    return true;
-  }
-
-  bool parse_string(std::string& out) {
-    skip_ws();
-    if (p_ >= end_ || *p_ != '"') return false;
-    ++p_;
-    out.clear();
-    while (p_ < end_) {
-      const char c = *p_++;
-      if (c == '"') return true;
-      if (c != '\\') {
-        out.push_back(c);
-        continue;
-      }
-      if (p_ >= end_) return false;
-      const char e = *p_++;
-      switch (e) {
-        case '"': out.push_back('"'); break;
-        case '\\': out.push_back('\\'); break;
-        case '/': out.push_back('/'); break;
-        case 'b': out.push_back('\b'); break;
-        case 'f': out.push_back('\f'); break;
-        case 'n': out.push_back('\n'); break;
-        case 'r': out.push_back('\r'); break;
-        case 't': out.push_back('\t'); break;
-        case 'u': {
-          uint32_t u1 = 0;
-          if (!parse_hex4(u1)) return false;
-          if (u1 >= 0xD800u && u1 <= 0xDBFFu && end_ - p_ >= 6 && p_[0] == '\\' && p_[1] == 'u') {
-            p_ += 2;
-            uint32_t u2 = 0;
-            if (!parse_hex4(u2)) return false;
-            if (u2 >= 0xDC00u && u2 <= 0xDFFFu) {
-              const uint32_t cp = 0x10000u + (((u1 - 0xD800u) << 10) | (u2 - 0xDC00u));
-              append_utf8(out, cp);
-            } else {
-              append_utf8(out, 0xFFFDu);
-              append_utf8(out, u2);
-            }
-          } else {
-            append_utf8(out, (u1 >= 0xD800u && u1 <= 0xDFFFu) ? 0xFFFDu : u1);
-          }
-          break;
-        }
-        default:
-          return false;
-      }
-    }
-    return false;
-  }
-
-  bool parse_int64(int64_t& out) {
-    skip_ws();
-    if (p_ >= end_) return false;
-    bool neg = false;
-    if (*p_ == '-') { neg = true; ++p_; }
-    if (p_ >= end_ || *p_ < '0' || *p_ > '9') return false;
-    uint64_t val = 0;
-    while (p_ < end_ && *p_ >= '0' && *p_ <= '9') {
-      val = val * 10u + static_cast<uint64_t>(*p_ - '0');
-      ++p_;
-    }
-    out = neg ? -static_cast<int64_t>(val) : static_cast<int64_t>(val);
-    return true;
-  }
-
-  bool skip_string() {
-    if (p_ >= end_ || *p_ != '"') return false;
-    ++p_;
-    while (p_ < end_) {
-      const char c = *p_++;
-      if (c == '"') return true;
-      if (c == '\\') {
-        if (p_ >= end_) return false;
-        ++p_;
-      }
-    }
-    return false;
-  }
-
-  bool skip_value() {
-    skip_ws();
-    if (p_ >= end_) return false;
-    const char c = *p_;
-    if (c == '"') return skip_string();
-    if (c == '{' || c == '[') {
-      int depth = 1;
-      ++p_;
-      while (p_ < end_ && depth > 0) {
-        const char ch = *p_++;
-        if (ch == '"') {
-          --p_;
-          if (!skip_string()) return false;
-        } else if (ch == '{' || ch == '[') {
-          ++depth;
-        } else if (ch == '}' || ch == ']') {
-          --depth;
-        }
-      }
-      return depth == 0;
-    }
-    /* Primitive: number, true, false, null */
-    while (p_ < end_ && *p_ != ',' && *p_ != '}' && *p_ != ']' &&
-           *p_ != ' ' && *p_ != '\t' && *p_ != '\r' && *p_ != '\n') {
-      ++p_;
-    }
-    return true;
-  }
-
- private:
-  const char* p_;
-  const char* end_;
-};
-
 std::string find_tokenizer_json_path(const std::string& model_dir) {
   namespace fs = std::filesystem;
   std::error_code ec;
@@ -450,8 +283,8 @@ bool parse_tokenizer_json(const std::string& tok_path, TokenizerVocabData& out, 
     return false;
   }
 
-  FastJsonScanner sc(raw.data(), raw.size());
-  if (!sc.match_char('{')) {
+  JsonCursor sc(raw, /*lenient_surrogates=*/true);
+  if (!sc.consume('{')) {
     if (out_err) *out_err = "Invalid JSON object in " + tok_path;
     return false;
   }
@@ -464,8 +297,8 @@ bool parse_tokenizer_json(const std::string& tok_path, TokenizerVocabData& out, 
   std::string key;
   while (!sc.eof()) {
     sc.skip_ws();
-    if (sc.match_char('}')) break;
-    if (!sc.parse_string(key) || !sc.match_char(':')) {
+    if (sc.consume('}')) break;
+    if (!sc.parse_string(key) || !sc.consume(':')) {
       if (out_err) *out_err = "Malformed top-level key in " + tok_path;
       return false;
     }
@@ -477,8 +310,8 @@ bool parse_tokenizer_json(const std::string& tok_path, TokenizerVocabData& out, 
         std::string dk;
         while (!sc.eof()) {
           sc.skip_ws();
-          if (sc.match_char('}')) break;
-          if (!sc.parse_string(dk) || !sc.match_char(':')) return false;
+          if (sc.consume('}')) break;
+          if (!sc.parse_string(dk) || !sc.consume(':')) return false;
           if (dk == "type") {
             std::string dtype;
             if (!sc.parse_string(dtype)) return false;
@@ -486,27 +319,27 @@ bool parse_tokenizer_json(const std::string& tok_path, TokenizerVocabData& out, 
           } else if (!sc.skip_value()) {
             return false;
           }
-          sc.match_char(',');
+          sc.consume(',');
         }
       } else if (!sc.skip_value()) {
         return false;
       }
     } else if (key == "added_tokens") {
-      if (!sc.match_char('[')) {
+      if (!sc.consume('[')) {
         if (!sc.skip_value()) return false;
       } else {
         while (!sc.eof()) {
           sc.skip_ws();
-          if (sc.match_char(']')) break;
-          if (!sc.match_char('{')) return false;
+          if (sc.consume(']')) break;
+          if (!sc.consume('{')) return false;
           int64_t tid = -1;
           std::string content;
           bool has_id = false, has_content = false;
           std::string ak;
           while (!sc.eof()) {
             sc.skip_ws();
-            if (sc.match_char('}')) break;
-            if (!sc.parse_string(ak) || !sc.match_char(':')) return false;
+            if (sc.consume('}')) break;
+            if (!sc.parse_string(ak) || !sc.consume(':')) return false;
             if (ak == "id") {
               if (!sc.parse_int64(tid)) return false;
               has_id = true;
@@ -516,31 +349,31 @@ bool parse_tokenizer_json(const std::string& tok_path, TokenizerVocabData& out, 
             } else if (!sc.skip_value()) {
               return false;
             }
-            sc.match_char(',');
+            sc.consume(',');
           }
           if (has_id && has_content && tid >= 0 && tid <= 10000000) {
             const int32_t id32 = static_cast<int32_t>(tid);
             added_entries.emplace_back(id32, std::move(content));
             if (id32 > max_id) max_id = id32;
           }
-          sc.match_char(',');
+          sc.consume(',');
         }
       }
     } else if (key == "model") {
-      if (!sc.match_char('{')) return false;
+      if (!sc.consume('{')) return false;
       std::string mk;
       while (!sc.eof()) {
         sc.skip_ws();
-        if (sc.match_char('}')) break;
-        if (!sc.parse_string(mk) || !sc.match_char(':')) return false;
+        if (sc.consume('}')) break;
+        if (!sc.parse_string(mk) || !sc.consume(':')) return false;
         if (mk == "vocab") {
-          if (!sc.match_char('{')) return false;
+          if (!sc.consume('{')) return false;
           std::string tok_str;
           while (!sc.eof()) {
             sc.skip_ws();
-            if (sc.match_char('}')) break;
+            if (sc.consume('}')) break;
             int64_t tid = -1;
-            if (!sc.parse_string(tok_str) || !sc.match_char(':') || !sc.parse_int64(tid)) {
+            if (!sc.parse_string(tok_str) || !sc.consume(':') || !sc.parse_int64(tid)) {
               if (out_err) *out_err = "Malformed model.vocab entry in " + tok_path;
               return false;
             }
@@ -549,17 +382,17 @@ bool parse_tokenizer_json(const std::string& tok_path, TokenizerVocabData& out, 
               base_entries.emplace_back(id32, std::move(tok_str));
               if (id32 > max_id) max_id = id32;
             }
-            sc.match_char(',');
+            sc.consume(',');
           }
         } else if (!sc.skip_value()) {
           return false;
         }
-        sc.match_char(',');
+        sc.consume(',');
       }
     } else if (!sc.skip_value()) {
       return false;
     }
-    sc.match_char(',');
+    sc.consume(',');
   }
 
   if (max_id < 0) {
@@ -712,22 +545,6 @@ std::string normalize_engram_token_utf8(const std::string& utf8_text) {
   return out;
 }
 
-namespace {
-
-uint32_t engram_crc32_bytes(const void* data, size_t n) {
-  const auto* p = static_cast<const uint8_t*>(data);
-  uint32_t crc = 0xFFFFFFFFu;
-  for (size_t i = 0; i < n; ++i) {
-    crc ^= p[i];
-    for (int b = 0; b < 8; ++b) {
-      crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
-    }
-  }
-  return ~crc;
-}
-
-}  // namespace
-
 std::vector<uint8_t> serialize_engram_token_map(uint32_t vocab_size,
                                                 uint32_t compressed_vocab_size,
                                                 const std::vector<int32_t>& lookup) {
@@ -739,7 +556,7 @@ std::vector<uint8_t> serialize_engram_token_map(uint32_t vocab_size,
   if (vocab_size > 0u && lookup.size() >= vocab_size) {
     std::memcpy(buf.data() + 16u, lookup.data(), static_cast<size_t>(vocab_size) * sizeof(int32_t));
   }
-  const uint32_t crc = engram_crc32_bytes(buf.data(), body_bytes);
+  const uint32_t crc = loom::runtime::crc32_bytes(buf.data(), body_bytes);
   std::memcpy(buf.data() + body_bytes, &crc, sizeof(crc));
   return buf;
 }
@@ -751,7 +568,7 @@ bool load_engram_token_map_file(const std::string& path,
   std::ifstream ifs(path, std::ios::binary | std::ios::ate);
   if (!ifs.is_open()) return false;
   const std::streamoff fsz = ifs.tellg();
-  if (fsz < 16) return false;
+  if (fsz < 20) return false;
   ifs.seekg(0, std::ios::beg);
   char magic[8] = {};
   uint32_t file_vocab = 0, file_comp = 0;
@@ -759,40 +576,27 @@ bool load_engram_token_map_file(const std::string& path,
   ifs.read(reinterpret_cast<char*>(&file_vocab), 4);
   ifs.read(reinterpret_cast<char*>(&file_comp), 4);
   if (!ifs.good()) return false;
-  const bool is_v2 = (std::memcmp(magic, "DSV41TM2", 8) == 0);
-  const bool is_v1 = (!is_v2 && std::memcmp(magic, "DSV41TM\0", 8) == 0);
-  if (!is_v2 && !is_v1) return false;
+  if (std::memcmp(magic, "DSV41TM2", 8) != 0) return false;
   if (file_vocab == 0u || file_vocab > 10000000u || file_comp == 0u || file_comp > file_vocab) return false;
   if (expected_vocab_size > 0u && file_vocab != expected_vocab_size) return false;
   if (expected_comp_vocab_size > 0 && static_cast<int64_t>(file_comp) != expected_comp_vocab_size) return false;
   const uint64_t body_bytes = 16ULL + static_cast<uint64_t>(file_vocab) * sizeof(int32_t);
-  const uint64_t expected_bytes = body_bytes + (is_v2 ? sizeof(uint32_t) : 0ULL);
+  const uint64_t expected_bytes = body_bytes + sizeof(uint32_t);
   if (static_cast<uint64_t>(fsz) != expected_bytes) return false;
 
   std::vector<int32_t> table(file_vocab);
   ifs.read(reinterpret_cast<char*>(table.data()), static_cast<std::streamsize>(file_vocab * sizeof(int32_t)));
   if (!ifs.good()) return false;
-  if (is_v2) {
-    uint32_t stored_crc = 0u;
-    ifs.read(reinterpret_cast<char*>(&stored_crc), sizeof(stored_crc));
-    if (!ifs.good()) return false;
-    uint8_t hdr[16];
-    std::memcpy(hdr, magic, 8u);
-    std::memcpy(hdr + 8u, &file_vocab, 4u);
-    std::memcpy(hdr + 12u, &file_comp, 4u);
-    uint32_t crc = 0xFFFFFFFFu;
-    for (size_t i = 0; i < sizeof(hdr); ++i) {
-      crc ^= hdr[i];
-      for (int b = 0; b < 8; ++b) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
-    }
-    const auto* tp = reinterpret_cast<const uint8_t*>(table.data());
-    const size_t tbytes = static_cast<size_t>(file_vocab) * sizeof(int32_t);
-    for (size_t i = 0; i < tbytes; ++i) {
-      crc ^= tp[i];
-      for (int b = 0; b < 8; ++b) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
-    }
-    if (~crc != stored_crc) return false;
-  }
+  uint32_t stored_crc = 0u;
+  ifs.read(reinterpret_cast<char*>(&stored_crc), sizeof(stored_crc));
+  if (!ifs.good()) return false;
+  uint8_t hdr[16];
+  std::memcpy(hdr, magic, 8u);
+  std::memcpy(hdr + 8u, &file_vocab, 4u);
+  std::memcpy(hdr + 12u, &file_comp, 4u);
+  uint32_t crc = loom::runtime::crc32_bytes(hdr, sizeof(hdr));
+  crc = loom::runtime::crc32_update(crc, table.data(), static_cast<size_t>(file_vocab) * sizeof(int32_t));
+  if (crc != stored_crc) return false;
   for (int32_t v : table) {
     if (v < 0 || static_cast<uint32_t>(v) >= file_comp) return false;
   }

@@ -1,7 +1,6 @@
 #ifndef LOOM_RUNTIME_GPU_TYPES_HPP
 #define LOOM_RUNTIME_GPU_TYPES_HPP
 
-#include "loader/expert_view.hpp"
 #include "loom_cuda_ops.h"
 
 #include <algorithm>
@@ -286,20 +285,6 @@ struct Nvfp4GpuWeight {
   float input_scale = 1.0f;
   int32_t out_n = 0;
   int32_t in_k = 0;
-
-  loader::QuantizedWeightSlice as_slice() const noexcept {
-    loader::QuantizedWeightSlice s{};
-    s.data = weight.ptr;
-    s.scales = scale_swizzled.ptr;
-    s.scale2 = weight_scale_2;
-    s.input_scale = input_scale;
-    s.data_bytes = weight.bytes;
-    s.scale_bytes = scale_swizzled.bytes;
-    s.out_features = out_n;
-    s.in_features = in_k;
-    s.quant_dtype = loader::QuantDtype::kNvfp4E2M1;
-    return s;
-  }
 };
 
 /* 2D Dense projection weight stored as BF16 or row-wise FP8 E4M3 (with per-row F32 scales). */
@@ -310,24 +295,6 @@ struct DenseLinearWeight {
   int32_t out_n = 0;
   int32_t in_k = 0;
   bool is_fp8() const { return fp8.ptr != nullptr; }
-
-  loader::QuantizedWeightSlice as_slice() const noexcept {
-    loader::QuantizedWeightSlice s{};
-    if (is_fp8()) {
-      s.data = fp8.ptr;
-      s.scales = fp8_scales.ptr;
-      s.data_bytes = fp8.bytes;
-      s.scale_bytes = fp8_scales.bytes;
-      s.quant_dtype = loader::QuantDtype::kFp8E4M3;
-    } else {
-      s.data = bf16.ptr;
-      s.data_bytes = bf16.bytes;
-      s.quant_dtype = loader::QuantDtype::kBf16;
-    }
-    s.out_features = out_n;
-    s.in_features = in_k;
-    return s;
-  }
 };
 
 /* Absorbed MLA kv_b_proj: BF16 [H, NOPE+VDIM, KV_RANK] or split row-wise FP8 E4M3:

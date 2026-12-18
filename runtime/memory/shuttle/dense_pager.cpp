@@ -9,7 +9,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <thread>
 #include <vector>
 
 namespace loom::memory {
@@ -219,6 +218,7 @@ bool ShuttlePager::finalize_layer_pager() {
     }
     layer_l3_bounce_cap_ = 2ULL * 1024 * 1024;
     layer_l3_bounce_ = pal::alloc_aligned_4k(layer_l3_bounce_cap_);
+    dense_l3_pool_.start(4u, 256ULL * 1024ULL);
   }
   return true;
 }
@@ -232,32 +232,27 @@ int32_t ShuttlePager::next_paged_after(uint32_t layer_id) const {
 
 bool ShuttlePager::read_l3_layer_into_host(const LayerRecord& rec, void* dst_4k_aligned) {
   if (rec.tier != Tier::kL3Nvme || !dst_4k_aligned) return false;
-  const uint32_t n_thr = (rec.l3_io_bytes >= 16ULL * 1024 * 1024) ? 4u : 1u;
-  if (n_thr == 1u) {
+  if (rec.l3_io_bytes < 16ULL * 1024 * 1024 || !dense_l3_pool_.active()) {
     return pal::pread_direct_unaligned(l3_layers_direct_fd_, l3_layers_wr_fd_, dst_4k_aligned,
                                        rec.l3_io_bytes, rec.l3_file_offset,
                                        static_cast<uint8_t*>(layer_l3_bounce_), layer_l3_bounce_cap_);
   }
-  std::atomic<bool> ok{true};
-  std::vector<std::thread> ths;
-  ths.reserve(n_thr);
+  const uint32_t n_slices = std::min<uint32_t>(4u, dense_l3_pool_.size());
   const size_t total_pages = rec.l3_io_bytes / kAlign4K;
-  for (uint32_t t = 0; t < n_thr; ++t) {
-    const size_t p0 = (total_pages * t) / n_thr;
-    const size_t p1 = (total_pages * (t + 1)) / n_thr;
+  std::atomic<bool> ok{true};
+  dense_l3_pool_.parallel_for(n_slices, [&](uint32_t, size_t t, uint8_t* bounce, size_t bounce_cap) {
+    const size_t p0 = (total_pages * t) / n_slices;
+    const size_t p1 = (total_pages * (t + 1)) / n_slices;
     const size_t byte_off = p0 * kAlign4K;
     const size_t byte_len = (p1 - p0) * kAlign4K;
-    if (byte_len == 0) continue;
-    ths.emplace_back([&, byte_off, byte_len]() {
-      uint8_t* dst = static_cast<uint8_t*>(dst_4k_aligned) + byte_off;
-      if (!pal::pread_direct_unaligned(l3_layers_direct_fd_, l3_layers_wr_fd_, dst,
-                                       byte_len, rec.l3_file_offset + byte_off,
-                                       dst, kAlign4K)) {
-        ok.store(false, std::memory_order_relaxed);
-      }
-    });
-  }
-  for (auto& th : ths) th.join();
+    if (byte_len == 0) return;
+    uint8_t* dst = static_cast<uint8_t*>(dst_4k_aligned) + byte_off;
+    if (!pal::pread_direct_unaligned(l3_layers_direct_fd_, l3_layers_wr_fd_, dst,
+                                     byte_len, rec.l3_file_offset + byte_off,
+                                     bounce, bounce_cap)) {
+      ok.store(false, std::memory_order_relaxed);
+    }
+  });
   return ok.load(std::memory_order_relaxed);
 }
 

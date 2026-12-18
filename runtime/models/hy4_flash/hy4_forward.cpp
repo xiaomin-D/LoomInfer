@@ -29,51 +29,6 @@ uint64_t Hy4FlashModel::ensure_seq_rng_seed(SeqState& seq, uint64_t seq_id) {
   return seq.rng_seed;
 }
 
-int32_t Hy4FlashModel::pick_dummy_token(uint64_t seq_id, int32_t preferred) const {
-  const int32_t V = std::max(1, cfg_.vocab_size);
-  size_t num_words = 0;
-  const uint64_t* mask = get_sequence_logit_mask(seq_id, &num_words);
-  if (!mask || num_words == 0) return preferred;
-  if (preferred >= 0 && preferred < V) {
-    const size_t w = static_cast<size_t>(preferred) >> 6;
-    const uint32_t b = static_cast<uint32_t>(preferred) & 63u;
-    if (w < num_words && ((mask[w] >> b) & 1ULL) != 0ULL) {
-      return preferred;
-    }
-  }
-  /* Prefer first allowed printable non-whitespace token (>= 33) to avoid whitespace loops in dummy mode,
-   * falling back to [0..33) if only control/whitespace bits are set. */
-  int32_t fallback_tok = -1;
-  for (size_t w = 0; w < num_words; ++w) {
-    uint64_t bits = mask[w];
-    if (bits == 0ULL) continue;
-    for (uint32_t b = 0; b < 64u; ++b) {
-      if (((bits >> b) & 1ULL) != 0ULL) {
-        const int32_t tok = static_cast<int32_t>((w << 6) | b);
-        if (tok >= V) continue;
-        if (tok >= 33) return tok;
-        if (fallback_tok < 0) fallback_tok = tok;
-      }
-    }
-  }
-  return (fallback_tok >= 0) ? fallback_tok : preferred;
-}
-
-void Hy4FlashModel::fill_dummy_logprob(int32_t chosen,
-                                       const LoomSamplingParams& sp,
-                                       LoomTokenLogprob* out_lp) const {
-  if (!out_lp) return;
-  const int32_t V = std::max(1, cfg_.vocab_size);
-  out_lp->token_id = chosen;
-  out_lp->logprob = -0.1f;
-  const uint32_t n_top = std::min<uint32_t>(sp.top_logprobs, LOOM_MAX_TOP_LOGPROBS);
-  out_lp->num_top_logprobs = n_top;
-  for (uint32_t t = 0; t < n_top; ++t) {
-    out_lp->top_logprobs[t].token_id = (t == 0) ? chosen : ((chosen + static_cast<int32_t>(t)) % V);
-    out_lp->top_logprobs[t].logprob = -0.1f - 0.5f * static_cast<float>(t);
-  }
-}
-
 LoomStatus Hy4FlashModel::sample_logits_row(SeqState& seq,
                                             uint64_t seq_id,
                                             const float* logits_dev_row,
@@ -206,101 +161,6 @@ LoomStatus Hy4FlashModel::prefill_chunk_ex(const LoomPrefillBatchDesc& batch,
                                            int32_t* out_first_tokens,
                                            LoomTokenLogprob* out_first_logprobs) {
   if (!out_first_tokens) return LOOM_ERR_INVALID_ARG;
-  if (dummy_weights_) {
-    if (!batch.seq_ids || !batch.cu_seqlens || !batch.pos_offsets ||
-        (batch.total_tokens > 0 && !batch.token_ids)) {
-      return LOOM_ERR_INVALID_ARG;
-    }
-    /* Pass 1: strictly validate ALL sequences before mutating ANY sequence. */
-    for (uint32_t i = 0; i < batch.num_seqs; ++i) {
-      const uint64_t sid = batch.seq_ids[i];
-      auto it = seqs_.find(sid);
-      if (it == seqs_.end()) return LOOM_ERR_NOT_FOUND;
-      if (it->second.corrupt) return LOOM_ERR_SEQ_CORRUPT;
-      const uint32_t t0 = batch.cu_seqlens[i];
-      const uint32_t t1 = batch.cu_seqlens[i + 1];
-      if (t1 < t0 || t1 > batch.total_tokens) return LOOM_ERR_INVALID_ARG;
-      const uint32_t pos0 = batch.pos_offsets[i];
-      if (pos0 != static_cast<uint32_t>(it->second.kv_len)) return LOOM_ERR_INVALID_ARG;
-      if (static_cast<uint64_t>(pos0) + static_cast<uint64_t>(t1 - t0) >
-          static_cast<uint64_t>(caps_.max_context_len)) {
-        return LOOM_ERR_INVALID_ARG;
-      }
-    }
-    /* Optional deterministic test-only fault injection (dummy weights ONLY; zero real-weight cost). */
-    const std::string fi_str = runtime::env_string("LOOM_TEST_FAULT_INJECT");
-    const char* fi = fi_str.empty() ? nullptr : fi_str.c_str();
-    if (fi) {
-      if (std::strcmp(fi, "pre_commit_oom") == 0) return LOOM_ERR_OOM_VRAM;
-      if (std::strcmp(fi, "pre_commit_capacity") == 0) return LOOM_ERR_CAPACITY;
-      if (std::strcmp(fi, "post_mutation_corrupt") == 0 && batch.num_seqs > 0u) {
-        seqs_.at(batch.seq_ids[0]).corrupt = true;
-        return LOOM_ERR_SEQ_CORRUPT;
-      }
-    }
-    for (uint32_t i = 0; i < batch.num_seqs; ++i) {
-      const uint32_t t0 = batch.cu_seqlens[i];
-      const uint32_t t1 = batch.cu_seqlens[i + 1];
-      if (t1 > t0) {
-        reserve_token_history(seqs_.at(batch.seq_ids[i]).token_history, static_cast<size_t>(t1 - t0));
-      }
-    }
-    const bool need_lp = (out_first_logprobs != nullptr) && sampling::want_logprobs(sampling);
-    const bool inject_subchunk2_fail = (fi && std::strcmp(fi, "prefill_second_subchunk_fail") == 0);
-    const bool inject_subchunk2_oom = (fi && std::strcmp(fi, "prefill_second_subchunk_throw_bad_alloc") == 0);
-    for (uint32_t i = 0; i < batch.num_seqs; ++i) {
-      const uint64_t sid = batch.seq_ids[i];
-      SeqState& seq = seqs_.at(sid);
-      const uint32_t t0 = batch.cu_seqlens[i];
-      const uint32_t t1 = batch.cu_seqlens[i + 1];
-      const int32_t num_tokens = static_cast<int32_t>(t1 - t0);
-      const int32_t pos0 = static_cast<int32_t>(batch.pos_offsets[i]);
-      if (num_tokens > 0) {
-        /* Multi-subchunk monotonic-latch path (mirrors real prefill_chunk_ex loop verbatim). */
-        const int32_t dummy_sub = ((inject_subchunk2_fail || inject_subchunk2_oom) && num_tokens >= 2)
-                                      ? (num_tokens / 2)
-                                      : num_tokens;
-        bool any_mutated = false;
-        auto poison_seq = [&]() noexcept { seq.corrupt = true; };
-        LoomStatus seq_st = run_post_mutation_guarded(this, any_mutated, poison_seq, [&]() -> LoomStatus {
-          for (int32_t off = 0; off < num_tokens;) {
-            const int32_t n = std::min(dummy_sub, num_tokens - off);
-            if (off > 0) {
-              if (inject_subchunk2_fail) {
-                /* Simulate a pre-write error entering sub-chunk >= 2 after sub-chunk 0 already mutated! */
-                if (any_mutated) {
-                  seq.corrupt = true;
-                  return LOOM_ERR_SEQ_CORRUPT;
-                }
-                return LOOM_ERR_OOM_VRAM;
-              }
-              if (inject_subchunk2_oom) {
-                throw std::bad_alloc();
-              }
-            }
-            any_mutated = true;
-            seq.token_history.insert(seq.token_history.end(),
-                                     batch.token_ids + t0 + off,
-                                     batch.token_ids + t0 + off + n);
-            seq.kv_len = pos0 + off + n;
-            off += n;
-          }
-          any_mutated = false;
-          return LOOM_OK;
-        });
-        if (seq_st != LOOM_OK) return seq_st;
-      }
-      const int32_t tok = pick_dummy_token(sid, 42);
-      out_first_tokens[i] = tok;
-      if (need_lp) {
-        fill_dummy_logprob(tok, sampling, &out_first_logprobs[i]);
-      }
-      if (!suppress_prefill_publish_) {
-        publish_seq_prefix_blocks(seq);
-      }
-    }
-    return LOOM_OK;
-  }
   if (!batch.seq_ids || !batch.cu_seqlens || !batch.pos_offsets || !batch.token_ids) {
     return LOOM_ERR_INVALID_ARG;
   }
@@ -430,42 +290,6 @@ LoomStatus Hy4FlashModel::decode_verify(const LoomDecodeBatchDesc& batch,
     return LOOM_ERR_INVALID_ARG;
   }
   const uint32_t stride = caps_.max_draft_k + 1;
-  if (dummy_weights_) {
-    if (!batch.seq_ids || !batch.last_token_ids) return LOOM_ERR_INVALID_ARG;
-    for (uint32_t i = 0; i < batch.num_seqs; ++i) {
-      auto it = seqs_.find(batch.seq_ids[i]);
-      if (it == seqs_.end()) return LOOM_ERR_NOT_FOUND;
-      if (it->second.corrupt) return LOOM_ERR_SEQ_CORRUPT;
-    }
-    if (const std::string fi = runtime::env_string("LOOM_TEST_FAULT_INJECT"); !fi.empty()) {
-      if (fi == "pre_commit_oom") return LOOM_ERR_OOM_VRAM;
-      if (fi == "pre_commit_capacity") return LOOM_ERR_CAPACITY;
-      if (fi == "post_mutation_corrupt" && batch.num_seqs > 0u) {
-        seqs_.at(batch.seq_ids[0]).corrupt = true;
-        return LOOM_ERR_SEQ_CORRUPT;
-      }
-    }
-    for (uint32_t i = 0; i < batch.num_seqs; ++i) {
-      const uint64_t sid = batch.seq_ids[i];
-      SeqState& seq = seqs_.at(sid);
-      const bool has_mask = has_sequence_logit_mask(sid);
-      const uint32_t req_k = has_mask ? 0u : (batch.draft_k ? batch.draft_k[i] : 0u);
-      const uint32_t k = std::min(req_k, caps_.max_draft_k);
-      const LoomSamplingParams sp = batch.sampling ? batch.sampling[i] : hy4_default_sampling();
-      const bool need_lp = (out_tokens->token_logprobs != nullptr) && sampling::want_logprobs(sp);
-      out_tokens->accepted_counts[i] = k + 1;
-      for (uint32_t j = 0; j <= k; ++j) {
-        const int32_t pref = batch.last_token_ids[i] + 1 + static_cast<int32_t>(j);
-        const int32_t tok = pick_dummy_token(sid, pref);
-        out_tokens->accepted_tokens[i * stride + j] = tok;
-        if (need_lp) {
-          fill_dummy_logprob(tok, sp, &out_tokens->token_logprobs[i * stride + j]);
-        }
-      }
-      seq.kv_len += static_cast<int32_t>(k + 1);
-    }
-    return LOOM_OK;
-  }
   if (!batch.seq_ids || !batch.last_token_ids) return LOOM_ERR_INVALID_ARG;
   if (batch.num_seqs >= 2) {
     std::vector<LoomUnifiedSeqDesc> useqs(batch.num_seqs);

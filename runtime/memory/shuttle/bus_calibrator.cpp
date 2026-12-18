@@ -25,8 +25,8 @@ uint64_t ShuttlePager::compute_os_ram_reserve_bytes(uint64_t total_ram_bytes, bo
                                 4ULL * 1024 * 1024 * 1024,
                                 14ULL * 1024 * 1024 * 1024);
   }
-  /* Discrete GPUs (Linux / WSL2 / WDDM): cudaHostAlloc/cudaHostRegister pins UNEVICTABLE kernel RAM,
-   * so reserve 22% clamped [6 GiB, 26 GiB] (~24.2 GiB on 110 GiB WSL2 -> prevents kswapd live-locks!). */
+  /* Discrete GPUs (Linux / WSL2 / WDDM): pinned host allocations are unevictable,
+   * so reserve 22% clamped to [6 GiB, 26 GiB] to prevent swap thrashing. */
   return std::clamp<uint64_t>((total_ram_bytes * 22ULL) / 100ULL,
                               6ULL * 1024 * 1024 * 1024,
                               26ULL * 1024 * 1024 * 1024);
@@ -46,23 +46,20 @@ ShuttleProfile ShuttlePager::probe_hardware_from_env() {
   uint64_t free_vram = 0, total_vram = 0;
   if (loom_cuda_mem_get_info(&free_vram, &total_vram) == 0 && total_vram > 0) {
     hw.l1_total_bytes = total_vram;
-    /* Adaptive WDDM / driver safety margin across 8G / 12G / 16G / 24G / 32G+ consumer GPUs. */
-    uint64_t wddm_margin = 768ULL * 1024 * 1024;
+    /* Adaptive driver / compositor VRAM safety margin across consumer GPUs. */
+    uint64_t driver_margin = 768ULL * 1024 * 1024;
     uint64_t safety_res = 384ULL * 1024 * 1024;
     if (total_vram >= 28ULL * 1024 * 1024 * 1024) {
-      /* On 32 GiB WSL2/WDDM GPUs (RTX 5090), CUDA context + cubin + Windows DWM consume ~2.45 GiB
-       * invisible to engine trackers; keeping boot <= ~29.07 GiB (and post-KV <= ~29.22 GiB) guarantees
-       * zero WDDM Shared System Memory demotion even with fine-grained 4-slot MXFP4 elastic L1 chunks. */
-      wddm_margin = 2048ULL * 1024 * 1024;
+      driver_margin = 2048ULL * 1024 * 1024;
       safety_res = 768ULL * 1024 * 1024;
     } else if (total_vram >= 14ULL * 1024 * 1024 * 1024) {
-      wddm_margin = 1280ULL * 1024 * 1024;
+      driver_margin = 1280ULL * 1024 * 1024;
       safety_res = 512ULL * 1024 * 1024;
     }
     if (tc.vram_headroom_mib.has_value() && *tc.vram_headroom_mib >= 256) {
-      wddm_margin = static_cast<uint64_t>(*tc.vram_headroom_mib) * 1024ULL * 1024ULL;
+      driver_margin = static_cast<uint64_t>(*tc.vram_headroom_mib) * 1024ULL * 1024ULL;
     }
-    const uint64_t safe_total = (total_vram > wddm_margin) ? (total_vram - wddm_margin) : (total_vram / 2);
+    const uint64_t safe_total = (total_vram > driver_margin) ? (total_vram - driver_margin) : (total_vram / 2);
     hw.l1_budget_bytes = std::min(free_vram, safe_total);
     hw.l1_safety_reserve = safety_res;
   }
@@ -139,7 +136,7 @@ void ShuttlePager::calibrate_buses(void* copy_stream) {
     auto* u64p = static_cast<const uint64_t*>(cpu_buf);
     const size_t total_u64 = cpu_bytes / sizeof(uint64_t);
     const uint32_t hw_thr = std::max<uint32_t>(1u, std::thread::hardware_concurrency());
-    const uint32_t n_thr = std::clamp<uint32_t>(hw_thr, 1u, 14u);
+    const uint32_t n_thr = std::clamp<uint32_t>(hw_thr > 2u ? (hw_thr - 2u) : hw_thr, 1u, 16u);
     std::atomic<uint64_t> sink{0};
     std::atomic<uint32_t> phase{0};
     std::atomic<uint32_t> done_cnt{0};
@@ -193,14 +190,62 @@ void ShuttlePager::calibrate_buses(void* copy_stream) {
     for (auto& th : ths) th.join();
     if (best_cpu_gbps > 0.0) {
       hw_.bw_l2_cpu_gbps = best_cpu_gbps;
+      hw_.l2_cpu_calibrated = true;
       hw_.buses_calibrated = true;
     }
     pal::free_hugepages_2mb(cpu_buf, cpu_bytes);
   }
 
-  /* 2. PCIe H2D Micro-Benchmark (skipped on Unified Memory architectures where B_PCIe -> inf). */
+  /* 2. Device L1 VRAM D2D Bandwidth Micro-Benchmark (skipped if allocation unavailable). */
+  {
+    size_t vram_probe_bytes = 16ULL * 1024 * 1024;
+    uint64_t free_vram = 0, total_vram = 0;
+    if (loom_cuda_mem_get_info(&free_vram, &total_vram) == 0) {
+      /* Size working set (src + dst = 2 * vram_probe_bytes) well above GPU L2 / SLC when VRAM permits. */
+      if (free_vram >= 2ULL * 1024 * 1024 * 1024) {
+        vram_probe_bytes = 192ULL * 1024 * 1024;
+      } else if (free_vram >= 512ULL * 1024 * 1024) {
+        vram_probe_bytes = 64ULL * 1024 * 1024;
+      }
+    }
+    constexpr int kVramReps = 4;
+    void* d_src = nullptr;
+    void* d_dst = nullptr;
+    if (loom_cuda_malloc(&d_src, vram_probe_bytes) == 0 && d_src &&
+        loom_cuda_malloc(&d_dst, vram_probe_bytes) == 0 && d_dst) {
+      if (loom_cuda_memcpy_d2d(copy_stream, d_dst, d_src, vram_probe_bytes) == 0 &&
+          loom_cuda_stream_sync(copy_stream) == 0) {
+        double best_l1 = 0.0;
+        for (int trial = 0; trial < 3; ++trial) {
+          const uint64_t t0 = pal::monotonic_ns();
+          int rc = 0;
+          for (int r = 0; r < kVramReps && rc == 0; ++r) {
+            rc = loom_cuda_memcpy_d2d(copy_stream, d_dst, d_src, vram_probe_bytes);
+          }
+          if (rc == 0) rc = loom_cuda_stream_sync(copy_stream);
+          const uint64_t dt_ns = pal::monotonic_ns() - t0;
+          if (rc == 0 && dt_ns > 0) {
+            /* D2D reads + writes vram_probe_bytes per copy (2x traffic on HBM/GDDR/UMA). */
+            const double gbps = (2.0 * static_cast<double>(kVramReps) * static_cast<double>(vram_probe_bytes)) /
+                                static_cast<double>(dt_ns);
+            if (std::isfinite(gbps) && gbps >= 20.0 && gbps <= 10000.0 && gbps > best_l1) {
+              best_l1 = gbps;
+            }
+          }
+        }
+        if (best_l1 > 0.0) {
+          hw_.bw_l1_gbps = best_l1;
+        }
+      }
+    }
+    if (d_dst) loom_cuda_free(d_dst);
+    if (d_src) loom_cuda_free(d_src);
+  }
+
+  /* 3. PCIe H2D Micro-Benchmark (skipped on Unified Memory architectures where B_PCIe -> inf). */
   if (hw_.unified_memory) {
     hw_.bw_l2_pcie_gbps = 1000.0;
+    hw_.pcie_calibrated = true;
     refresh_auto_lookahead_depths();
     return;
   }
@@ -232,6 +277,7 @@ void ShuttlePager::calibrate_buses(void* copy_stream) {
         }
         if (best_gbps > 0.0) {
           hw_.bw_l2_pcie_gbps = best_gbps;
+          hw_.pcie_calibrated = true;
           hw_.buses_calibrated = true;
         }
       }
@@ -366,19 +412,6 @@ double ShuttlePager::compute_phi(ObjectClass cls,
   return (unhideable_us * access_rate_lambda) / std::max(1e-6, size_mib);
 }
 
-ComputeAffinity ShuttlePager::compute_affinity(ObjectClass cls,
-                                               Tier current_tier,
-                                               int32_t batch_tokens,
-                                               int32_t path_b_min_t) {
-  if (current_tier == Tier::kL1Vram) {
-    return ComputeAffinity::kGpuDirect;
-  }
-  if (cls == ObjectClass::kMoEExpert && current_tier == Tier::kL2HostRam) {
-    return (batch_tokens >= path_b_min_t) ? ComputeAffinity::kGpuStaged : ComputeAffinity::kCpuNearData;
-  }
-  return ComputeAffinity::kGpuStaged;
-}
-
 void ShuttlePager::init(const ShuttleProfile& hw) {
   reset();
   hw_ = hw;
@@ -391,6 +424,7 @@ void ShuttlePager::reset() {
   retire_prefetch_to_bg(/*block_until_done=*/true);
   drain_layer_l3_noexcept();
   stop_io_workers();
+  dense_l3_pool_.stop();
 
   for (int i = 0; i < 2; ++i) {
     if (ev_layer_ready_[i]) {
@@ -559,10 +593,8 @@ uint64_t ShuttlePager::recommended_loader_expert_ram_budget(uint64_t estimated_b
           : std::max<uint64_t>(2560ULL * 1024 * 1024, (hw_.l2_budget_bytes * 65ULL) / 100ULL);
 
   if (!hw_.simulated_ram_cap) {
-    /* Allow Full-L2 HugePage when ALL experts fit with >=6 GiB KV/prefix headroom above the OS reserve
-     * (prevents a tiny ~100 MiB boundary cliff from pushing full-RAM models like Hy4-220B into L3 NVMe
-     * demand paging while preserving >=30+ GiB total headroom on 110 GiB WSL2 and keeping L3-tiered
-     * 748B DSV4.1's conservative avail_for_experts cap 100% untouched!). */
+    /* Allow Full-L2 HugePage when all experts fit with >= 6 GiB KV/prefix headroom above the OS
+     * reserve so full-RAM models do not fall back to L3 NVMe demand paging near the boundary. */
     const uint64_t full_l2_kv_reserve = std::min<uint64_t>(kv_prefix_reserve, 6144ULL * 1024 * 1024);
     const uint64_t full_l2_non_expert = spilled_backbone_est + full_l2_kv_reserve;
     const uint64_t full_l2_avail =

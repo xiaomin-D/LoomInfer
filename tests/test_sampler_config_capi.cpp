@@ -1,4 +1,5 @@
 #include "loom.h"
+#include "memory/expert_promotion.hpp"
 #include "memory/radix_cache.hpp"
 #include "models/model.hpp"
 #include "runtime/env_util.hpp"
@@ -1996,7 +1997,7 @@ void test_p1_abi_firewall_versioning_and_single_engine() {
     size_t num_v = 99u;
 
     /* Force std::bad_alloc via impossible reserve size (SIZE_MAX / 2) BEFORE any L1/L2 mutation! */
-    const bool ok_oom = loom::plan_l1_expert_promotions(
+    const bool ok_oom = loom::memory::plan_l1_expert_promotions(
         std::numeric_limits<size_t>::max() / 2u, 2u, 2u, 0.96f,
         hits.data(), key_to_slot.data(), all_scores, slot_score,
         l1_hits, l1_misses, hot_l2, victims, num_v);
@@ -2006,7 +2007,7 @@ void test_p1_abi_firewall_versioning_and_single_engine() {
           "L1/L2 score and counter tables must remain 100% untouched on allocation failure");
 
     /* Normal path still selects hottest L2 expert (key=2, score=12.48) and coldest L1 victim (slot=0). */
-    const bool ok_norm = loom::plan_l1_expert_promotions(
+    const bool ok_norm = loom::memory::plan_l1_expert_promotions(
         4u, 2u, 2u, 0.96f, hits.data(), key_to_slot.data(), all_scores, slot_score,
         l1_hits, l1_misses, hot_l2, victims, num_v);
     CHECK(ok_norm && num_v == 2u && hot_l2[0] == 2 && victims[0] == 1u,

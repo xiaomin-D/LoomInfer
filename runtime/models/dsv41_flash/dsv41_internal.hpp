@@ -4,7 +4,6 @@
 #include "engram/engram_hash.hpp"
 #include "engram/engram_row_cache.hpp"
 #include "execution/moe_executor.hpp"
-#include "loader/expert_view.hpp"
 #include "loader/safetensors_loader.hpp"
 #include "loom.h"
 #include "loom_cpu_ops.h"
@@ -18,6 +17,7 @@
 #include "memory/shuttle/hotset_store.hpp"
 #include "models/model.hpp"
 #include "runtime/env_util.hpp"
+#include "runtime/graph_runner.hpp"
 #include "runtime/gpu_types.hpp"
 #include "runtime/tuning_config.hpp"
 #include "runtime/mini_json.hpp"
@@ -145,18 +145,6 @@ struct Dsv41LinearMat {
     cols = 0;
     weight.reset();
     scale.reset();
-  }
-
-  loader::QuantizedWeightSlice as_slice() const noexcept {
-    loader::QuantizedWeightSlice s{};
-    s.data = weight.ptr;
-    s.scales = is_fp8 ? scale.ptr : nullptr;
-    s.data_bytes = weight.bytes;
-    s.scale_bytes = is_fp8 ? scale.bytes : 0ULL;
-    s.out_features = rows;
-    s.in_features = cols;
-    s.quant_dtype = is_fp8 ? loader::QuantDtype::kMxfp8E4M3 : loader::QuantDtype::kBf16;
-    return s;
   }
 };
 
@@ -301,12 +289,13 @@ class Dsv41EngramRuntime {
   }
   size_t last_batch_misses() const { return last_batch_misses_; }
 
-  /* Deterministic test hook (set BEFORE init(), cleared AFTER shutdown()) for reverse-order split verification. */
+#ifdef LOOM_ENABLE_TEST_HOOKS
   using SplitTestHookFn = void (*)(void* ctx, uint32_t miss_idx, uint8_t is_scale, uint8_t stage);
   void set_split_test_hook(SplitTestHookFn fn, void* ctx) {
     split_test_hook_ctx_.store(ctx, std::memory_order_release);
     split_test_hook_.store(fn, std::memory_order_release);
   }
+#endif
 
  private:
   static constexpr size_t kMaxEngramSlots = 8;
@@ -394,8 +383,10 @@ class Dsv41EngramRuntime {
   uint64_t ready_hits_ = 0;
   double total_wait_us_ = 0.0;
   size_t last_batch_misses_ = 0;
+#ifdef LOOM_ENABLE_TEST_HOOKS
   std::atomic<SplitTestHookFn> split_test_hook_{nullptr};
   std::atomic<void*> split_test_hook_ctx_{nullptr};
+#endif
 };
 
 /* ============================================================================
@@ -412,32 +403,8 @@ struct Dsv41KvSourceState {
   DevBuf comp_state_sc; /* FP32 [512] */
 };
 
-/* Pure-C RAII wrapper for a captured CUDA Graph executable (zero <cuda_runtime.h> headers!). */
-struct Dsv41GraphExec {
-  void* exec = nullptr;
-  Dsv41GraphExec() = default;
-  ~Dsv41GraphExec() { reset(); }
-  Dsv41GraphExec(const Dsv41GraphExec&) = delete;
-  Dsv41GraphExec& operator=(const Dsv41GraphExec&) = delete;
-  Dsv41GraphExec(Dsv41GraphExec&& o) noexcept : exec(o.exec) { o.exec = nullptr; }
-  Dsv41GraphExec& operator=(Dsv41GraphExec&& o) noexcept {
-    if (this != &o) {
-      reset();
-      exec = o.exec;
-      o.exec = nullptr;
-    }
-    return *this;
-  }
-  void reset() {
-    if (exec) {
-      loom_cuda_graph_destroy(exec);
-      exec = nullptr;
-    }
-  }
-};
-
 struct Dsv41GraphEntry {
-  Dsv41GraphExec graph;
+  runtime::GraphExec graph;
   const void* h_hc_ptr = nullptr;
   const void* router_pkt_ptr = nullptr;
   const void* h_router_pkt_ptr = nullptr;
@@ -518,6 +485,7 @@ class Dsv41FlashModel final : public ILoomModel {
                              uint32_t num_prefix_blocks,
                              uint32_t* out_matched_prefix_tokens) override;
   void release_sequence(uint64_t seq_id, bool keep_as_prefix = false) override;
+  bool has_sequence(uint64_t seq_id) const override { return seqs_.find(seq_id) != seqs_.end(); }
 
   LoomStatus prefill_chunk(const LoomPrefillBatchDesc& batch,
                            const LoomSamplingParams& sampling,

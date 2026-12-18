@@ -2,7 +2,6 @@
 #define LOOM_GPU_EXPERT_CACHE_HPP
 
 #include "execution/workspace.hpp"
-#include "loader/expert_view.hpp"
 #include "loader/safetensors_loader.hpp"
 #include "loom_cuda_ops.h"
 
@@ -36,24 +35,6 @@ struct GpuExpertView {
 
   constexpr bool valid() const noexcept {
     return gate_w != nullptr && up_w != nullptr && down_w != nullptr;
-  }
-
-  static GpuExpertView from_expert_weight_view(const loader::ExpertWeightView& v) noexcept {
-    GpuExpertView g{};
-    g.gate_w = v.gate.data;
-    g.gate_sf = v.gate.scales;
-    g.gate_scale_2 = v.gate.scale2;
-    g.gate_input_scale = v.gate.input_scale;
-    g.up_w = v.up.data;
-    g.up_sf = v.up.scales;
-    g.up_scale_2 = v.up.scale2;
-    g.up_input_scale = v.up.input_scale;
-    g.down_w = v.down.data;
-    g.down_sf = v.down.scales;
-    g.down_scale_2 = v.down.scale2;
-    g.down_input_scale = v.down.input_scale;
-    g.slot_id = v.slot_id;
-    return g;
   }
 };
 

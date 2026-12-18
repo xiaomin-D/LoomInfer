@@ -51,7 +51,6 @@ int g_failures = 0;
     }                                                                                              \
   } while (0)
 
-using loom::speculative::SpecStepLedger;
 using loom::speculative::clamp_draft_k_to_context;
 using loom::speculative::reserve_token_history_geometric;
 using loom::speculative::run_chunked_subbatches;
@@ -273,55 +272,6 @@ void test_run_chunked_subbatches() {
         "throwing publish_chunk(unknown) -> LOOM_ERR_INTERNAL");
 }
 
-void test_spec_step_ledger() {
-  SpecStepLedger ledger;
-  ledger.begin(/*pos=*/100u, /*clamped_k=*/4u);
-  CHECK(ledger.verify_tokens() == 5ULL, "verify_tokens == draft_k + 1");
-  CHECK(!ledger.needs_rollback(0u), "needs_rollback(0) MUST be false");
-  CHECK(ledger.needs_rollback(1u) && ledger.needs_rollback(4u), "needs_rollback(1..draft_k) true");
-  CHECK(!ledger.needs_rollback(5u), "needs_rollback(draft_k + 1) false");
-
-  ledger.mark_mutated();
-  CHECK(ledger.mutated_flag() == true, "mutated armed");
-  ledger.record_rollback();
-  CHECK(ledger.rolled_back == true, "rollback recorded");
-
-  /* Invalid accepted counts rejected cleanly. */
-  CHECK(!ledger.record_commit(0u), "accepted == 0 rejected");
-  CHECK(!ledger.record_commit(6u), "accepted > draft_k + 1 rejected");
-  CHECK(!ledger.committed && ledger.mutated_flag() == true, "failed commit leaves mutated armed");
-
-  /* Valid commit disarms mutated and rejects double-commit. */
-  CHECK(ledger.record_commit(3u), "valid commit succeeds");
-  CHECK(ledger.committed && !ledger.mutated_flag(), "commit disarms mutated");
-  CHECK(ledger.rejected_tokens() == 2u, "rejected_tokens == draft_k - (accepted - 1)");
-  CHECK(ledger.new_seq_len() == 103ULL, "new_seq_len == start_pos + accepted");
-  CHECK(!ledger.record_commit(3u), "double-commit rejected");
-
-  /* Poisoned ledger rejects commit and keeps start_pos as new_seq_len. */
-  ledger.begin(200u, 3u);
-  ledger.mark_mutated();
-  ledger.poison();
-  CHECK(ledger.poisoned && !ledger.record_commit(1u), "poisoned ledger rejects commit");
-  CHECK(ledger.new_seq_len() == 200ULL, "uncommitted ledger keeps start_pos");
-
-  /* draft_k == 0 never needs rollback. */
-  ledger.begin(50u, 0u);
-  CHECK(!ledger.needs_rollback(0u) && !ledger.needs_rollback(1u), "draft_k == 0 never needs rollback");
-  CHECK(ledger.record_commit(1u) && ledger.rejected_tokens() == 0u && ledger.new_seq_len() == 51ULL,
-        "draft_k == 0 single-token commit");
-
-  /* UINT32_MAX overflow safety on draft_k and start_pos! */
-  constexpr uint32_t kU32Max = std::numeric_limits<uint32_t>::max();
-  ledger.begin(kU32Max, kU32Max);
-  CHECK(ledger.verify_tokens() == static_cast<uint64_t>(kU32Max) + 1ULL, "UINT32_MAX verify_tokens 64-bit safe");
-  CHECK(!ledger.needs_rollback(0u), "UINT32_MAX needs_rollback(0) == false");
-  CHECK(ledger.needs_rollback(kU32Max), "UINT32_MAX needs_rollback(UINT32_MAX) == true");
-  CHECK(ledger.record_commit(kU32Max), "UINT32_MAX commit overflow-safe");
-  CHECK(ledger.rejected_tokens() == 1u, "UINT32_MAX rejected_tokens == 1");
-  CHECK(ledger.new_seq_len() == static_cast<uint64_t>(kU32Max) * 2ULL, "UINT32_MAX new_seq_len 64-bit safe");
-}
-
 void test_mapped_signal_bad_alloc_synchronization() {
   /* Regression test for mapped-signal sequence synchronization under allocation failure:
    * Verify that model-shared host `step_signal_seq` NEVER lags behind a submitted GPU mapped-flag
@@ -484,7 +434,6 @@ int main() {
   test_clamp_draft_k_to_context();
   test_run_post_mutation_guarded();
   test_run_chunked_subbatches();
-  test_spec_step_ledger();
   test_mapped_signal_bad_alloc_synchronization();
 
   if (g_failures > 0) {

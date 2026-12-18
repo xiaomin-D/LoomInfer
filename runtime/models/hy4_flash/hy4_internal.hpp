@@ -17,6 +17,7 @@
 #include "models/model.hpp"
 #include "runtime/env_util.hpp"
 #include "runtime/gpu_types.hpp"
+#include "runtime/graph_runner.hpp"
 #include "runtime/tuning_config.hpp"
 #include "sampling/sampler.hpp"
 #include "speculative/dfly2_drafter.hpp"
@@ -197,31 +198,8 @@ struct Hy4Config {
   std::vector<bool> is_dense_mlp_layer;
 };
 
-struct GraphExecHandle {
-  void* exec = nullptr;
-  GraphExecHandle() = default;
-  ~GraphExecHandle() { reset(); }
-  GraphExecHandle(const GraphExecHandle&) = delete;
-  GraphExecHandle& operator=(const GraphExecHandle&) = delete;
-  GraphExecHandle(GraphExecHandle&& o) noexcept : exec(o.exec) { o.exec = nullptr; }
-  GraphExecHandle& operator=(GraphExecHandle&& o) noexcept {
-    if (this != &o) {
-      reset();
-      exec = o.exec;
-      o.exec = nullptr;
-    }
-    return *this;
-  }
-  void reset() {
-    if (exec) {
-      loom_cuda_graph_destroy(exec);
-      exec = nullptr;
-    }
-  }
-};
-
 struct LayerGraphEntry {
-  GraphExecHandle graph;
+  runtime::GraphExec graph;
   void* residual_ptr = nullptr;
   void* kv_c_ptr = nullptr;
   void* k_pe_ptr = nullptr;
@@ -576,6 +554,7 @@ class Hy4FlashModel final : public ILoomModel {
                              uint32_t* out_matched_prefix_tokens) override;
 
   void release_sequence(uint64_t seq_id, bool keep_as_prefix = false) override;
+  bool has_sequence(uint64_t seq_id) const override { return seqs_.find(seq_id) != seqs_.end(); }
 
   LoomStatus prefill_chunk(const LoomPrefillBatchDesc& batch,
                            const LoomSamplingParams& sampling,
@@ -730,15 +709,9 @@ class Hy4FlashModel final : public ILoomModel {
                                      uint32_t gflags = 0u) {
     if (!ge.valid_for(p0, p1, p2, p3, p4, mpkt, mflag, gflags)) {
       ge.graph.reset();
-      if (loom_cuda_graph_begin_capture(compute_stream_) != 0) return LOOM_ERR_CUDA;
-      const LoomStatus cap_st = fn();
-      void* captured_exec = nullptr;
-      const int32_t end_rc = loom_cuda_graph_end_capture(compute_stream_, &captured_exec);
-      if (cap_st != LOOM_OK || end_rc != 0 || !captured_exec) {
-        if (captured_exec) loom_cuda_graph_destroy(captured_exec);
+      if (!runtime::capture_graph_guarded(compute_stream_, std::forward<Fn>(fn), ge.graph)) {
         return LOOM_ERR_CUDA;
       }
-      ge.graph.exec = captured_exec;
       ge.residual_ptr = p0;
       ge.kv_c_ptr = p1;
       ge.k_pe_ptr = p2;
@@ -946,13 +919,8 @@ class Hy4FlashModel final : public ILoomModel {
                                         uint32_t* out_accepted,
                                         int32_t* out_tokens,
                                         LoomTokenLogprob* out_logprobs = nullptr);
-  int32_t pick_dummy_token(uint64_t seq_id, int32_t preferred) const;
-  void fill_dummy_logprob(int32_t chosen,
-                          const LoomSamplingParams& sp,
-                          LoomTokenLogprob* out_lp) const;
 
   /* Runtime configuration & state */
-  bool dummy_weights_ = false;
   bool cpu_emulate_w4a4_ = true;
   bool use_f32_lm_head_ = false;
   bool use_fp8_backbone_ = true;
@@ -1060,10 +1028,6 @@ class Hy4FlashModel final : public ILoomModel {
   std::vector<std::vector<std::pair<size_t, size_t>>> layer_blob_fields_;
   std::vector<uint32_t> swa_layer_ids_;
   std::vector<uint32_t> dsa_layer_ids_;
-  std::unordered_map<uint64_t, std::pair<uint64_t, uint32_t>> dummy_prefix_cache_;
-  uint64_t dummy_prefix_hits_ = 0;
-  uint64_t dummy_prefix_misses_ = 0;
-  uint64_t dummy_prefix_tokens_saved_ = 0;
   std::vector<int32_t> dfly_target_layer_slot_;
 
   /* Global GPU weights */

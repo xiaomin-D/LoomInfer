@@ -15,8 +15,77 @@
 
 namespace loom::runtime {
 
+/* Move-only RAII wrapper for a captured CUDA Graph executable (pure-C11 ABI boundary). */
+struct GraphExec {
+  void* exec = nullptr;
+
+  GraphExec() = default;
+  ~GraphExec() { reset(); }
+  GraphExec(const GraphExec&) = delete;
+  GraphExec& operator=(const GraphExec&) = delete;
+  GraphExec(GraphExec&& o) noexcept : exec(o.exec) { o.exec = nullptr; }
+  GraphExec& operator=(GraphExec&& o) noexcept {
+    if (this != &o) {
+      reset();
+      exec = o.exec;
+      o.exec = nullptr;
+    }
+    return *this;
+  }
+
+  void reset(void* new_exec = nullptr) noexcept {
+    if (exec == new_exec) return;
+    if (exec) {
+      loom_cuda_graph_destroy(exec);
+    }
+    exec = new_exec;
+  }
+
+  explicit operator bool() const noexcept { return exec != nullptr; }
+};
+
+/* Exception-safe CUDA Graph capture helper: guarantees unconditional end_capture() on
+ * any throw or early error, and destroys any leaked/partial executable on failure. */
+template <typename RecordFn>
+inline bool capture_graph_guarded(void* stream, RecordFn&& record_fn, void*& out_exec) {
+  out_exec = nullptr;
+  if (loom_cuda_graph_begin_capture(stream) != 0) return false;
+  struct EndGuard {
+    void* cu_stream;
+    bool ended = false;
+    ~EndGuard() noexcept {
+      if (!ended) {
+        void* leaked = nullptr;
+        if (loom_cuda_graph_end_capture(cu_stream, &leaked) == 0 && leaked != nullptr) {
+          loom_cuda_graph_destroy(leaked);
+        }
+      }
+    }
+  } guard{stream, false};
+  const LoomStatus st = record_fn();
+  void* captured = nullptr;
+  const int32_t end_rc = loom_cuda_graph_end_capture(stream, &captured);
+  guard.ended = true;
+  if (st == LOOM_OK && end_rc == 0 && captured != nullptr) {
+    out_exec = captured;
+    return true;
+  }
+  if (captured) loom_cuda_graph_destroy(captured);
+  return false;
+}
+
+template <typename RecordFn>
+inline bool capture_graph_guarded(void* stream, RecordFn&& record_fn, GraphExec& out_graph) {
+  void* captured = nullptr;
+  if (!capture_graph_guarded(stream, std::forward<RecordFn>(record_fn), captured)) {
+    return false;
+  }
+  out_graph.reset(captured);
+  return true;
+}
+
 /*
- * Loom V2 Model-Level CUDA Graph Runner + Single-Copy StepMeta Indirection.
+ * Model-Level CUDA Graph Runner + Single-Copy StepMeta Indirection.
  *
  * Absorbs FlashInfer's plan()/run() split, SGLang's global CudaGraphRunner, and
  * vLLM V1's FULL_AND_PIECEWISE capture model with 100% original pure-C11 FFI:

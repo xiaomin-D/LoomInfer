@@ -682,7 +682,12 @@ LoomStatus loom_seq_set_logit_mask(LoomEngineHandle handle,
       set_last_error("allowed_bitset must be non-NULL when num_words > 0");
       return LOOM_ERR_INVALID_ARG;
     }
-    return handle->model->set_sequence_logit_mask(seq_id, allowed_bitset, num_words);
+    handle->model->clear_last_error_detail();
+    const LoomStatus st = handle->model->set_sequence_logit_mask(seq_id, allowed_bitset, num_words);
+    if (st != LOOM_OK && handle->model->last_error_detail()[0] != '\0') {
+      set_last_error(handle->model->last_error_detail());
+    }
+    return st;
   });
 }
 

@@ -1,4 +1,5 @@
 #include "models/qwen4_moe/qwen4_internal.hpp"
+#include "memory/expert_promotion.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -814,7 +815,7 @@ LoomStatus Qwen4FlashModel::maintain_indirect_l1_experts(bool force_now) {
     std::vector<int32_t> hot_l2;
     std::vector<uint32_t> victims;
     size_t num_v = 0u;
-    if (!plan_l1_expert_promotions(total, l1_used_, kMaxPromotes, decay, hits_host,
+    if (!memory::plan_l1_expert_promotions(total, l1_used_, kMaxPromotes, decay, hits_host,
                                    l1_key_to_slot_.data(), l1_all_scores_, l1_slot_score_,
                                    l1_hits_, l1_misses_, hot_l2, victims, num_v)) {
       return LOOM_OK;

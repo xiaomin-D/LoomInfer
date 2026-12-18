@@ -2886,15 +2886,12 @@ void test_dsv41_engram_runtime_concurrency() {
   std::filesystem::create_directories(dir, ec);
   const uint32_t vocab = 64u, comp_vocab = 64u;
   {
+    std::vector<int32_t> lookup(vocab);
+    for (uint32_t i = 0; i < vocab; ++i) lookup[i] = static_cast<int32_t>(i);
+    const auto blob = loom::engram::serialize_engram_token_map(vocab, comp_vocab, lookup);
     std::ofstream ofs(dir + "/.loom_engram_token_map.bin", std::ios::binary | std::ios::trunc);
     EXPECT_TRUE(ofs.good());
-    const char magic[8] = {'D', 'S', 'V', '4', '1', 'T', 'M', '\0'};
-    ofs.write(magic, 8);
-    ofs.write(reinterpret_cast<const char*>(&vocab), 4);
-    ofs.write(reinterpret_cast<const char*>(&comp_vocab), 4);
-    for (int32_t i = 0; i < static_cast<int32_t>(vocab); ++i) {
-      ofs.write(reinterpret_cast<const char*>(&i), 4);
-    }
+    ofs.write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blob.size()));
   }
   const int64_t num_rows = 4096;
   const uint32_t hd = 128u, sc = 4u;

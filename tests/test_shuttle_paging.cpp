@@ -112,6 +112,9 @@ void test_phi_and_affinity() {
   hw.l1_budget_bytes = 8ULL * 1024 * 1024 * 1024;
   hw.l2_total_bytes = 128ULL * 1024 * 1024 * 1024;
   hw.l2_budget_bytes = 110ULL * 1024 * 1024 * 1024;
+  hw.bw_l2_pcie_gbps = 44.5;
+  hw.bw_l2_cpu_gbps = 42.0;
+  hw.bw_l3_nvme_gbps = 5.5;
 
   /* 1. Engram (H = Infinite) must have Phi = 0.0 in L2 so it never pollutes RAM/VRAM. */
   const double phi_engram = ShuttlePager::compute_phi(
@@ -132,13 +135,7 @@ void test_phi_and_affinity() {
       ObjectClass::kDenseLayer, HorizonKind::kCrossLayer, Tier::kL1Vram, 95ULL * 1024 * 1024, 1.0, hw);
   CHECK(phi_hot_moe > phi_dsa);
 
-  /* 4. Compute affinity dispatch rules. */
-  CHECK(ShuttlePager::compute_affinity(ObjectClass::kMoEExpert, Tier::kL1Vram, 1, 24) == ComputeAffinity::kGpuDirect);
-  CHECK(ShuttlePager::compute_affinity(ObjectClass::kMoEExpert, Tier::kL2HostRam, 4, 24) == ComputeAffinity::kCpuNearData);
-  CHECK(ShuttlePager::compute_affinity(ObjectClass::kMoEExpert, Tier::kL2HostRam, 64, 24) == ComputeAffinity::kGpuStaged);
-  CHECK(ShuttlePager::compute_affinity(ObjectClass::kDenseLayer, Tier::kL2HostRam, 1, 24) == ComputeAffinity::kGpuStaged);
-
-  /* 5. Universal consumer budget planner across 8G+32G, 12G+32G, 16G+64G, and 32G+128G! */
+  /* 4. Universal consumer budget planner across 8G+32G, 12G+32G, 16G+64G, and 32G+128G! */
   const uint64_t kBackbone = 5700ULL * 1024 * 1024;
   const uint64_t kExperts78G = 78ULL * 1024 * 1024 * 1024;
   ShuttlePager vm;

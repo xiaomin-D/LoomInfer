@@ -219,34 +219,12 @@ LoomStatus Dsv41FlashModel::parse_config_json(const std::string& config_path) {
     return LOOM_ERR_IO;
   }
 
-  auto get_u32 = [](const runtime::JsonVal& obj, const char* k, uint32_t& dst) {
-    if (const auto* v = obj.get(k); v && v->is_num()) dst = static_cast<uint32_t>(v->num());
-  };
-  auto get_i32 = [](const runtime::JsonVal& obj, const char* k, int32_t& dst) {
-    if (const auto* v = obj.get(k); v && v->is_num()) dst = static_cast<int32_t>(v->num());
-  };
-  auto get_i64 = [](const runtime::JsonVal& obj, const char* k, int64_t& dst) {
-    if (const auto* v = obj.get(k); v && v->is_num()) dst = static_cast<int64_t>(v->num());
-  };
-  auto get_f32 = [](const runtime::JsonVal& obj, const char* k, float& dst) {
-    if (const auto* v = obj.get(k); v && v->is_num()) dst = static_cast<float>(v->num());
-  };
-  auto get_u32_vec = [](const runtime::JsonVal& obj, const char* k, std::vector<uint32_t>& dst) {
-    if (const auto* v = obj.get(k); v && v->is_arr()) {
-      dst.clear();
-      for (const auto& elem : v->arr()) {
-        if (elem.is_num()) dst.push_back(static_cast<uint32_t>(elem.num()));
-      }
-    }
-  };
-  auto get_i64_vec = [](const runtime::JsonVal& obj, const char* k, std::vector<int64_t>& dst) {
-    if (const auto* v = obj.get(k); v && v->is_arr()) {
-      dst.clear();
-      for (const auto& elem : v->arr()) {
-        if (elem.is_num()) dst.push_back(static_cast<int64_t>(elem.num()));
-      }
-    }
-  };
+  auto get_u32 = [](const runtime::JsonVal& o, const char* k, uint32_t& d) { o.read_u32(k, d); };
+  auto get_i32 = [](const runtime::JsonVal& o, const char* k, int32_t& d) { o.read_i32(k, d); };
+  auto get_i64 = [](const runtime::JsonVal& o, const char* k, int64_t& d) { o.read_i64(k, d); };
+  auto get_f32 = [](const runtime::JsonVal& o, const char* k, float& d) { o.read_f32(k, d); };
+  auto get_u32_vec = [](const runtime::JsonVal& o, const char* k, std::vector<uint32_t>& d) { o.read_u32_vec(k, d); };
+  auto get_i64_vec = [](const runtime::JsonVal& o, const char* k, std::vector<int64_t>& d) { o.read_i64_vec(k, d); };
 
   get_i32(root, "bos_token_id", cfg_.bos_token_id);
   get_i32(root, "eos_token_id", cfg_.eos_token_id);

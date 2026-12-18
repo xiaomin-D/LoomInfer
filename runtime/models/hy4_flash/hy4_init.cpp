@@ -66,7 +66,6 @@ Hy4FlashModel::~Hy4FlashModel() {
 }
 
 LoomStatus Hy4FlashModel::load(const LoomEngineConfig& cfg) {
-  dummy_weights_ = cfg.dummy_weights;
   const auto tc = runtime::current_tuning_config();
   /* Default ON so Path C CPU AVX-512 matches Path A SM120 CUTLASS W4A4 bit-for-bit (opt-out: =0). */
   cpu_emulate_w4a4_ = tc.cpu_emulate_w4a4;
@@ -112,30 +111,6 @@ LoomStatus Hy4FlashModel::load(const LoomEngineConfig& cfg) {
     expert_profile_path_ = tc.shuttle_profile;
   }
   layer_major_prefill_ = tc.layer_major_prefill;
-
-  if (dummy_weights_) {
-    caps_.num_layers = cfg.max_layers_override > 0 ? cfg.max_layers_override : 42;
-    caps_.hidden_size = 3072;
-    caps_.vocab_size = 120832;
-    caps_.max_context_len = 1048576;
-    caps_.max_active_seqs = 8;
-    if (tc.max_active_seqs.has_value()) {
-      caps_.max_active_seqs = static_cast<uint32_t>(std::clamp(*tc.max_active_seqs, 1, 64));
-    }
-    caps_.kv_bytes_per_token_host = use_lowbit_kv_
-                                      ? static_cast<uint32_t>(12ULL * loom_mxfp8_kv_row_bytes(cfg_.kv_lora_rank, cfg_.qk_rope_head_dim))
-                                      : (12 * 1024);
-    caps_.has_engram = true;
-    caps_.num_engram_layers = 4;
-    caps_.engram_n_hashes = 8;
-    caps_.drafter_kind = LOOM_DRAFTER_DFLY2;
-    caps_.max_draft_k = 5;
-    dummy_prefix_cache_.clear();
-    std::fprintf(stderr,
-                 "[Loom][Hy4Flash] Dummy-weights fast boot (%u layers, 0 disk I/O)\n",
-                 caps_.num_layers);
-    return LOOM_OK;
-  }
 
   if (!cfg.hf_model_dir || std::strlen(cfg.hf_model_dir) == 0) {
     return LOOM_ERR_INVALID_ARG;
@@ -611,10 +586,10 @@ void Hy4FlashModel::fill_telemetry(LoomTelemetrySnapshot& out) const {
   out.vram_used_bytes = vram_used_bytes_;
   out.host_kv_used_bytes = host_kv_used_bytes_;
   out.host_pinned_bytes = shuttle_.expert_l2_pinned_bytes() + host_kv_used_bytes_;
-  out.prefix_cache_hits = dummy_weights_ ? dummy_prefix_hits_ : prefix_cache_.total_hits();
-  out.prefix_cache_misses = dummy_weights_ ? dummy_prefix_misses_ : prefix_cache_.total_misses();
-  out.prefix_cache_tokens_saved = dummy_weights_ ? dummy_prefix_tokens_saved_ : prefix_cache_.total_tokens_saved();
-  out.prefix_cache_bytes_used = dummy_weights_ ? 0ULL : prefix_cache_.used_bytes();
+  out.prefix_cache_hits = prefix_cache_.total_hits();
+  out.prefix_cache_misses = prefix_cache_.total_misses();
+  out.prefix_cache_tokens_saved = prefix_cache_.total_tokens_saved();
+  out.prefix_cache_bytes_used = prefix_cache_.used_bytes();
 }
 
 LoomStatus Hy4FlashModel::parse_config_json(const std::string& model_dir) {
@@ -637,21 +612,11 @@ LoomStatus Hy4FlashModel::parse_config_json(const std::string& model_dir) {
   const JsonVal* tc = root.get("text_config");
   const JsonVal& j = (tc && tc->is_obj()) ? *tc : root;
 
-  auto get_i32 = [&](const char* k, int32_t& dst) {
-    if (const auto* v = j.get(k); v && v->is_num()) dst = static_cast<int32_t>(v->num());
-  };
-  auto get_u32 = [&](const char* k, uint32_t& dst) {
-    if (const auto* v = j.get(k); v && v->is_num()) dst = static_cast<uint32_t>(v->num());
-  };
-  auto get_u64 = [&](const char* k, uint64_t& dst) {
-    if (const auto* v = j.get(k); v && v->is_num()) dst = static_cast<uint64_t>(v->num());
-  };
-  auto get_f32 = [&](const char* k, float& dst) {
-    if (const auto* v = j.get(k); v && v->is_num()) dst = static_cast<float>(v->num());
-  };
-  auto get_bool = [&](const char* k, bool& dst) {
-    if (const auto* v = j.get(k); v && v->is_bool()) dst = v->boolean();
-  };
+  auto get_i32 = [&](const char* k, int32_t& d) { j.read_i32(k, d); };
+  auto get_u32 = [&](const char* k, uint32_t& d) { j.read_u32(k, d); };
+  auto get_u64 = [&](const char* k, uint64_t& d) { j.read_u64(k, d); };
+  auto get_f32 = [&](const char* k, float& d) { j.read_f32(k, d); };
+  auto get_bool = [&](const char* k, bool& d) { j.read_bool(k, d); };
 
   get_u32("num_hidden_layers", cfg_.num_hidden_layers);
   get_i32("hidden_size", cfg_.hidden_size);
