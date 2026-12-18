@@ -2474,8 +2474,8 @@ int32_t loom_dsv41_mxfp4_moe_assigns_bf16_ex(
     if (i == 0 || assign_eid_host[order_ptr[i]] != assign_eid_host[order_ptr[i - 1]]) ++num_groups;
   }
   const bool strict_0ulp = ((flags & LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP) != 0u);
-  static const int strict_tc_mode =
-      loom::kernels::kernel_env_int("LOOM_DSV41_STRICT_TC", 1); /* 0=scalar, 1=TC(fast flags==0), 2=FP64 */
+  const int strict_tc_mode =
+      loom::kernels::kernel_knob_int(loom::kernels::KernelKnob::kDsv41StrictTc); /* 0=scalar, 1=TC(fast flags==0), 2=FP64 */
   /* Under LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP, ALWAYS use the 32-lane-full Exact-Int32 + Ascending-Serial-FP64
    * kernel (NEVER FP32 Tensor Core MMA!) across ALL legal 32-aligned H/I and ALL LOOM_DSV41_STRICT_TC values. */
   const bool use_exact_f64 = strict_0ulp || (strict_tc_mode == 2 &&

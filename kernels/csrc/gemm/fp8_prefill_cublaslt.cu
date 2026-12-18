@@ -1,5 +1,6 @@
 #include "../common/cuda_utils.cuh"
 #include "../common/kernel_env.h"
+#include <atomic>
 #include <cublasLt.h>
 #include <cstdlib>
 #include <cstring>
@@ -9,7 +10,7 @@ namespace loom_kernel_cuda {
 
 namespace {
 
-/* M15 SM120 Native cublasLt FP8 TensorCore Prefill Context (~400-460 TFLOPS, 0 extra VRAM for A!). */
+/* SM120 native cublasLt FP8 Tensor Core prefill context. */
 struct CublasLtFp8Context {
   std::mutex mu;
   cublasLtHandle_t handle = nullptr;
@@ -144,21 +145,26 @@ __global__ void apply_fp8_outer_scales_bf16_vec_kernel(
 }  // namespace
 
 bool sm120_fp8_prefill_tc_enabled() {
-  static int cached = -1;
-  if (cached >= 0) return cached != 0;
-  if (!loom::kernels::kernel_env_enabled_unless_zero("LOOM_SM120_FP8_PREFILL_TC")) {
-    cached = 0;
+  if (!loom::kernels::kernel_knob_bool(loom::kernels::KernelKnob::kSm120Fp8PrefillTc)) {
     return false;
   }
   int dev = 0;
-  cudaDeviceProp prop{};
-  if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
-      prop.major >= 9) {
-    cached = 1;
-  } else {
-    cached = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+    return false;
   }
-  return cached != 0;
+  if (dev >= 32) {
+    cudaDeviceProp prop{};
+    return cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major >= 9;
+  }
+  /* Per-device cache: 0 = unprobed, 1 = unsupported, 2 = supported (SM >= 9.0). */
+  static std::atomic<int> hw_capable[32]{};
+  int cap = hw_capable[dev].load(std::memory_order_relaxed);
+  if (cap == 0) {
+    cudaDeviceProp prop{};
+    cap = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major >= 9) ? 2 : 1;
+    hw_capable[dev].store(cap, std::memory_order_relaxed);
+  }
+  return cap == 2;
 }
 
 bool try_gemm_fp8_prefill_cublaslt_bf16(

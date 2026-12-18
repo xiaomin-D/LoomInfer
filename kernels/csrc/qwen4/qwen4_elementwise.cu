@@ -2359,8 +2359,7 @@ int32_t run_hc_inject_rmsnorm_mxfp8_impl(
 }
 
 static bool hc_bf16_tc_enabled() {
-  static const bool env_ok = loom::kernels::kernel_env_enabled_unless_zero("LOOM_BF16_TC_DECODE");
-  if (!env_ok) return false;
+  if (!loom::kernels::kernel_knob_bool(loom::kernels::KernelKnob::kBf16TcDecode)) return false;
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
   static std::atomic<uint8_t> cached[32]{}; /* 0=unknown, 1=disabled, 2=enabled */

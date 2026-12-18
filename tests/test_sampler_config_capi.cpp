@@ -430,34 +430,41 @@ device_id = 0
 cpu_compute_cores = 6
 pinned_budget_gib = 12.5
 max_layers = 4
-enable_trace = true
 prefix_cache_gib = 1.5
+cuda_graph = false
 
 [shuttle]
 vram_budget_gib = 24.0
 ram_budget_gib = 64.0
 l3_cache_dir = "/tmp/loom_cache_test" # inline comment
-profile_path = "/tmp/loom_hot.prof"
+hotset_profile_path = "/tmp/loom_hot.prof"
 lazy_exclusive = false
 
 [qwen4]
 dense_quant = "fp8"
+dflash2 = false
+mtp = false
 batch_min_b = 4
 dflash2_max_ctx = 16_384
 dflash2_min_prob = 0.05
 kv_fp8 = true
+enable_step_profiling = true
 
 [dsv41]
-1la = 3
-disable_dspark = false
+l1_lookahead = 3
+dspark = true
 tier_spec = true
 l3_lookahead_k = 2
-profile = false
+enable_step_profiling = false
 
 [hy4]
-disable_dfly2 = true
+dfly2 = false
 lowbit_kv = false
-profile = true
+enable_step_profiling = true
+
+[overrides]
+cache_promote_k = 32
+bf16_tc_decode = false
 )";
 
   LoomTomlConfig cfg{};
@@ -466,22 +473,26 @@ profile = true
   CHECK(cfg.device_id.has_value() && *cfg.device_id == 0, "engine.device_id parsed");
   CHECK(cfg.cpu_compute_cores.has_value() && *cfg.cpu_compute_cores == 6u, "engine.cpu_compute_cores parsed");
   CHECK(cfg.max_layers.has_value() && *cfg.max_layers == 4u, "engine.max_layers parsed");
-  CHECK(cfg.enable_trace.has_value() && *cfg.enable_trace == true, "engine.enable_trace parsed");
   CHECK(cfg.pinned_budget_bytes.has_value() && *cfg.pinned_budget_bytes ==
             static_cast<uint64_t>(12.5 * 1024.0 * 1024.0 * 1024.0),
         "engine.pinned_budget_gib parsed");
+  CHECK(cfg.internal_overrides.at("cache_promote_k") == "32", "TOML [overrides].cache_promote_k parsed");
+  CHECK(cfg.internal_overrides.at("bf16_tc_decode") == "0", "TOML [overrides].bf16_tc_decode parsed");
 
   /* ScopedTomlConfig exposes TOML defaults to env_util, and cleans up on scope exit. */
   CHECK(!env_is_set("LOOM_QWEN4_DFLASH2_MAX_CTX"), "precondition: LOOM_QWEN4_DFLASH2_MAX_CTX unset");
   {
     ScopedTomlConfig guard(cfg);
     CHECK(env_string("LOOM_QWEN4_DENSE_QUANT") == "fp8", "TOML qwen4.dense_quant active");
-    CHECK(env_string("LOOM_SHUTTLE_PROFILE") == "/tmp/loom_hot.prof", "TOML shuttle.profile_path active");
+    CHECK(env_string("LOOM_SHUTTLE_HOTSET_PROFILE") == "/tmp/loom_hot.prof", "TOML shuttle.hotset_profile_path active");
     CHECK(env_int("LOOM_QWEN4_DFLASH2_MAX_CTX", 0) == 16384, "TOML numeric underscore parsed");
     CHECK(env_bool("LOOM_SHUTTLE_LAZY_EXCLUSIVE", true) == false, "TOML bool false respected");
-    CHECK(env_int("LOOM_DSV41_1LA", 0) == 3, "TOML dsv41.1la active");
-    CHECK(env_bool("LOOM_HY4_DISABLE_DFLY2", false) == true, "TOML hy4.disable_dfly2 active");
+    CHECK(env_int("LOOM_DSV41_1LA", 0) == 3, "TOML dsv41.l1_lookahead active");
+    CHECK(env_bool("LOOM_HY4_DFLY2", true) == false, "TOML hy4.dfly2 active");
     CHECK(env_bool("LOOM_HY4_LOWBIT_KV", true) == false, "TOML hy4.lowbit_kv active");
+    CHECK(env_bool("LOOM_QWEN4_DFLASH2", true) == false, "TOML qwen4.dflash2 active");
+    CHECK(env_bool("LOOM_QWEN4_MTP", true) == false, "TOML qwen4.mtp active");
+    CHECK(env_bool("LOOM_CUDA_GRAPH", true) == false, "TOML engine.cuda_graph active");
 
     /* OS env must override active TOML (Env > TOML). */
     ::setenv("LOOM_QWEN4_DENSE_QUANT", "bf16", 1);
@@ -491,38 +502,7 @@ profile = true
   }
   CHECK(!env_is_set("LOOM_QWEN4_DFLASH2_MAX_CTX"), "ScopedTomlConfig exit must clear active TOML");
 
-  /* Verify canonical positive & disambiguated TOML keys alongside legacy aliases. */
-  {
-    const std::string canonical_toml = R"(
-[shuttle]
-hotset_profile_path = "/tmp/loom_canonical.prof"
-[qwen4]
-dflash2 = false
-mtp = false
-enable_step_profiling = true
-[dsv41]
-l1_lookahead = 2
-dspark = false
-enable_step_profiling = true
-[hy4]
-dfly2 = false
-enable_step_profiling = true
-)";
-    LoomTomlConfig c2{};
-    CHECK(LoomTomlConfig::parse_string(canonical_toml, c2, err), ("parse canonical TOML failed: " + err).c_str());
-    ScopedTomlConfig g2(c2);
-    CHECK(env_string("LOOM_SHUTTLE_PROFILE") == "/tmp/loom_canonical.prof", "canonical hotset_profile_path active");
-    CHECK(env_bool("LOOM_DISABLE_DFLASH2", false) == true, "canonical qwen4.dflash2=false sets disable=1");
-    CHECK(env_bool("LOOM_QWEN4_DISABLE_MTP", false) == true, "canonical qwen4.mtp=false sets disable=1");
-    CHECK(env_bool("LOOM_QWEN4_PROFILE", false) == true, "canonical qwen4.enable_step_profiling active");
-    CHECK(env_int("LOOM_DSV41_1LA", 0) == 2, "canonical dsv41.l1_lookahead active");
-    CHECK(env_bool("LOOM_DSV41_DISABLE_DSPARK", false) == true, "canonical dsv41.dspark=false sets disable=1");
-    CHECK(env_bool("LOOM_DSV41_PROFILE", false) == true, "canonical dsv41.enable_step_profiling active");
-    CHECK(env_bool("LOOM_HY4_DISABLE_DFLY2", false) == true, "canonical hy4.dfly2=false sets disable=1");
-    CHECK(env_bool("LOOM_HY4_PROFILE", false) == true, "canonical hy4.enable_step_profiling active");
-  }
-
-  // Positive TOML keys must keep their displayed polarity when the runtime uses a disable flag.
+  /* Positive TOML keys preserve positive polarity directly in env_defaults and startup summary. */
   for (const bool enabled : {false, true}) {
     const std::string value = enabled ? "true" : "false";
     const std::string spec = "[qwen4]\ndflash2=" + value + "\nmtp=" + value +
@@ -531,36 +511,24 @@ enable_step_profiling = true
     CHECK(LoomTomlConfig::parse_string(spec, toggles, err), "parse speculative toggles");
     CHECK(toggles.entries.size() == 4, "four speculative toggle summaries");
     for (const auto& entry : toggles.entries) {
-      CHECK(entry.value == value, "startup summary must show the configured positive value");
-      CHECK(toggles.env_defaults.at(entry.env_name) == (enabled ? "0" : "1"),
-            "runtime disable flag must be inverted");
+      CHECK(entry.value == value, "startup summary must show configured positive value");
+      CHECK(toggles.env_defaults.at(entry.env_name) == (enabled ? "1" : "0"),
+            "runtime flag must match positive polarity");
     }
   }
 
-  /* Duplicate exact keys (TOML spec) and conflicting canonical/legacy aliases MUST be rejected! */
+  /* Duplicate keys, unknown keys, unknown override keys, and unknown sections fail fast with line numbers. */
   LoomTomlConfig bad{};
   CHECK(!LoomTomlConfig::parse_string("[qwen4]\nkv_fp8 = true\nkv_fp8 = false\n", bad, err),
         "duplicate exact key must fail");
   CHECK(err.find("duplicate key") != std::string::npos, "duplicate key error message clear");
-  CHECK(!LoomTomlConfig::parse_string("[qwen4]\ndflash2 = true\ndisable_dflash2 = true\n", bad, err),
-        "conflicting dflash2/disable_dflash2 aliases must fail");
-  CHECK(err.find("conflicting alias") != std::string::npos, "conflicting alias error message clear");
-  CHECK(!LoomTomlConfig::parse_string("[qwen4]\nmtp = true\ndisable_mtp = true\n", bad, err),
-        "conflicting mtp/disable_mtp aliases must fail");
-  CHECK(!LoomTomlConfig::parse_string("[dsv41]\ndspark = true\ndisable_dspark = true\n", bad, err),
-        "conflicting dspark/disable_dspark aliases must fail");
-  CHECK(!LoomTomlConfig::parse_string("[hy4]\ndfly2 = true\ndisable_dfly2 = true\n", bad, err),
-        "conflicting dfly2/disable_dfly2 aliases must fail");
-  CHECK(!LoomTomlConfig::parse_string("[shuttle]\nhotset_profile_path = \"/a\"\nprofile_path = \"/b\"\n", bad, err),
-        "conflicting hotset_profile_path/profile_path aliases must fail");
-  CHECK(!LoomTomlConfig::parse_string("[dsv41]\nl1_lookahead = 1\n1la = 2\n", bad, err),
-        "conflicting l1_lookahead/1la aliases must fail");
-  CHECK(!LoomTomlConfig::parse_string("[engine]\ncpu_compute_cores = 4\ncpu_cores = 2\n", bad, err),
-        "conflicting cpu_compute_cores/cpu_cores aliases must fail");
-  CHECK(!LoomTomlConfig::parse_string("[qwen4]\nenable_step_profiling = true\nprofile = false\n", bad, err),
-        "conflicting enable_step_profiling/profile aliases must fail");
+  CHECK(!LoomTomlConfig::parse_string("[overrides]\nunknown_key = 1\n", bad, err),
+        "unknown override key must fail at TOML parse time");
+  CHECK(err.find("line 2") != std::string::npos, "unknown override error must include line number");
+  CHECK(!LoomTomlConfig::parse_string("[unknown_section]\nfoo = 1\n", bad, err),
+        "unknown section must fail");
 
-  /* Canonical positive & disambiguated env var aliases + OS-env > TOML precedence in both directions. */
+  /* Canonical OS-env > TOML precedence and format_summary override reporting. */
   {
     using loom::runtime::TuningConfig;
     LoomTomlConfig toml_off{};
@@ -571,34 +539,34 @@ enable_step_profiling = true
               "[hy4]\ndfly2 = false\nenable_step_profiling = false\n",
               toml_off, err),
           "parse canonical toml_off");
-    const TuningConfig tc_toml = TuningConfig::from_overrides({}, &toml_off);
+    TuningConfig tc_toml{};
+    CHECK(TuningConfig::parse_overrides({}, &toml_off, tc_toml, err), "parse tc_toml");
     CHECK(tc_toml.shuttle_profile == "/toml/hot.prof", "TOML hotset_profile_path applied");
-    CHECK(tc_toml.disable_dflash2 == true, "TOML dflash2=false applied");
-    CHECK(tc_toml.qwen4_disable_mtp == true && tc_toml.qwen4_mtp == false, "TOML mtp=false applied");
-    CHECK(tc_toml.dsv41_disable_dspark == true, "TOML dspark=false applied");
-    CHECK(tc_toml.hy4_disable_dfly2 == true, "TOML dfly2=false applied");
+    CHECK(tc_toml.qwen4_dflash2 == false, "TOML dflash2=false applied");
+    CHECK(tc_toml.qwen4_mtp == false, "TOML mtp=false applied");
+    CHECK(tc_toml.dsv41_dspark == false, "TOML dspark=false applied");
+    CHECK(tc_toml.hy4_dfly2 == false, "TOML dfly2=false applied");
 
-    /* Canonical OS env overrides TOML defaults cleanly. */
-    const TuningConfig tc_pos_env = TuningConfig::from_overrides(
-        {{"LOOM_SHUTTLE_HOTSET_PROFILE", "/env/hot.prof"},
-         {"LOOM_QWEN4_DFLASH2", "1"},
-         {"LOOM_QWEN4_MTP", "1"},
-         {"LOOM_DSV41_DSPARK", "1"},
-         {"LOOM_HY4_DFLY2", "1"},
-         {"LOOM_QWEN4_STEP_PROFILING", "1"},
-         {"LOOM_DSV41_STEP_PROFILING", "1"},
-         {"LOOM_HY4_STEP_PROFILING", "1"}},
-        &toml_off);
+    TuningConfig tc_pos_env{};
+    CHECK(TuningConfig::parse_overrides(
+              {{"LOOM_SHUTTLE_HOTSET_PROFILE", "/env/hot.prof"},
+               {"LOOM_QWEN4_DFLASH2", "1"},
+               {"LOOM_QWEN4_MTP", "1"},
+               {"LOOM_DSV41_DSPARK", "1"},
+               {"LOOM_HY4_DFLY2", "1"},
+               {"LOOM_QWEN4_STEP_PROFILING", "1"},
+               {"LOOM_DSV41_STEP_PROFILING", "1"},
+               {"LOOM_HY4_STEP_PROFILING", "1"}},
+              &toml_off, tc_pos_env, err),
+          "parse tc_pos_env");
     CHECK(tc_pos_env.shuttle_profile == "/env/hot.prof", "LOOM_SHUTTLE_HOTSET_PROFILE overrides TOML");
-    CHECK(tc_pos_env.disable_dflash2 == false, "LOOM_QWEN4_DFLASH2=1 overrides TOML dflash2=false");
-    CHECK(tc_pos_env.qwen4_mtp == true && tc_pos_env.qwen4_disable_mtp == false,
-          "LOOM_QWEN4_MTP=1 overrides TOML mtp=false");
-    CHECK(tc_pos_env.dsv41_disable_dspark == false, "LOOM_DSV41_DSPARK=1 overrides TOML dspark=false");
-    CHECK(tc_pos_env.hy4_disable_dfly2 == false, "LOOM_HY4_DFLY2=1 overrides TOML dfly2=false");
+    CHECK(tc_pos_env.qwen4_dflash2 == true, "LOOM_QWEN4_DFLASH2=1 overrides TOML dflash2=false");
+    CHECK(tc_pos_env.qwen4_mtp == true, "LOOM_QWEN4_MTP=1 overrides TOML mtp=false");
+    CHECK(tc_pos_env.dsv41_dspark == true, "LOOM_DSV41_DSPARK=1 overrides TOML dspark=false");
+    CHECK(tc_pos_env.hy4_dfly2 == true, "LOOM_HY4_DFLY2=1 overrides TOML dfly2=false");
     CHECK(tc_pos_env.qwen4_profile && tc_pos_env.dsv41_profile && tc_pos_env.hy4_profile,
           "LOOM_*_STEP_PROFILING=1 overrides TOML");
 
-    /* Legacy disable OS env still overrides canonical positive TOML (including secondary aliases). */
     LoomTomlConfig toml_on{};
     CHECK(LoomTomlConfig::parse_string(
               "[qwen4]\ndflash2 = true\nmtp = true\nenable_step_profiling = false\n"
@@ -607,76 +575,7 @@ enable_step_profiling = true
               "[shuttle]\nhotset_profile_path = \"from_file\"\n",
               toml_on, err),
           "parse canonical toml_on");
-    const TuningConfig tc_legacy_env = TuningConfig::from_overrides(
-        {{"LOOM_DISABLE_DFLASH2", "1"},
-         {"LOOM_QWEN4_DISABLE_MTP", "1"},
-         {"LOOM_DSV41_DISABLE_DSPARK", "1"},
-         {"LOOM_HY4_DISABLE_DFLY2", "1"}},
-        &toml_on);
-    CHECK(tc_legacy_env.disable_dflash2 == true, "legacy LOOM_DISABLE_DFLASH2=1 overrides TOML");
-    CHECK(tc_legacy_env.qwen4_disable_mtp == true && tc_legacy_env.qwen4_mtp == false,
-          "legacy LOOM_QWEN4_DISABLE_MTP=1 overrides TOML");
-    CHECK(tc_legacy_env.dsv41_disable_dspark == true && tc_legacy_env.dsv41_skip_mtp == false,
-          "legacy LOOM_DSV41_DISABLE_DSPARK=1 overrides TOML");
-    CHECK(tc_legacy_env.hy4_disable_dfly2 == true, "legacy LOOM_HY4_DISABLE_DFLY2=1 overrides TOML");
 
-    /* Secondary legacy env aliases (LOOM_DSV41_SKIP_MTP, LOOM_QWEN4_DISABLE_DFLASH2) override TOML bidirectionally. */
-    const TuningConfig tc_skip0 = TuningConfig::from_overrides(
-        {{"LOOM_DSV41_SKIP_MTP", "0"}, {"LOOM_QWEN4_DISABLE_DFLASH2", "0"}}, &toml_off);
-    CHECK(tc_skip0.dsv41_disable_dspark == false && tc_skip0.dsv41_skip_mtp == false,
-          "LOOM_DSV41_SKIP_MTP=0 overrides TOML dspark=false");
-    CHECK(tc_skip0.disable_dflash2 == false && tc_skip0.qwen4_disable_dflash2 == false,
-          "LOOM_QWEN4_DISABLE_DFLASH2=0 overrides TOML dflash2=false");
-
-    const TuningConfig tc_skip1 = TuningConfig::from_overrides(
-        {{"LOOM_DSV41_SKIP_MTP", "1"}, {"LOOM_QWEN4_DISABLE_DFLASH2", "1"}}, &toml_on);
-    CHECK(tc_skip1.dsv41_disable_dspark == true && tc_skip1.dsv41_skip_mtp == false,
-          "LOOM_DSV41_SKIP_MTP=1 overrides TOML dspark=true");
-    CHECK(tc_skip1.disable_dflash2 == true && tc_skip1.qwen4_disable_dflash2 == false,
-          "LOOM_QWEN4_DISABLE_DFLASH2=1 overrides TOML dflash2=true");
-
-    /* Same-layer OS env conflict policy: canonical positive > primary legacy > secondary legacy. */
-    const TuningConfig tc_same_layer_canon = TuningConfig::from_overrides(
-        {{"LOOM_QWEN4_DFLASH2", "1"},
-         {"LOOM_DISABLE_DFLASH2", "1"},
-         {"LOOM_QWEN4_DISABLE_DFLASH2", "1"},
-         {"LOOM_QWEN4_MTP", "1"},
-         {"LOOM_QWEN4_DISABLE_MTP", "1"},
-         {"LOOM_DSV41_DSPARK", "1"},
-         {"LOOM_DSV41_DISABLE_DSPARK", "1"},
-         {"LOOM_DSV41_SKIP_MTP", "1"},
-         {"LOOM_HY4_DFLY2", "1"},
-         {"LOOM_HY4_DISABLE_DFLY2", "1"},
-         {"LOOM_SHUTTLE_HOTSET_PROFILE", "/canonical/hot.prof"},
-         {"LOOM_SHUTTLE_PROFILE", "/legacy/hot.prof"},
-         {"LOOM_QWEN4_STEP_PROFILING", "1"},
-         {"LOOM_QWEN4_PROFILE", "0"}},
-        nullptr);
-    CHECK(tc_same_layer_canon.disable_dflash2 == false && tc_same_layer_canon.qwen4_disable_dflash2 == false,
-          "same-layer canonical LOOM_QWEN4_DFLASH2 beats legacy disables");
-    CHECK(tc_same_layer_canon.qwen4_mtp == true && tc_same_layer_canon.qwen4_disable_mtp == false,
-          "same-layer canonical LOOM_QWEN4_MTP beats legacy disable");
-    CHECK(tc_same_layer_canon.dsv41_disable_dspark == false && tc_same_layer_canon.dsv41_skip_mtp == false,
-          "same-layer canonical LOOM_DSV41_DSPARK beats LOOM_DSV41_DISABLE_DSPARK and LOOM_DSV41_SKIP_MTP");
-    CHECK(tc_same_layer_canon.hy4_disable_dfly2 == false,
-          "same-layer canonical LOOM_HY4_DFLY2 beats legacy disable");
-    CHECK(tc_same_layer_canon.shuttle_profile == "/canonical/hot.prof",
-          "same-layer canonical LOOM_SHUTTLE_HOTSET_PROFILE beats legacy LOOM_SHUTTLE_PROFILE");
-    CHECK(tc_same_layer_canon.qwen4_profile == true,
-          "same-layer canonical LOOM_QWEN4_STEP_PROFILING beats legacy LOOM_QWEN4_PROFILE");
-
-    const TuningConfig tc_same_layer_legacy = TuningConfig::from_overrides(
-        {{"LOOM_DISABLE_DFLASH2", "0"},
-         {"LOOM_QWEN4_DISABLE_DFLASH2", "1"},
-         {"LOOM_DSV41_DISABLE_DSPARK", "0"},
-         {"LOOM_DSV41_SKIP_MTP", "1"}},
-        nullptr);
-    CHECK(tc_same_layer_legacy.disable_dflash2 == false,
-          "same-layer primary legacy LOOM_DISABLE_DFLASH2 beats secondary LOOM_QWEN4_DISABLE_DFLASH2");
-    CHECK(tc_same_layer_legacy.dsv41_disable_dspark == false && tc_same_layer_legacy.dsv41_skip_mtp == false,
-          "same-layer primary legacy LOOM_DSV41_DISABLE_DSPARK beats secondary LOOM_DSV41_SKIP_MTP");
-
-    /* log_summary / format_summary must reflect the exact winning canonical or legacy env override. */
     struct ScopedEnvVars {
       std::vector<std::pair<std::string, std::optional<std::string>>> saved;
       void set(const char* k, const char* v) {
@@ -717,28 +616,9 @@ enable_step_profiling = true
                 std::string::npos,
             "summary shows LOOM_SHUTTLE_HOTSET_PROFILE override");
       const TuningConfig tc_live = TuningConfig::from_env_and_toml(&toml_on);
-      CHECK(tc_live.disable_dflash2 && tc_live.qwen4_disable_mtp && tc_live.qwen4_profile &&
-                tc_live.hy4_disable_dfly2 && tc_live.dsv41_disable_dspark && tc_live.shuttle_profile == "from_env",
+      CHECK(!tc_live.qwen4_dflash2 && !tc_live.qwen4_mtp && tc_live.qwen4_profile &&
+                !tc_live.hy4_dfly2 && !tc_live.dsv41_dspark && tc_live.shuttle_profile == "from_env",
             "live TuningConfig matches format_summary canonical env overrides");
-    }
-    {
-      ScopedEnvVars env_guard;
-      env_guard.set("LOOM_QWEN4_DFLASH2", "1");
-      env_guard.set("LOOM_DISABLE_DFLASH2", "1");
-      env_guard.set("LOOM_HY4_DFLY2", "1");
-      env_guard.set("LOOM_HY4_DISABLE_DFLY2", "1");
-      env_guard.set("LOOM_DSV41_SKIP_MTP", "1");
-      const std::string s = toml_on.format_summary();
-      CHECK(s.find("qwen4.dflash2=true[overridden by LOOM_QWEN4_DFLASH2=1]") != std::string::npos,
-            "summary reports winning canonical LOOM_QWEN4_DFLASH2 over legacy LOOM_DISABLE_DFLASH2");
-      CHECK(s.find("hy4.dfly2=true[overridden by LOOM_HY4_DFLY2=1]") != std::string::npos,
-            "summary reports winning canonical LOOM_HY4_DFLY2 over legacy LOOM_HY4_DISABLE_DFLY2");
-      CHECK(s.find("dsv41.dspark=true[overridden by LOOM_DSV41_SKIP_MTP=1]") != std::string::npos,
-            "summary reports secondary legacy LOOM_DSV41_SKIP_MTP override");
-      const TuningConfig tc_live = TuningConfig::from_env_and_toml(&toml_on);
-      CHECK(!tc_live.disable_dflash2 && !tc_live.hy4_disable_dfly2 && tc_live.dsv41_disable_dspark &&
-                !tc_live.dsv41_skip_mtp,
-            "live TuningConfig matches format_summary conflict resolution");
     }
   }
 
@@ -749,7 +629,7 @@ enable_step_profiling = true
         "malformed section header must fail");
   CHECK(!LoomTomlConfig::parse_string("[qwen4]\nbatch_min_b = 1\n", bad, err),
         "out-of-range batch_min_b must fail");
-  CHECK(!LoomTomlConfig::parse_string("[engine]\nenable_trace = 123\n", bad, err),
+  CHECK(!LoomTomlConfig::parse_string("[engine]\ncuda_graph = 123\n", bad, err),
         "wrong type for bool must fail");
   CHECK(!LoomTomlConfig::parse_string("[engine]\ndevice_id = 999999999999999999999999999999\n", bad, err),
         "64-bit integer overflow must fail");
@@ -784,6 +664,8 @@ enable_step_profiling = true
 void test_capi_validation_config_and_reload() {
   /* 1. NULL pointer & invalid config checks on loom_engine_init. */
   LoomEngineConfig cfg{};
+  cfg.struct_size = static_cast<uint32_t>(sizeof(LoomEngineConfig));
+  cfg.set_flags = LOOM_CFG_HAS_MAX_LAYERS | LOOM_CFG_HAS_CPU_CORES;
   cfg.dummy_weights = true;
   cfg.max_layers_override = 2;
   cfg.cpu_compute_cores = 2;
@@ -795,11 +677,12 @@ void test_capi_validation_config_and_reload() {
   CHECK(loom_engine_init(&cfg, &engine, nullptr) == LOOM_ERR_INVALID_ARG, "null out_caps rejected");
 
   LoomEngineConfig neg_dev = cfg;
+  neg_dev.set_flags |= LOOM_CFG_HAS_DEVICE_ID;
   neg_dev.device_id = -1;
   CHECK(loom_engine_init(&neg_dev, &engine, &caps) == LOOM_ERR_INVALID_ARG, "negative device_id rejected");
 
   LoomEngineConfig bad_pad = cfg;
-  bad_pad.reserved_pad = 1;
+  bad_pad.reserved_pad[0] = 1;
   CHECK(loom_engine_init(&bad_pad, &engine, &caps) == LOOM_ERR_INVALID_ARG, "non-zero reserved_pad rejected");
 
   LoomEngineConfig missing_toml = cfg;
@@ -809,6 +692,7 @@ void test_capi_validation_config_and_reload() {
   /* 1b. Non-existent model dir, missing config.json, malformed JSON, and unsupported arch checks. */
   {
     LoomEngineConfig bad_model{};
+    bad_model.struct_size = static_cast<uint32_t>(sizeof(LoomEngineConfig));
     bad_model.dummy_weights = false;
     bad_model.hf_model_dir = "/nonexistent_loom_model_dir_999999";
     CHECK(loom_engine_init(&bad_model, &engine, &caps) == LOOM_ERR_IO,
@@ -865,14 +749,13 @@ void test_capi_validation_config_and_reload() {
   }
   {
     LoomEngineConfig toml_cfg{};
+    toml_cfg.struct_size = static_cast<uint32_t>(sizeof(LoomEngineConfig));
     toml_cfg.dummy_weights = true;
-    toml_cfg.max_layers_override = 0; /* 0 = let TOML fill in 3 */
-    toml_cfg.cpu_compute_cores = 0;
     toml_cfg.config_toml_path = tmp_toml.c_str();
     LoomEngineHandle eng = nullptr;
     LoomModelCapabilities c{};
     CHECK(loom_engine_init(&toml_cfg, &eng, &c) == LOOM_OK, "init with valid TOML must succeed");
-    CHECK(c.num_layers == 3u, "TOML [engine].max_layers=3 must take effect when CLI override is 0");
+    CHECK(c.num_layers == 3u, "TOML [engine].max_layers=3 must take effect when CLI HAS_MAX_LAYERS is unset");
 
     /* Verify loom_engine_get_effective_config reports exact merged TOML config and validates ABI size. */
     LoomEffectiveConfig bad_eff{};
@@ -923,117 +806,131 @@ void test_capi_validation_config_and_reload() {
     }
     loom_engine_shutdown(eng);
 
-    /* Explicit CLI override (max_layers_override=5, cpu_compute_cores=4) must override TOML. */
+    /* Explicit CLI override (via set_flags) must override TOML, including explicit zero/bool values. */
+    toml_cfg.set_flags = LOOM_CFG_HAS_MAX_LAYERS | LOOM_CFG_HAS_CPU_CORES | LOOM_CFG_HAS_DENSE_QUANT |
+                         LOOM_CFG_HAS_VRAM_BUDGET;
     toml_cfg.max_layers_override = 5;
-    toml_cfg.cpu_compute_cores = 4;
+    toml_cfg.cpu_compute_cores = 1;
+    toml_cfg.dense_quant = "fp8";
+    toml_cfg.vram_budget_gib = 16.0;
     CHECK(loom_engine_init(&toml_cfg, &eng, &c) == LOOM_OK, "init with CLI override over TOML must succeed");
+    struct EngGuard {
+      LoomEngineHandle* h;
+      ~EngGuard() {
+        if (h && *h) {
+          loom_engine_shutdown(*h);
+          *h = nullptr;
+        }
+      }
+    } eng_guard{&eng};
     CHECK(c.num_layers == 5u, "CLI max_layers_override must override TOML");
     eff = LoomEffectiveConfig{};
     eff.struct_size = static_cast<uint32_t>(sizeof(LoomEffectiveConfig));
     CHECK(loom_engine_get_effective_config(eng, &eff) == LOOM_OK,
           "effective config after CLI override must succeed");
-    CHECK(eff.max_layers_override == 5u && eff.cpu_compute_cores == 4u && eff.cpu_pool_threads == 4u,
+    CHECK(eff.max_layers_override == 5u && eff.cpu_compute_cores == 1u && eff.cpu_pool_threads == 1u &&
+              std::strcmp(eff.dense_quant, "fp8") == 0 && std::fabs(eff.vram_budget_gib - 16.0) < 1e-6,
           "effective config must reflect CLI overrides over TOML");
     loom_engine_shutdown(eng);
+    eng = nullptr;
+
+    /* Explicit flagged zero/false CLI values must also beat nonzero/true TOML values. */
+    toml_cfg.set_flags = LOOM_CFG_HAS_MAX_LAYERS | LOOM_CFG_HAS_AUTO_WARMUP;
+    toml_cfg.max_layers_override = 0;
+    toml_cfg.auto_warmup = false;
+    CHECK(loom_engine_init(&toml_cfg, &eng, &c) == LOOM_OK, "init with flagged zero/false over TOML must succeed");
+    eff = LoomEffectiveConfig{};
+    eff.struct_size = static_cast<uint32_t>(sizeof(LoomEffectiveConfig));
+    CHECK(loom_engine_get_effective_config(eng, &eff) == LOOM_OK,
+          "effective config after flagged zero/false CLI override must succeed");
+    CHECK(eff.max_layers_override == 0u, "flagged max_layers_override=0 must beat TOML max_layers=3");
   }
   std::error_code ec;
   std::filesystem::remove(tmp_toml, ec);
 
-  /* 3. Reload cycle (2x init -> step -> shutdown) + full C ABI NULL/bounds checks! */
+  /* 3. Reload cycle (2x init -> unified step -> shutdown) + full C ABI NULL/bounds checks. */
   for (int cycle = 0; cycle < 2; ++cycle) {
     CHECK(loom_engine_init(&cfg, &engine, &caps) == LOOM_OK, "dummy engine init/reload must succeed");
+    uint64_t sid = 100ULL + static_cast<uint64_t>(cycle);
     uint32_t matched = 0;
-    CHECK(loom_seq_create(engine, 100ULL + static_cast<uint64_t>(cycle), nullptr, 0, &matched) == LOOM_OK,
+    CHECK(loom_seq_create(engine, sid, nullptr, 0, &matched) == LOOM_OK,
           "loom_seq_create must succeed");
 
-    /* Prefill NULL & bounds checks */
     LoomSamplingParams sp = make_neutral_sp();
-    int32_t first_tok = -1;
-    CHECK(loom_step_prefill(nullptr, nullptr, &sp, &first_tok) == LOOM_ERR_INVALID_ARG, "prefill null engine");
-    LoomPrefillBatchDesc pbad{};
-    pbad.num_seqs = 1;
-    pbad.total_tokens = 2;
-    CHECK(loom_step_prefill(engine, &pbad, &sp, &first_tok) == LOOM_ERR_INVALID_ARG, "prefill null arrays");
-
-    uint64_t sid = 100ULL + static_cast<uint64_t>(cycle);
-    uint32_t bad_cu[2] = {0u, 5u}; /* exceeds total_tokens=2 */
-    uint32_t pos_off[1] = {0u};
     int32_t ptoks[2] = {10, 20};
-    pbad.seq_ids = &sid;
-    pbad.cu_seqlens = bad_cu;
-    pbad.pos_offsets = pos_off;
-    pbad.token_ids = ptoks;
-    CHECK(loom_step_prefill(engine, &pbad, &sp, &first_tok) == LOOM_ERR_INVALID_ARG, "prefill bad cu_seqlens");
-    CHECK(loom_step_prefill(engine, &pbad, nullptr, &first_tok) == LOOM_ERR_INVALID_ARG, "prefill null sampling");
-
-    /* Invalid sampling params (NaN temperature / negative top_k / out-of-range min_p) rejected cleanly. */
-    uint32_t good_cu[2] = {0u, 2u};
-    pbad.cu_seqlens = good_cu;
-    LoomSamplingParams bad_sp = sp;
-    bad_sp.temperature = std::numeric_limits<float>::quiet_NaN();
-    CHECK(loom_step_prefill(engine, &pbad, &bad_sp, &first_tok) == LOOM_ERR_INVALID_ARG, "prefill NaN temp rejected");
-    bad_sp = sp;
-    bad_sp.min_p = 1.5f;
-    CHECK(loom_step_prefill(engine, &pbad, &bad_sp, &first_tok) == LOOM_ERR_INVALID_ARG, "prefill bad min_p rejected");
-
-    /* Valid prefill */
-    CHECK(loom_step_prefill(engine, &pbad, &sp, &first_tok) == LOOM_OK, "valid prefill succeeds");
-
-    /* Decode NULL checks */
-    LoomDecodeBatchDesc dbad{};
-    dbad.num_seqs = 1;
-    LoomStepOutput dout{};
-    CHECK(loom_step_decode_verify(engine, &dbad, &dout) == LOOM_ERR_INVALID_ARG, "decode null arrays");
     uint32_t acc_cnt = 0;
     std::vector<int32_t> acc_toks(caps.max_draft_k + 1u, 0);
-    dout.num_seqs = 1;
-    dout.accepted_counts = &acc_cnt;
-    dout.accepted_tokens = acc_toks.data();
-    int32_t last_tok = first_tok;
-    uint32_t dk = 2u;
-    dbad.seq_ids = &sid;
-    dbad.last_token_ids = &last_tok;
-    dbad.draft_k = &dk;
-    dbad.sampling = &sp;
-    CHECK(loom_step_decode_verify(engine, &dbad, &dout) == LOOM_OK, "valid decode succeeds");
-    CHECK(acc_cnt >= 1u, "decode returned at least 1 token");
+    LoomStepOutput dout{1, &acc_cnt, acc_toks.data(), nullptr};
 
-    /* Unified NULL, token_offset bounds, and strict pos_offset checks */
+    /* Unified NULL & bounds checks */
     LoomUnifiedBatchDesc ubad{};
     ubad.num_seqs = 1;
+    CHECK(loom_step_unified(nullptr, &ubad, &dout) == LOOM_ERR_INVALID_ARG, "unified null engine");
     CHECK(loom_step_unified(engine, &ubad, &dout) == LOOM_ERR_INVALID_ARG, "unified null seqs");
-    uint32_t expected_pos = 2u + acc_cnt; /* 2 prefilled + acc_cnt decoded */
+
+    /* Invalid sampling params (NaN temperature / bad min_p / bad logprobs) rejected cleanly. */
     LoomUnifiedSeqDesc usd{};
     usd.seq_id = sid;
-    usd.token_offset = 1;
-    usd.num_tokens = 2; /* 1 + 2 > total_input_tokens=2 */
-    usd.pos_offset = expected_pos;
-    usd.is_prefill_chunk = false;
+    usd.token_offset = 0;
+    usd.num_tokens = 2;
+    usd.pos_offset = 0;
+    usd.is_prefill_chunk = true;
     usd.emit_next_token = true;
     usd.sampling = sp;
     ubad.seqs = &usd;
+    ubad.total_input_tokens = 2;
+    ubad.token_ids = ptoks;
+
+    usd.sampling.temperature = std::numeric_limits<float>::quiet_NaN();
+    CHECK(loom_step_unified(engine, &ubad, &dout) == LOOM_ERR_INVALID_ARG, "unified NaN temp rejected");
+    usd.sampling = sp;
+    usd.sampling.min_p = 1.5f;
+    CHECK(loom_step_unified(engine, &ubad, &dout) == LOOM_ERR_INVALID_ARG, "unified bad min_p rejected");
+    usd.sampling = sp;
+    usd.sampling.top_logprobs = LOOM_MAX_TOP_LOGPROBS + 1u;
+    CHECK(loom_step_unified(engine, &ubad, &dout) == LOOM_ERR_INVALID_ARG,
+          "top_logprobs > 20 must be rejected");
+    usd.sampling = sp;
+    usd.sampling.return_logprobs = 2u;
+    CHECK(loom_step_unified(engine, &ubad, &dout) == LOOM_ERR_INVALID_ARG,
+          "return_logprobs > 1 must be rejected");
+
+    /* Valid unified prefill */
+    usd.sampling = sp;
+    CHECK(loom_step_unified(engine, &ubad, &dout) == LOOM_OK && acc_cnt == 1u, "valid unified prefill succeeds");
+    int32_t last_tok = acc_toks[0];
+    uint32_t expected_pos = 2u;
+
+    /* Valid unified decode with draft_k = 2 */
+    usd.token_offset = 0;
+    usd.num_tokens = 1;
+    usd.pos_offset = expected_pos;
+    usd.draft_k = 2u;
+    usd.is_prefill_chunk = false;
+    usd.emit_next_token = true;
+    ubad.total_input_tokens = 1;
+    ubad.token_ids = &last_tok;
+    CHECK(loom_step_unified(engine, &ubad, &dout) == LOOM_OK && acc_cnt >= 1u, "valid unified decode succeeds");
+    expected_pos += acc_cnt;
+
+    /* Token range bounds overflow & wrong pos_offset rejected */
+    usd.token_offset = 1;
+    usd.num_tokens = 2; /* 1 + 2 > total_input_tokens=2 */
+    usd.pos_offset = expected_pos;
+    usd.draft_k = 0u;
     ubad.total_input_tokens = 2;
     ubad.token_ids = ptoks;
     CHECK(loom_step_unified(engine, &ubad, &dout) == LOOM_ERR_INVALID_ARG, "unified bounds overflow rejected");
 
     usd.token_offset = 0;
     usd.num_tokens = 1;
-    usd.pos_offset = 0; /* wrong pos_offset must be rejected! */
+    usd.pos_offset = 0; /* wrong pos_offset must be rejected */
     CHECK(loom_step_unified(engine, &ubad, &dout) == LOOM_ERR_INVALID_ARG, "unified wrong pos_offset rejected");
     usd.pos_offset = expected_pos;
     CHECK(loom_step_unified(engine, &ubad, &dout) == LOOM_OK, "valid unified step succeeds");
     expected_pos += acc_cnt;
 
-    /* Logprobs validation + loom_seq_set_logit_mask C API tests on dummy engine! */
-    LoomSamplingParams bad_lp = sp;
-    bad_lp.top_logprobs = LOOM_MAX_TOP_LOGPROBS + 1u;
-    CHECK(loom_step_prefill(engine, &pbad, &bad_lp, &first_tok) == LOOM_ERR_INVALID_ARG,
-          "top_logprobs > 20 must be rejected");
-    bad_lp = sp;
-    bad_lp.return_logprobs = 2u;
-    CHECK(loom_step_prefill(engine, &pbad, &bad_lp, &first_tok) == LOOM_ERR_INVALID_ARG,
-          "return_logprobs > 1 must be rejected");
-
+    /* Logit mask + logprobs C API tests on dummy engine */
     CHECK(loom_seq_set_logit_mask(nullptr, sid, nullptr, 0) == LOOM_ERR_INVALID_ARG,
           "set_logit_mask null engine rejected");
     CHECK(loom_seq_set_logit_mask(engine, sid, nullptr, 1) == LOOM_ERR_INVALID_ARG,
@@ -1059,6 +956,10 @@ void test_capi_validation_config_and_reload() {
 
     /* Clearing mask restores normal speculative dummy output */
     CHECK(loom_seq_set_logit_mask(engine, sid, nullptr, 0u) == LOOM_OK, "clear logit mask succeeds");
+    CHECK(loom_seq_set_logit_mask(engine, 0xDEADBEEFULL, nullptr, 0u) == LOOM_ERR_NOT_FOUND,
+          "logit mask on unknown seq_id must return LOOM_ERR_NOT_FOUND");
+    CHECK(loom_last_error() != nullptr && loom_last_error()[0] != '\0',
+          "unknown seq_id logit mask must populate loom_last_error()");
     dout.token_logprobs = nullptr;
     usd.sampling = sp;
     usd.pos_offset = expected_pos;
@@ -1080,6 +981,8 @@ void test_r32_transactional_and_input_bounds() {
   ::unsetenv("LOOM_TEST_FAULT_INJECT");
 
   LoomEngineConfig cfg{};
+  cfg.struct_size = static_cast<uint32_t>(sizeof(LoomEngineConfig));
+  cfg.set_flags = LOOM_CFG_HAS_MAX_LAYERS | LOOM_CFG_HAS_CPU_CORES;
   cfg.dummy_weights = true;
   cfg.max_layers_override = 2;
   cfg.cpu_compute_cores = 2;
@@ -1089,36 +992,13 @@ void test_r32_transactional_and_input_bounds() {
   const uint32_t stride = caps.max_draft_k + 1u;
   LoomSamplingParams sp = make_neutral_sp();
 
-  /* 1. Unknown seq_id MUST return LOOM_ERR_NOT_FOUND (no implicit creation!). */
+  /* 1. Unknown seq_id MUST return LOOM_ERR_NOT_FOUND (no implicit creation). */
   {
     const uint64_t ghost = 999999ULL;
-    const uint32_t cu[2] = {0u, 2u};
-    const uint32_t po[1] = {0u};
     const int32_t toks[2] = {10, 20};
-    int32_t first_tok = -1;
-    LoomPrefillBatchDesc pb{};
-    pb.num_seqs = 1;
-    pb.seq_ids = &ghost;
-    pb.cu_seqlens = cu;
-    pb.pos_offsets = po;
-    pb.total_tokens = 2;
-    pb.token_ids = toks;
-    CHECK(loom_step_prefill(engine, &pb, &sp, &first_tok) == LOOM_ERR_NOT_FOUND,
-          "prefill unknown seq_id must return LOOM_ERR_NOT_FOUND");
-
-    int32_t last_t = 10;
-    uint32_t dk = 0;
-    LoomDecodeBatchDesc db{};
-    db.num_seqs = 1;
-    db.seq_ids = &ghost;
-    db.last_token_ids = &last_t;
-    db.draft_k = &dk;
-    db.sampling = &sp;
     uint32_t acc = UINT32_MAX;
     std::vector<int32_t> out_toks(stride, 0);
     LoomStepOutput so{1, &acc, out_toks.data(), nullptr};
-    CHECK(loom_step_decode_verify(engine, &db, &so) == LOOM_ERR_NOT_FOUND,
-          "decode unknown seq_id must return LOOM_ERR_NOT_FOUND");
 
     LoomUnifiedSeqDesc usd{};
     usd.seq_id = ghost;
@@ -1130,46 +1010,53 @@ void test_r32_transactional_and_input_bounds() {
     usd.sampling = sp;
     LoomUnifiedBatchDesc ub{1, &usd, 2, toks};
     CHECK(loom_step_unified(engine, &ub, &so) == LOOM_ERR_NOT_FOUND,
-          "unified unknown seq_id must return LOOM_ERR_NOT_FOUND");
+          "unified prefill unknown seq_id must return LOOM_ERR_NOT_FOUND");
+
+    usd.num_tokens = 1;
+    usd.is_prefill_chunk = false;
+    LoomUnifiedBatchDesc ub_dec{1, &usd, 1, toks};
+    CHECK(loom_step_unified(engine, &ub_dec, &so) == LOOM_ERR_NOT_FOUND,
+          "unified decode unknown seq_id must return LOOM_ERR_NOT_FOUND");
   }
 
-  /* 2. Strict pos_offset == seq_len contract (no silent pos==0 reset!) + duplicate seq_id + OOB tokens. */
+  /* 2. Strict pos_offset == seq_len contract (no silent pos==0 reset) + duplicate seq_id + OOB tokens. */
   {
     const uint64_t sid = 2001ULL;
     uint32_t matched = 0;
     CHECK(loom_seq_create(engine, sid, nullptr, 0, &matched) == LOOM_OK, "create seq 2001");
     const int32_t toks[4] = {10, 20, 30, 40};
-    const uint32_t cu[2] = {0u, 4u};
-    uint32_t po[1] = {1u};
-    int32_t first_tok = -1;
-    LoomPrefillBatchDesc pb{1, &sid, cu, po, 4, toks, nullptr};
-    CHECK(loom_step_prefill(engine, &pb, &sp, &first_tok) == LOOM_ERR_INVALID_ARG,
-          "prefill pos_offset mismatch (1 != 0) rejected");
-
-    po[0] = 0u;
-    CHECK(loom_step_prefill(engine, &pb, &sp, &first_tok) == LOOM_OK, "prefill pos_offset=0 succeeds");
-    CHECK(loom_step_prefill(engine, &pb, &sp, &first_tok) == LOOM_ERR_INVALID_ARG,
-          "re-prefill at pos_offset=0 must NOT silently reset (4 != 0)");
-
-    /* OOB token IDs rejected across prefill / decode / unified! */
-    const int32_t neg_tok[1] = {-1};
-    const int32_t hi_tok[1] = {static_cast<int32_t>(caps.vocab_size)};
-    const uint32_t cu1[2] = {0u, 1u};
-    const uint32_t po4[1] = {4u};
-    LoomPrefillBatchDesc pb_oob_lo{1, &sid, cu1, po4, 1, neg_tok, nullptr};
-    LoomPrefillBatchDesc pb_oob_hi{1, &sid, cu1, po4, 1, hi_tok, nullptr};
-    CHECK(loom_step_prefill(engine, &pb_oob_lo, &sp, &first_tok) == LOOM_ERR_INVALID_ARG,
-          "negative prompt token ID rejected");
-    CHECK(loom_step_prefill(engine, &pb_oob_hi, &sp, &first_tok) == LOOM_ERR_INVALID_ARG,
-          "prompt token ID >= vocab_size rejected");
-
     uint32_t acc = UINT32_MAX;
     std::vector<int32_t> out_toks(stride, 0);
     LoomStepOutput so{1, &acc, out_toks.data(), nullptr};
-    uint32_t dk0 = 0;
-    LoomDecodeBatchDesc db_oob{1, &sid, hi_tok, &dk0, nullptr, &sp};
-    CHECK(loom_step_decode_verify(engine, &db_oob, &so) == LOOM_ERR_INVALID_ARG,
-          "decode OOB last_token_id rejected");
+
+    LoomUnifiedSeqDesc pusd{};
+    pusd.seq_id = sid;
+    pusd.token_offset = 0;
+    pusd.num_tokens = 4;
+    pusd.pos_offset = 1;
+    pusd.is_prefill_chunk = true;
+    pusd.emit_next_token = true;
+    pusd.sampling = sp;
+    LoomUnifiedBatchDesc pub{1, &pusd, 4, toks};
+    CHECK(loom_step_unified(engine, &pub, &so) == LOOM_ERR_INVALID_ARG,
+          "prefill pos_offset mismatch (1 != 0) rejected");
+
+    pusd.pos_offset = 0;
+    CHECK(loom_step_unified(engine, &pub, &so) == LOOM_OK && acc == 1u, "prefill pos_offset=0 succeeds");
+    CHECK(loom_step_unified(engine, &pub, &so) == LOOM_ERR_INVALID_ARG,
+          "re-prefill at pos_offset=0 must NOT silently reset (4 != 0)");
+
+    /* OOB token IDs rejected across prefill and decode slices. */
+    const int32_t neg_tok[1] = {-1};
+    const int32_t hi_tok[1] = {static_cast<int32_t>(caps.vocab_size)};
+    pusd.num_tokens = 1;
+    pusd.pos_offset = 4;
+    LoomUnifiedBatchDesc pub_lo{1, &pusd, 1, neg_tok};
+    LoomUnifiedBatchDesc pub_hi{1, &pusd, 1, hi_tok};
+    CHECK(loom_step_unified(engine, &pub_lo, &so) == LOOM_ERR_INVALID_ARG,
+          "negative prompt token ID rejected");
+    CHECK(loom_step_unified(engine, &pub_hi, &so) == LOOM_ERR_INVALID_ARG,
+          "prompt token ID >= vocab_size rejected");
 
     LoomUnifiedSeqDesc usd{};
     usd.seq_id = sid;
@@ -1179,6 +1066,9 @@ void test_r32_transactional_and_input_bounds() {
     usd.is_prefill_chunk = false;
     usd.emit_next_token = true;
     usd.sampling = sp;
+    LoomUnifiedBatchDesc ub_oob_hi{1, &usd, 1, hi_tok};
+    CHECK(loom_step_unified(engine, &ub_oob_hi, &so) == LOOM_ERR_INVALID_ARG,
+          "decode OOB last_token_id rejected");
     LoomUnifiedBatchDesc ub_oob{1, &usd, 1, neg_tok};
     CHECK(loom_step_unified(engine, &ub_oob, &so) == LOOM_ERR_INVALID_ARG,
           "unified negative token ID rejected");
@@ -1431,6 +1321,8 @@ void test_r32_transactional_and_input_bounds() {
         ofs << R"({"architectures":["DeepseekV41ForCausalLM"],"dspark_block_size":)" << bad_bs_json << "}";
       }
       LoomEngineConfig dcfg{};
+      dcfg.struct_size = static_cast<uint32_t>(sizeof(LoomEngineConfig));
+      dcfg.set_flags = LOOM_CFG_HAS_CPU_CORES;
       dcfg.hf_model_dir = dir_s.c_str();
       dcfg.dummy_weights = false;
       dcfg.cpu_compute_cores = 2;
@@ -1447,20 +1339,27 @@ void test_r32_transactional_and_input_bounds() {
 }
 
 void test_p1_abi_firewall_versioning_and_single_engine() {
-  /* Complete C/C++ ABI layout static_asserts mirroring legacy v1 ABI offsets + v2 tail extension
-   * and matching server/ffi/src/lib.rs 100%! */
-  static_assert(sizeof(LoomEngineConfig) == 56 && alignof(LoomEngineConfig) == 8, "LoomEngineConfig size/align");
-  static_assert(offsetof(LoomEngineConfig, hf_model_dir) == 0 &&
-                    offsetof(LoomEngineConfig, config_toml_path) == 8 &&
-                    offsetof(LoomEngineConfig, max_layers_override) == 16 &&
-                    offsetof(LoomEngineConfig, dummy_weights) == 20 &&
-                    offsetof(LoomEngineConfig, enable_trace) == 21 &&
-                    offsetof(LoomEngineConfig, cpu_compute_cores) == 24 &&
-                    offsetof(LoomEngineConfig, pinned_budget_bytes) == 32 &&
-                    offsetof(LoomEngineConfig, device_id) == 40 &&
-                    offsetof(LoomEngineConfig, reserved_pad) == 44 &&
-                    offsetof(LoomEngineConfig, struct_size) == 48 &&
-                    offsetof(LoomEngineConfig, reserved_abi_pad) == 52,
+  /* Complete C/C++ ABI v3 layout static_asserts mirroring server/ffi/src/lib.rs. */
+  static_assert(sizeof(LoomConfigOverride) == 16 && alignof(LoomConfigOverride) == 8, "LoomConfigOverride");
+  static_assert(sizeof(LoomEngineConfig) == 96 && alignof(LoomEngineConfig) == 8, "LoomEngineConfig size/align");
+  static_assert(offsetof(LoomEngineConfig, struct_size) == 0 &&
+                    offsetof(LoomEngineConfig, set_flags) == 4 &&
+                    offsetof(LoomEngineConfig, hf_model_dir) == 8 &&
+                    offsetof(LoomEngineConfig, config_toml_path) == 16 &&
+                    offsetof(LoomEngineConfig, dense_quant) == 24 &&
+                    offsetof(LoomEngineConfig, draft_model_dir) == 32 &&
+                    offsetof(LoomEngineConfig, pinned_budget_bytes) == 40 &&
+                    offsetof(LoomEngineConfig, vram_budget_gib) == 48 &&
+                    offsetof(LoomEngineConfig, ram_budget_gib) == 56 &&
+                    offsetof(LoomEngineConfig, device_id) == 64 &&
+                    offsetof(LoomEngineConfig, cpu_compute_cores) == 68 &&
+                    offsetof(LoomEngineConfig, max_layers_override) == 72 &&
+                    offsetof(LoomEngineConfig, dummy_weights) == 76 &&
+                    offsetof(LoomEngineConfig, auto_warmup) == 77 &&
+                    offsetof(LoomEngineConfig, reserved_pad) == 78 &&
+                    offsetof(LoomEngineConfig, overrides) == 80 &&
+                    offsetof(LoomEngineConfig, num_overrides) == 88 &&
+                    offsetof(LoomEngineConfig, reserved_abi_pad) == 92,
                 "LoomEngineConfig offsets");
   static_assert(sizeof(LoomSamplingParams) == 48 && alignof(LoomSamplingParams) == 8, "LoomSamplingParams size/align");
   static_assert(offsetof(LoomSamplingParams, temperature) == 0 && offsetof(LoomSamplingParams, top_p) == 4 &&
@@ -1471,110 +1370,17 @@ void test_p1_abi_firewall_versioning_and_single_engine() {
   static_assert(sizeof(LoomTelemetrySnapshot) == 168 && alignof(LoomTelemetrySnapshot) == 8, "LoomTelemetrySnapshot");
   static_assert(sizeof(LoomTokenLogprob) == 176 && alignof(LoomTokenLogprob) == 4, "LoomTokenLogprob");
 
-  /* Real legacy-header binary compatibility test: exact legacy v1 ABI structs surrounded by 0xAA poison! */
-  struct LegacyLoomEngineConfigV1 {
-    const char* hf_model_dir;
-    const char* config_toml_path;
-    uint32_t max_layers_override;
-    bool dummy_weights;
-    bool enable_trace;
-    uint32_t cpu_compute_cores;
-    uint64_t pinned_budget_bytes;
-    int32_t device_id;
-    uint32_t reserved_pad;
-  };
-  static_assert(sizeof(LegacyLoomEngineConfigV1) == 48 && alignof(LegacyLoomEngineConfigV1) == 8, "V1 config size");
-  static_assert(offsetof(LegacyLoomEngineConfigV1, hf_model_dir) == 0 &&
-                    offsetof(LegacyLoomEngineConfigV1, config_toml_path) == 8 &&
-                    offsetof(LegacyLoomEngineConfigV1, max_layers_override) == 16 &&
-                    offsetof(LegacyLoomEngineConfigV1, dummy_weights) == 20 &&
-                    offsetof(LegacyLoomEngineConfigV1, enable_trace) == 21 &&
-                    offsetof(LegacyLoomEngineConfigV1, cpu_compute_cores) == 24 &&
-                    offsetof(LegacyLoomEngineConfigV1, pinned_budget_bytes) == 32 &&
-                    offsetof(LegacyLoomEngineConfigV1, device_id) == 40 &&
-                    offsetof(LegacyLoomEngineConfigV1, reserved_pad) == 44,
-                "V1 config offsets must match legacy v1 ABI layout verbatim");
-
-  struct LegacyLoomSamplingParamsV1 {
-    float temperature;
-    float top_p;
-    int32_t top_k;
-    uint64_t seed;
-    float min_p;
-    float repetition_penalty;
-    float frequency_penalty;
-    float presence_penalty;
-    uint32_t top_logprobs;
-    uint32_t return_logprobs;
-  };
-  static_assert(sizeof(LegacyLoomSamplingParamsV1) == 48 && alignof(LegacyLoomSamplingParamsV1) == 8, "V1 sp size");
-  static_assert(offsetof(LegacyLoomSamplingParamsV1, temperature) == 0 &&
-                    offsetof(LegacyLoomSamplingParamsV1, top_p) == 4 &&
-                    offsetof(LegacyLoomSamplingParamsV1, top_k) == 8 &&
-                    offsetof(LegacyLoomSamplingParamsV1, seed) == 16 &&
-                    offsetof(LegacyLoomSamplingParamsV1, return_logprobs) == 44,
-                "V1 sampling offsets must match legacy v1 ABI layout verbatim");
-
   struct EnvCleaner {
     ~EnvCleaner() { ::unsetenv("LOOM_TEST_FAULT_INJECT"); }
   } env_cleaner;
   ::unsetenv("LOOM_TEST_FAULT_INJECT");
 
-  /* 0. Dynamic ABI version query + real legacy-v1 binary compatibility with 0xAA stack tail poison! */
-  CHECK(loom_abi_version() == LOOM_ABI_VERSION && loom_abi_version() == 2u,
-        "loom_abi_version() must return LOOM_ABI_VERSION (2)");
+  /* 0. Dynamic ABI version query + loom_last_error() non-NULL contract. */
+  CHECK(loom_abi_version() == LOOM_ABI_VERSION && loom_abi_version() == 3u,
+        "loom_abi_version() must return LOOM_ABI_VERSION (3)");
   CHECK(loom_last_error() != nullptr, "loom_last_error() must never return NULL");
-  {
-    struct PoisonedV1Config {
-      LegacyLoomEngineConfigV1 v1;
-      uint8_t tail_poison[16];
-    } pcfg{};
-    std::memset(pcfg.tail_poison, 0xAA, sizeof(pcfg.tail_poison));
-    pcfg.v1.dummy_weights = true;
-    pcfg.v1.max_layers_override = 3;
-    pcfg.v1.cpu_compute_cores = 2;
-    LoomEngineHandle v1_eng = nullptr;
-    LoomModelCapabilities v1_caps{};
-    /* Passing poisoned 48B v1 struct to v1 loom_engine_init() MUST succeed (never reads tail bytes 48..55)! */
-    CHECK(loom_engine_init(reinterpret_cast<const LoomEngineConfig*>(&pcfg.v1), &v1_eng, &v1_caps) == LOOM_OK,
-          "legacy v1 LoomEngineConfig with 0xAA tail poison must succeed via loom_engine_init()");
-    CHECK(v1_eng != nullptr && v1_caps.num_layers == 3u,
-          "legacy v1 loom_engine_init() must read exact v1 max_layers_override=3");
 
-    /* Also exercise LegacyLoomSamplingParamsV1 with 0xAA tail poison via loom_step_prefill! */
-    uint32_t matched = 0;
-    CHECK(loom_seq_create(v1_eng, 8001ULL, nullptr, 0, &matched) == LOOM_OK, "v1 seq_create");
-    struct PoisonedV1Sampling {
-      LegacyLoomSamplingParamsV1 v1;
-      uint8_t tail_poison[16];
-    } psp{};
-    std::memset(psp.tail_poison, 0xAA, sizeof(psp.tail_poison));
-    psp.v1.temperature = 0.0f;
-    psp.v1.top_p = 1.0f;
-    psp.v1.top_k = 1;
-    psp.v1.repetition_penalty = 1.0f;
-    const uint64_t sid = 8001ULL;
-    const int32_t ptoks[2] = {10, 20};
-    const uint32_t cu[2] = {0u, 2u};
-    const uint32_t po[1] = {0u};
-    int32_t first_tok = -1;
-    LoomPrefillBatchDesc pb{1, &sid, cu, po, 2, ptoks, nullptr};
-    CHECK(loom_step_prefill(v1_eng, &pb, reinterpret_cast<const LoomSamplingParams*>(&psp.v1), &first_tok) == LOOM_OK,
-          "legacy v1 LoomSamplingParams with 0xAA tail poison must succeed via loom_step_prefill()");
-    CHECK(loom_seq_release(v1_eng, sid, false) == LOOM_OK, "v1 seq_release");
-    loom_engine_shutdown(v1_eng);
-
-    /* Passing that exact same poisoned 48B struct (0xAAAAAAAA at offset 48) to strict loom_engine_init_v2()
-     * MUST fail cleanly with LOOM_ERR_INVALID_ARG + struct_size diagnostic! */
-    v1_eng = nullptr;
-    CHECK(loom_engine_init_v2(reinterpret_cast<const LoomEngineConfig*>(&pcfg.v1), &v1_eng, &v1_caps) ==
-              LOOM_ERR_INVALID_ARG,
-          "loom_engine_init_v2 must reject non-matching struct_size (0xAAAAAAAA)");
-    CHECK(v1_eng == nullptr && std::strstr(loom_last_error(), "struct_size") != nullptr,
-          "loom_engine_init_v2 rejection must report struct_size in loom_last_error()");
-  }
-
-  /* 1. Strict loom_engine_init_v2 struct_size & reserved_abi_pad validation + loom_last_error()! */
+  /* 1. Strict loom_engine_init struct_size, reserved padding, set_flags & override validation. */
   LoomEngineHandle eng1 = nullptr;
   LoomModelCapabilities caps1{};
   {
@@ -1583,34 +1389,44 @@ void test_p1_abi_firewall_versioning_and_single_engine() {
     bad_sz.max_layers_override = 2;
     bad_sz.cpu_compute_cores = 2;
 
-    /* struct_size == 0 must be rejected by strict loom_engine_init_v2! */
     bad_sz.struct_size = 0u;
-    CHECK(loom_engine_init_v2(&bad_sz, &eng1, &caps1) == LOOM_ERR_INVALID_ARG,
-          "loom_engine_init_v2 must reject struct_size == 0");
+    CHECK(loom_engine_init(&bad_sz, &eng1, &caps1) == LOOM_ERR_INVALID_ARG,
+          "loom_engine_init must reject struct_size == 0");
     CHECK(eng1 == nullptr && std::strstr(loom_last_error(), "struct_size") != nullptr,
           "loom_last_error() must explain struct_size mismatch for 0");
 
-    /* Truncated v1 size (48) must be rejected by loom_engine_init_v2! */
-    bad_sz.struct_size = 48u;
-    CHECK(loom_engine_init_v2(&bad_sz, &eng1, &caps1) == LOOM_ERR_INVALID_ARG,
-          "loom_engine_init_v2 must reject truncated v1 struct_size == 48");
-
-    /* Oversized unknown struct_size must be rejected by loom_engine_init_v2! */
     bad_sz.struct_size = static_cast<uint32_t>(sizeof(LoomEngineConfig) + 16u);
-    CHECK(loom_engine_init_v2(&bad_sz, &eng1, &caps1) == LOOM_ERR_INVALID_ARG,
+    CHECK(loom_engine_init(&bad_sz, &eng1, &caps1) == LOOM_ERR_INVALID_ARG,
           "oversized LoomEngineConfig.struct_size must return LOOM_ERR_INVALID_ARG");
 
-    /* Non-zero reserved_abi_pad must be rejected by loom_engine_init_v2! */
     bad_sz.struct_size = static_cast<uint32_t>(sizeof(LoomEngineConfig));
+    bad_sz.reserved_pad[1] = 1u;
+    CHECK(loom_engine_init(&bad_sz, &eng1, &caps1) == LOOM_ERR_INVALID_ARG,
+          "non-zero reserved_pad must return LOOM_ERR_INVALID_ARG");
+    bad_sz.reserved_pad[1] = 0u;
     bad_sz.reserved_abi_pad = 1u;
-    CHECK(loom_engine_init_v2(&bad_sz, &eng1, &caps1) == LOOM_ERR_INVALID_ARG,
+    CHECK(loom_engine_init(&bad_sz, &eng1, &caps1) == LOOM_ERR_INVALID_ARG,
           "non-zero reserved_abi_pad must return LOOM_ERR_INVALID_ARG");
     CHECK(std::strstr(loom_last_error(), "reserved_abi_pad") != nullptr,
           "loom_last_error() must explain reserved_abi_pad violation");
+
+    bad_sz.reserved_abi_pad = 0u;
+    bad_sz.set_flags = (1u << 30);
+    CHECK(loom_engine_init(&bad_sz, &eng1, &caps1) == LOOM_ERR_INVALID_ARG,
+          "unknown set_flags bits must return LOOM_ERR_INVALID_ARG");
+
+    bad_sz.set_flags = 0u;
+    LoomConfigOverride bad_ov[1] = {{"unknown_knob_abc", "1"}};
+    bad_sz.overrides = bad_ov;
+    bad_sz.num_overrides = 1u;
+    CHECK(loom_engine_init(&bad_sz, &eng1, &caps1) == LOOM_ERR_INVALID_ARG,
+          "unknown override key must fail fast with LOOM_ERR_INVALID_ARG");
+    CHECK(std::strstr(loom_last_error(), "unknown_knob_abc") != nullptr,
+          "loom_last_error() must name offending override key");
   }
 
   /* 2. Real HF checkpoint path (dummy_weights=false) MUST reject synthetic aliases "mock" & "dummy"
-   *    in BOTH model_type and architectures with LOOM_ERR_UNSUPPORTED_MODEL (-6) before pool init! */
+   *    in BOTH model_type and architectures with LOOM_ERR_UNSUPPORTED_MODEL (-6) before pool init. */
   {
     const std::filesystem::path tmp_mdir =
         std::filesystem::temp_directory_path() / "loom_test_p1_synthetic_alias";
@@ -1632,12 +1448,13 @@ void test_p1_abi_firewall_versioning_and_single_engine() {
       }
       LoomEngineConfig real_cfg{};
       real_cfg.struct_size = static_cast<uint32_t>(sizeof(LoomEngineConfig));
+      real_cfg.set_flags = LOOM_CFG_HAS_CPU_CORES;
       real_cfg.dummy_weights = false;
       real_cfg.hf_model_dir = dir_s.c_str();
       real_cfg.cpu_compute_cores = 2;
       LoomEngineHandle real_eng = nullptr;
       LoomModelCapabilities real_caps{};
-      CHECK(loom_engine_init_v2(&real_cfg, &real_eng, &real_caps) == LOOM_ERR_UNSUPPORTED_MODEL,
+      CHECK(loom_engine_init(&real_cfg, &real_eng, &real_caps) == LOOM_ERR_UNSUPPORTED_MODEL,
             "real HF path must reject synthetic mock/dummy aliases with LOOM_ERR_UNSUPPORTED_MODEL (-6)");
       CHECK(real_eng == nullptr, "rejected synthetic alias must not leak engine handle");
       CHECK(loom_last_error() != nullptr && loom_last_error()[0] != '\0',
@@ -1646,29 +1463,27 @@ void test_p1_abi_firewall_versioning_and_single_engine() {
     std::filesystem::remove_all(tmp_mdir, ec);
   }
 
-  /* 3. Valid loom_engine_init_v2 succeeds and clears loom_last_error() to ""! */
+  /* 3. Valid loom_engine_init succeeds and clears loom_last_error() to "". */
   LoomEngineConfig cfg{};
   cfg.struct_size = static_cast<uint32_t>(sizeof(LoomEngineConfig));
+  cfg.set_flags = LOOM_CFG_HAS_MAX_LAYERS | LOOM_CFG_HAS_CPU_CORES;
   cfg.dummy_weights = true;
   cfg.max_layers_override = 2;
   cfg.cpu_compute_cores = 2;
-  CHECK(loom_engine_init_v2(&cfg, &eng1, &caps1) == LOOM_OK, "valid loom_engine_init_v2 must succeed");
+  CHECK(loom_engine_init(&cfg, &eng1, &caps1) == LOOM_OK, "valid loom_engine_init must succeed");
   CHECK(loom_last_error() != nullptr && loom_last_error()[0] == '\0',
         "LOOM_OK must clear loom_last_error() to empty string");
 
-  /* 4. Single-engine-per-process guard: concurrent second init (v1 OR v2) MUST fail with LOOM_ERR_CAPACITY! */
+  /* 4. Single-engine-per-process guard: concurrent second init MUST fail with LOOM_ERR_CAPACITY. */
   {
     LoomEngineHandle eng2 = nullptr;
     LoomModelCapabilities caps2{};
-    CHECK(loom_engine_init_v2(&cfg, &eng2, &caps2) == LOOM_ERR_CAPACITY,
-          "concurrent second loom_engine_init_v2 must be rejected with LOOM_ERR_CAPACITY");
+    CHECK(loom_engine_init(&cfg, &eng2, &caps2) == LOOM_ERR_CAPACITY,
+          "concurrent second loom_engine_init must be rejected with LOOM_ERR_CAPACITY");
     CHECK(eng2 == nullptr, "rejected second init must leave out_handle NULL");
     const char* err = loom_last_error();
     CHECK(err != nullptr && std::strstr(err, "single-engine") != nullptr,
           "loom_last_error() must explain single-engine-per-process contract");
-
-    CHECK(loom_engine_init(&cfg, &eng2, &caps2) == LOOM_ERR_CAPACITY,
-          "concurrent second v1 loom_engine_init must also be rejected with LOOM_ERR_CAPACITY");
   }
 
   /* 5. Real C++ exception firewall across extern "C" boundary (std::bad_alloc, std::exception, unknown)! */
@@ -1905,19 +1720,26 @@ void test_p1_abi_firewall_versioning_and_single_engine() {
     CHECK(loom_seq_create(eng1, sub_sid, phashes.data(), 1u, &m0) == LOOM_OK && m0 == 0u,
           "create sub_sid");
 
-    const uint32_t cu[2] = {0u, static_cast<uint32_t>(pblock.size())};
-    const uint32_t po = 0u;
-    LoomPrefillBatchDesc pdesc{1, &sub_sid, cu, &po, static_cast<uint32_t>(pblock.size()), pblock.data(), nullptr};
-    LoomSamplingParams sp = make_neutral_sp();
-    int32_t first_tok = -1;
+    LoomUnifiedSeqDesc pseq{};
+    pseq.seq_id = sub_sid;
+    pseq.token_offset = 0;
+    pseq.num_tokens = static_cast<uint32_t>(pblock.size());
+    pseq.pos_offset = 0;
+    pseq.is_prefill_chunk = true;
+    pseq.emit_next_token = true;
+    pseq.sampling = make_neutral_sp();
+    LoomUnifiedBatchDesc pdesc{1, &pseq, static_cast<uint32_t>(pblock.size()), pblock.data()};
+    uint32_t sub_acc = UINT32_MAX;
+    std::vector<int32_t> sub_out(stride, 0);
+    LoomStepOutput sub_so{1, &sub_acc, sub_out.data(), nullptr};
 
     ::setenv("LOOM_TEST_FAULT_INJECT",
              (sub_mode == 0) ? "prefill_second_subchunk_fail" : "prefill_second_subchunk_throw_bad_alloc", 1);
-    CHECK(loom_step_prefill(eng1, &pdesc, &sp, &first_tok) == LOOM_ERR_SEQ_CORRUPT,
+    CHECK(loom_step_unified(eng1, &pdesc, &sub_so) == LOOM_ERR_SEQ_CORRUPT,
           "failure entering 2nd prefill sub-chunk after 1st mutated MUST return LOOM_ERR_SEQ_CORRUPT");
     ::unsetenv("LOOM_TEST_FAULT_INJECT");
 
-    CHECK(loom_step_prefill(eng1, &pdesc, &sp, &first_tok) == LOOM_ERR_SEQ_CORRUPT,
+    CHECK(loom_step_unified(eng1, &pdesc, &sub_so) == LOOM_ERR_SEQ_CORRUPT,
           "retrying sequence poisoned on 2nd prefill sub-chunk MUST immediately return LOOM_ERR_SEQ_CORRUPT");
     CHECK(loom_seq_release(eng1, sub_sid, true) == LOOM_OK, "release poisoned sub_sid");
 
@@ -2021,8 +1843,8 @@ void test_p1_abi_firewall_versioning_and_single_engine() {
 
   LoomEngineHandle eng_reinit = nullptr;
   LoomModelCapabilities caps_reinit{};
-  CHECK(loom_engine_init_v2(&cfg, &eng_reinit, &caps_reinit) == LOOM_OK,
-        "re-init via loom_engine_init_v2 after loom_engine_shutdown must succeed cleanly");
+  CHECK(loom_engine_init(&cfg, &eng_reinit, &caps_reinit) == LOOM_OK,
+        "re-init via loom_engine_init after loom_engine_shutdown must succeed cleanly");
   CHECK(loom_last_error()[0] == '\0', "re-init LOOM_OK clears loom_last_error()");
   loom_engine_shutdown(eng_reinit);
 

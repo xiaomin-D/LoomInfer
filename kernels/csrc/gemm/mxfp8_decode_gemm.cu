@@ -799,7 +799,7 @@ void release_mxfp8_decode_gemm_scratch() {
 extern "C" {
 
 int32_t loom_cuda_has_sm120_mxfp8(void) {
-  if (!loom::kernels::kernel_env_enabled_unless_zero("LOOM_SM120_MXFP8_DECODE")) {
+  if (!loom::kernels::kernel_knob_bool(loom::kernels::KernelKnob::kSm120Mxfp8Decode)) {
     return 0;
   }
   int dev = 0;

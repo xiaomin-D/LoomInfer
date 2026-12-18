@@ -466,8 +466,7 @@ constexpr int32_t kIhcSplitChunks = 16;
 __device__ float g_ihc_split_partials[kIhcSplitMaxTokens * kIhcSplitChunks * 9];
 
 inline bool ihc_split16_enabled() {
-  static const bool cached = loom::kernels::kernel_env_enabled_unless_zero("LOOM_IHC_SPLIT");
-  return cached;
+  return loom::kernels::kernel_knob_bool(loom::kernels::KernelKnob::kIhcSplit);
 }
 
 __launch_bounds__(256, 4)

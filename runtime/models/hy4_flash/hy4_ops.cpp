@@ -358,7 +358,7 @@ LoomStatus Hy4FlashModel::ensure_seq_kv(SeqState& seq, int32_t needed_len, int32
     return LOOM_OK;
   }
 
-  /* 2b. Legacy BF16 SWA GPU KV buffers (LOOM_KV_LOWBIT=0). */
+  /* 2b. BF16 SWA GPU KV buffers (when low-bit MXFP8 KV is disabled via overrides). */
   if (seq.swa_kv_cap >= needed_len && seq.swa_kv_c.size() == active_num_layers_) return LOOM_OK;
   const int32_t new_cap = (needed_len <= 2048)
                               ? std::max<int32_t>(needed_len, std::max<int32_t>(512, seq.swa_kv_cap * 2))

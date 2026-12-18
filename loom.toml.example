@@ -11,7 +11,7 @@ device_id = 0               # GPU device index (0 = primary GPU)
 cpu_compute_cores = 0       # 0 = auto-detect optimal physical cores for CPU MoE SpinPool
 pinned_budget_gib = 0       # 0 = ShuttlePaging auto-calibrated L2 pinned RAM budget
 max_layers = 0              # 0 = load full model (non-zero truncates layers for debugging)
-enable_trace = false        # Enable detailed step-level timing trace
+cuda_graph = true           # Enable CUDA Graph capture/replay on discrete GPUs
 # prefix_cache_gib = 4.0    # Optional override for Radix prefix KV cache reserve (GiB)
 
 [shuttle]

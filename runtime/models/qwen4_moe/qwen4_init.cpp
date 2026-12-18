@@ -2296,8 +2296,10 @@ LoomStatus Qwen4FlashModel::load(const LoomEngineConfig& cfg) {
   const uint64_t t0_ns = pal::monotonic_ns();
   const auto tc = runtime::current_tuning_config();
   unified_memory_ = (loom_device_is_unified_memory() != 0);
-  cuda_graph_enabled_ = tc.qwen4_cuda_graph.value_or(
-      !unified_memory_ && loom_device_backend_kind() == LOOM_DEVICE_BACKEND_CUDA);
+  cuda_graph_enabled_ =
+      tc.cuda_graph &&
+      tc.qwen4_cuda_graph.value_or(!unified_memory_ &&
+                                   loom_device_backend_kind() == LOOM_DEVICE_BACKEND_CUDA);
   profile_stages_ = tc.qwen4_profile;
 
   LoomStatus st = parse_config(cfg.hf_model_dir);
@@ -2324,26 +2326,25 @@ LoomStatus Qwen4FlashModel::load(const LoomEngineConfig& cfg) {
     }
   }
 
-  /* Parse Dense Backbone & lm_head precision mode:
-   *   LOOM_QWEN4_DENSE_QUANT=bf16 (default, strictly matches official native checkpoint weights for BOTH NVFP4 & FP8 MoE!)
-   *   LOOM_QWEN4_DENSE_QUANT=fp8  (opt-in Group-32 FP8 dense+lm_head via --quant fp8)
-   *   LOOM_QWEN4_LMHEAD_QUANT=bf16 | fp8 (defaults to match dense_quant_).
-   * Lossy load-time 4-bit dense/lm_head re-quantization is intentionally unsupported. */
+  /* Dense & lm_head precision policy (BF16 default; opt-in Group-32 FP8 via --quant fp8
+   * or LOOM_QWEN4_DENSE_QUANT=fp8; lm_head defaults to dense_quant_ unless overridden via
+   * LOOM_OVERRIDES=qwen4_lmhead_quant=bf16|fp8). Lossy 4-bit dense/lm_head quantization
+   * is intentionally unsupported. */
   dense_quant_ = Qwen4DenseQuant::kBF16;
-  if (!tc.qwen4_dense_quant.empty()) {
+  if (!tc.qwen4_dense_quant.empty() && tc.qwen4_dense_quant != "auto") {
     if (!parse_dense_quant_str(tc.qwen4_dense_quant.c_str(), &dense_quant_)) {
       std::fprintf(stderr,
-                   "[Loom][Qwen4] WARNING: Unsupported LOOM_QWEN4_DENSE_QUANT='%s' (supported: bf16, fp8); using bf16\n",
+                   "[Loom][Qwen4] WARNING: Unsupported dense quant '%s' (supported: bf16, fp8); using bf16\n",
                    tc.qwen4_dense_quant.c_str());
       dense_quant_ = Qwen4DenseQuant::kBF16;
     }
   }
   lm_head_quant_ = dense_quant_;
-  if (!tc.qwen4_lmhead_quant.empty()) {
+  if (!tc.qwen4_lmhead_quant.empty() && tc.qwen4_lmhead_quant != "auto") {
     Qwen4DenseQuant parsed_lm = lm_head_quant_;
     if (!parse_dense_quant_str(tc.qwen4_lmhead_quant.c_str(), &parsed_lm)) {
       std::fprintf(stderr,
-                   "[Loom][Qwen4] WARNING: Unsupported LOOM_QWEN4_LMHEAD_QUANT='%s' (supported: bf16, fp8); keeping %s\n",
+                   "[Loom][Qwen4] WARNING: Unsupported qwen4_lmhead_quant='%s' (supported: auto, bf16, fp8); keeping %s\n",
                    tc.qwen4_lmhead_quant.c_str(), qwen4_dense_quant_name(lm_head_quant_));
     } else {
       lm_head_quant_ = parsed_lm;
@@ -2421,7 +2422,6 @@ LoomStatus Qwen4FlashModel::load(const LoomEngineConfig& cfg) {
   const uint64_t est_layers_dense = static_cast<uint64_t>(active_num_layers_) * (per_layer_dense_mib * 1024ULL * 1024ULL);
   const bool mtp_enabled_est =
       (cfg_.mtp_num_hidden_layers > 0) &&
-      !tc.qwen4_disable_mtp &&
       tc.qwen4_mtp;
   const bool mtp_force_bf16_lm =
       tc.qwen4_mtp_bf16_lmhead ||
@@ -2434,9 +2434,7 @@ LoomStatus Qwen4FlashModel::load(const LoomEngineConfig& cfg) {
   if (mtp_shares_target_lm && mtp_mib > 275ULL) mtp_mib -= 275ULL;
   const uint64_t est_mtp_bytes = mtp_enabled_est ? (mtp_mib * 1024ULL * 1024ULL) : 0ULL;
 
-  const bool dflash2_enabled_est =
-      !tc.disable_dflash2 &&
-      !tc.qwen4_disable_dflash2;
+  const bool dflash2_enabled_est = tc.qwen4_dflash2;
   const uint64_t dflash2_mib = (dense_quant_ == Qwen4DenseQuant::kFP8) ? 320ULL : 520ULL;
   const uint64_t est_dflash2_bytes = dflash2_enabled_est ? (dflash2_mib * 1024ULL * 1024ULL) : 0ULL;
   est_post_expert_vram_bytes_ = std::max<uint64_t>(

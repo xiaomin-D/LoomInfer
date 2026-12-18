@@ -4,17 +4,36 @@
 #include <cctype>
 #include <cerrno>
 #include <climits>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 
 /*
- * Centralized kernel-side environment lookup helper (standalone within kernels/;
- * zero dependency on runtime/).
- *
- * All kernel ablation/override knobs route through this single `std::getenv` call site
- * so kernels/ remains 100% standalone while keeping process environment access centralized.
+ * Kernel configuration lookup helper (standalone within kernels/; zero dependency on runtime/).
+ * Prefers O(1) enum-indexed engine-pushed LoomKernelConfig (via loom_device_set_kernel_config),
+ * falling back to strict environment parsing only in standalone kernel unit tests.
  */
 namespace loom::kernels {
+
+enum class KernelKnob : uint32_t {
+  kDsv41StrictTc = 0,
+  kBf16TcDecode = 1,
+  kBf16TcGsk = 2,
+  kBf16TcLmhead = 3,
+  kIhcSplit = 4,
+  kQwen4Fp8MoeTc = 5,
+  kQwen4MoeW4A4 = 6,
+  kSm120Fp4TcDecode = 7,
+  kSm120Fp8PrefillTc = 8,
+  kSm120Mxfp8Decode = 9,
+  kCount = 10,
+};
+
+int kernel_knob_int(KernelKnob knob) noexcept;
+
+inline bool kernel_knob_bool(KernelKnob knob) noexcept {
+  return kernel_knob_int(knob) != 0;
+}
 
 inline const char* kernel_env_raw(const char* name) {
   if (!name || name[0] == '\0') return nullptr;
@@ -35,30 +54,29 @@ inline bool kernel_env_try_int(const char* v, int& out) {
   return true;
 }
 
-/* Enabled by default; disabled only when explicitly set to "0". */
-inline bool kernel_env_enabled_unless_zero(const char* name) {
-  const char* v = kernel_env_raw(name);
-  return !(v && std::strcmp(v, "0") == 0);
-}
-
-/* Disabled by default; enabled only when explicitly set to "1". */
-inline bool kernel_env_enabled_if_one(const char* name) {
-  const char* v = kernel_env_raw(name);
-  return (v && std::strcmp(v, "1") == 0);
-}
-
-/* Boolean knob parsed via strict integer != 0 with explicit default when unset, empty, or malformed. */
-inline bool kernel_env_nonzero(const char* name, bool default_val) {
-  const char* v = kernel_env_raw(name);
-  int parsed = 0;
-  return kernel_env_try_int(v, parsed) ? (parsed != 0) : default_val;
-}
-
-/* Integer knob parsed strictly with explicit default when unset, empty, or malformed. */
-inline int kernel_env_int(const char* name, int default_val) {
-  const char* v = kernel_env_raw(name);
-  int parsed = 0;
-  return kernel_env_try_int(v, parsed) ? parsed : default_val;
+inline bool kernel_env_try_bool(const char* v, bool& out) {
+  if (!v) return false;
+  while (*v && std::isspace(static_cast<unsigned char>(*v))) ++v;
+  const char* end = v + std::strlen(v);
+  while (end > v && std::isspace(static_cast<unsigned char>(end[-1]))) --end;
+  const size_t n = static_cast<size_t>(end - v);
+  if (n == 0 || n >= 16) return false;
+  char lower[16];
+  for (size_t i = 0; i < n; ++i) {
+    lower[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(v[i])));
+  }
+  lower[n] = '\0';
+  if (std::strcmp(lower, "1") == 0 || std::strcmp(lower, "true") == 0 ||
+      std::strcmp(lower, "yes") == 0 || std::strcmp(lower, "on") == 0) {
+    out = true;
+    return true;
+  }
+  if (std::strcmp(lower, "0") == 0 || std::strcmp(lower, "false") == 0 ||
+      std::strcmp(lower, "no") == 0 || std::strcmp(lower, "off") == 0) {
+    out = false;
+    return true;
+  }
+  return false;
 }
 
 }  // namespace loom::kernels

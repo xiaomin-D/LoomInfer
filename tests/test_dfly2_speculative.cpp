@@ -1040,6 +1040,8 @@ void test_greedy_verify_and_c_api() {
 
   /* C API dummy-weights check: caps.max_draft_k == 5 and draft_k=5 == draft_k=0 */
   LoomEngineConfig cfg{};
+  cfg.struct_size = static_cast<uint32_t>(sizeof(LoomEngineConfig));
+  cfg.set_flags = LOOM_CFG_HAS_MAX_LAYERS | LOOM_CFG_HAS_CPU_CORES;
   cfg.dummy_weights = true;
   cfg.max_layers_override = 2;
   cfg.cpu_compute_cores = 2;
@@ -1053,26 +1055,33 @@ void test_greedy_verify_and_c_api() {
     uint32_t matched = 0;
     EXPECT_EQ(loom_seq_create(eng, sid, nullptr, 0, &matched), LOOM_OK);
     const int32_t ptoks[3] = {1, 2, 3};
-    const uint32_t cu[2] = {0, 3};
-    const uint32_t off[1] = {0};
-    LoomPrefillBatchDesc pb{};
-    pb.num_seqs = 1; pb.seq_ids = &sid; pb.cu_seqlens = cu; pb.pos_offsets = off;
-    pb.total_tokens = 3; pb.token_ids = ptoks;
     LoomSamplingParams sp{};
-    int32_t first = -1;
-    EXPECT_EQ(loom_step_prefill(eng, &pb, &sp, &first), LOOM_OK);
-
-    std::vector<int32_t> out = {first};
+    sp.top_p = 1.0f;
+    sp.top_k = 1;
+    sp.repetition_penalty = 1.0f;
     std::vector<int32_t> buf(caps.max_draft_k + 1, 0);
-    int32_t cur = first;
+    uint32_t acc = 0;
+    LoomStepOutput so{};
+    so.num_seqs = 1; so.accepted_counts = &acc; so.accepted_tokens = buf.data();
+    LoomUnifiedSeqDesc pseq{};
+    pseq.seq_id = sid; pseq.token_offset = 0; pseq.num_tokens = 3; pseq.pos_offset = 0;
+    pseq.draft_k = 0; pseq.is_prefill_chunk = true; pseq.emit_next_token = true; pseq.sampling = sp;
+    LoomUnifiedBatchDesc pb{1, &pseq, 3, ptoks};
+    EXPECT_EQ(loom_step_unified(eng, &pb, &so), LOOM_OK);
+    EXPECT_EQ(acc, 1u);
+
+    std::vector<int32_t> out = {buf[0]};
+    int32_t cur = buf[0];
+    uint32_t cur_pos = 3u;
     while (out.size() < total) {
-      LoomDecodeBatchDesc db{};
-      db.num_seqs = 1; db.seq_ids = &sid; db.last_token_ids = &cur; db.draft_k = &dk; db.sampling = &sp;
-      uint32_t acc = 0;
-      LoomStepOutput so{};
-      so.num_seqs = 1; so.accepted_counts = &acc; so.accepted_tokens = buf.data();
-      EXPECT_EQ(loom_step_decode_verify(eng, &db, &so), LOOM_OK);
+      LoomUnifiedSeqDesc dseq{};
+      dseq.seq_id = sid; dseq.token_offset = 0; dseq.num_tokens = 1; dseq.pos_offset = cur_pos;
+      dseq.draft_k = dk; dseq.is_prefill_chunk = false; dseq.emit_next_token = true; dseq.sampling = sp;
+      LoomUnifiedBatchDesc db{1, &dseq, 1, &cur};
+      acc = 0;
+      EXPECT_EQ(loom_step_unified(eng, &db, &so), LOOM_OK);
       for (uint32_t j = 0; j < acc && out.size() < total; ++j) out.push_back(buf[j]);
+      cur_pos += acc;
       cur = buf[acc - 1];
     }
     EXPECT_EQ(loom_seq_release(eng, sid, false), LOOM_OK);

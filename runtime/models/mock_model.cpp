@@ -356,8 +356,12 @@ class MockModel final : public ILoomModel {
         }
       }
       const bool partial_post_bad_alloc = (fi && std::strcmp(fi, "post_mutation_partial_throw_bad_alloc") == 0);
+      const bool inject_subchunk2_fail = (fi && std::strcmp(fi, "prefill_second_subchunk_fail") == 0);
+      const bool inject_subchunk2_oom = (fi && std::strcmp(fi, "prefill_second_subchunk_throw_bad_alloc") == 0);
 #else
       const bool partial_post_bad_alloc = false;
+      const bool inject_subchunk2_fail = false;
+      const bool inject_subchunk2_oom = false;
 #endif
 
       for (uint32_t i = 0; i < B; ++i) {
@@ -370,10 +374,26 @@ class MockModel final : public ILoomModel {
         const bool need_lp = (out_tokens->token_logprobs != nullptr) && sampling::want_logprobs(sd.sampling);
         if (sd.is_prefill_chunk) {
           if (sd.num_tokens > 0) {
-            seq.token_history.insert(seq.token_history.end(),
-                                     batch.token_ids + sd.token_offset,
-                                     batch.token_ids + sd.token_offset + sd.num_tokens);
-            seq.kv_len = static_cast<int32_t>(sd.pos_offset + sd.num_tokens);
+            const uint32_t sub =
+                ((inject_subchunk2_fail || inject_subchunk2_oom) && sd.num_tokens >= 2u) ? (sd.num_tokens / 2u)
+                                                                                         : sd.num_tokens;
+            for (uint32_t off = 0; off < sd.num_tokens;) {
+              const uint32_t n = std::min(sub, sd.num_tokens - off);
+              if (off > 0u) {
+                if (inject_subchunk2_fail) {
+                  seq.corrupt = true;
+                  return LOOM_ERR_SEQ_CORRUPT;
+                }
+                if (inject_subchunk2_oom) throw std::bad_alloc();
+              }
+              mutated = true;
+              seq.token_history.insert(seq.token_history.end(),
+                                       batch.token_ids + sd.token_offset + off,
+                                       batch.token_ids + sd.token_offset + off + n);
+              seq.kv_len = static_cast<int32_t>(sd.pos_offset + off + n);
+              off += n;
+            }
+            mutated = false;
           }
           if (sd.emit_next_token) {
             const int32_t tok = pick_token(sd.seq_id, 42);

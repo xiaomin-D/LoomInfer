@@ -1,5 +1,6 @@
 #include "runtime/loom_config.hpp"
 #include "runtime/env_util.hpp"
+#include "runtime/tuning_config.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -210,6 +211,10 @@ bool valid_key_ident(const std::string& s) {
   return true;
 }
 
+bool is_known_section(const std::string& s) {
+  return s == "engine" || s == "shuttle" || s == "qwen4" || s == "dsv41" || s == "hy4" || s == "overrides";
+}
+
 }  // namespace
 
 bool LoomTomlConfig::parse_string(const std::string& toml_text, LoomTomlConfig& out, std::string& err) {
@@ -219,29 +224,11 @@ bool LoomTomlConfig::parse_string(const std::string& toml_text, LoomTomlConfig& 
   std::string section;
   int lineno = 0;
   std::unordered_set<std::string> seen_qks;
-  std::unordered_map<std::string, std::string> target_owner;
-
-  auto claim_target = [&](const std::string& qk, const std::string& target_id) -> bool {
-    auto it = target_owner.find(target_id);
-    if (it != target_owner.end()) {
-      err = "line " + std::to_string(lineno) + ": conflicting alias key '" + qk +
-            "' (already set via '" + it->second + "')";
-      std::fprintf(stderr, "[Loom][Config] Error: %s\n", err.c_str());
-      return false;
-    }
-    target_owner[target_id] = qk;
-    return true;
-  };
 
   auto record_env = [&](const std::string& qk, const std::string& env_name, const std::string& val,
-                        const char* display = nullptr,
-                        std::vector<std::string> override_envs = {}) -> bool {
-    if (!claim_target(qk, "env:" + env_name)) return false;
+                        const char* display = nullptr) -> bool {
     out.env_defaults[env_name] = val;
-    if (override_envs.empty()) {
-      override_envs.push_back(env_name);
-    }
-    out.entries.push_back({qk, display ? display : val, env_name, std::move(override_envs)});
+    out.entries.push_back({qk, display ? display : val, env_name});
     return true;
   };
 
@@ -261,7 +248,17 @@ bool LoomTomlConfig::parse_string(const std::string& toml_text, LoomTomlConfig& 
         err = "line " + std::to_string(lineno) + ": invalid section name '" + section + "'";
         return false;
       }
+      if (!is_known_section(section)) {
+        err = "line " + std::to_string(lineno) + ": unknown section '[" + section +
+              "]' (expected engine, shuttle, qwen4, dsv41, hy4, or overrides)";
+        return false;
+      }
       continue;
+    }
+
+    if (section.empty()) {
+      err = "line " + std::to_string(lineno) + ": key outside section header";
+      return false;
     }
 
     const size_t eq = body.find('=');
@@ -282,12 +279,18 @@ bool LoomTomlConfig::parse_string(const std::string& toml_text, LoomTomlConfig& 
       return false;
     }
 
-    const std::string qk = section.empty() ? key : (section + "." + key);
+    std::string qk_key = key;
+    if (section == "overrides") {
+      for (char& ch : qk_key) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      }
+    }
+    const std::string qk = section + "." + qk_key;
     if (!seen_qks.insert(qk).second) {
       err = "line " + std::to_string(lineno) + ": duplicate key '" + qk + "'";
-      std::fprintf(stderr, "[Loom][Config] Error: %s\n", err.c_str());
       return false;
     }
+
     auto expect_bool = [&](bool& dst) -> bool {
       if (v.kind != TomlKind::kBool) {
         err = "line " + std::to_string(lineno) + ": '" + qk + "' expects a boolean (true/false)";
@@ -335,66 +338,68 @@ bool LoomTomlConfig::parse_string(const std::string& toml_text, LoomTomlConfig& 
         int64_t d = 0;
         if (!expect_int(d, 0, 1024)) return false;
         out.device_id = static_cast<int32_t>(d);
-        if (!record_env(qk, "LOOM_CUDA_DEVICE", std::to_string(d))) return false;
-      } else if (key == "cpu_compute_cores" || key == "cpu_cores") {
+        record_env(qk, "LOOM_CUDA_DEVICE", std::to_string(d));
+      } else if (key == "cpu_compute_cores") {
         int64_t c = 0;
         if (!expect_int(c, 0, 1024)) return false;
-        if (!claim_target(qk, "engine.cpu_compute_cores")) return false;
         out.cpu_compute_cores = static_cast<uint32_t>(c);
-        out.entries.push_back({qk, std::to_string(c), "", {}});
+        out.entries.push_back({qk, std::to_string(c), ""});
       } else if (key == "pinned_budget_gib") {
         double g = 0.0;
         if (!expect_num(g, 0.0, false, kMaxSafeGib)) return false;
         out.pinned_budget_bytes = static_cast<uint64_t>(g * 1024.0 * 1024.0 * 1024.0);
-        out.entries.push_back({qk, v.str_val + " GiB", "", {}});
-      } else if (key == "max_layers" || key == "max_layers_override") {
+        out.entries.push_back({qk, v.str_val + " GiB", ""});
+      } else if (key == "max_layers") {
         int64_t l = 0;
         if (!expect_int(l, 0, 1024)) return false;
-        if (!claim_target(qk, "engine.max_layers")) return false;
         out.max_layers = static_cast<uint32_t>(l);
-        out.entries.push_back({qk, std::to_string(l), "", {}});
-      } else if (key == "enable_trace") {
-        bool b = false;
-        if (!expect_bool(b)) return false;
-        out.enable_trace = b;
-        out.entries.push_back({qk, b ? "true" : "false", "", {}});
+        out.entries.push_back({qk, std::to_string(l), ""});
       } else if (key == "prefix_cache_gib") {
         double g = 0.0;
         if (!expect_num(g, 0.0, false, kMaxSafeGib)) return false;
-        if (!record_env(qk, "LOOM_PREFIX_CACHE_GIB", v.str_val)) return false;
+        record_env(qk, "LOOM_PREFIX_CACHE_GIB", v.str_val);
+      } else if (key == "cuda_graph") {
+        bool b = true;
+        if (!expect_bool(b)) return false;
+        record_env(qk, "LOOM_CUDA_GRAPH", b ? "1" : "0", b ? "true" : "false");
+      } else if (key == "enable_trace") {
+        bool b = false;
+        if (!expect_bool(b)) return false;
+        std::fprintf(stderr,
+                     "[Loom][Config] DEPRECATED: 'engine.enable_trace' is deprecated and ignored; "
+                     "remove it from loom.toml.\n");
       } else {
-        std::fprintf(stderr, "[Loom][Config] Warning: ignoring unknown key [%s].%s\n",
-                     section.c_str(), key.c_str());
+        err = "line " + std::to_string(lineno) + ": unknown key '" + qk + "'";
+        return false;
       }
     } else if (section == "shuttle") {
       if (key == "vram_budget_gib") {
         double g = 0.0;
         if (!expect_num(g, 0.0, true, kMaxSafeGib)) return false;
-        if (!record_env(qk, "LOOM_VRAM_BUDGET_GIB", v.str_val)) return false;
+        record_env(qk, "LOOM_VRAM_BUDGET_GIB", v.str_val);
       } else if (key == "ram_budget_gib") {
         double g = 0.0;
         if (!expect_num(g, 0.0, true, kMaxSafeGib)) return false;
-        if (!record_env(qk, "LOOM_RAM_BUDGET_GIB", v.str_val)) return false;
+        record_env(qk, "LOOM_RAM_BUDGET_GIB", v.str_val);
       } else if (key == "l3_cache_dir") {
         std::string s;
         if (!expect_str(s)) return false;
-        if (!record_env(qk, "LOOM_L3_CACHE_DIR", s)) return false;
-      } else if (key == "hotset_profile_path" || key == "profile_path") {
+        record_env(qk, "LOOM_L3_CACHE_DIR", s);
+      } else if (key == "hotset_profile_path") {
         std::string s;
         if (!expect_str(s)) return false;
-        if (!record_env(qk, "LOOM_SHUTTLE_PROFILE", s, nullptr,
-                        {"LOOM_SHUTTLE_HOTSET_PROFILE", "LOOM_SHUTTLE_PROFILE"})) return false;
+        record_env(qk, "LOOM_SHUTTLE_HOTSET_PROFILE", s);
       } else if (key == "lazy_exclusive") {
         bool b = false;
         if (!expect_bool(b)) return false;
-        if (!record_env(qk, "LOOM_SHUTTLE_LAZY_EXCLUSIVE", b ? "1" : "0")) return false;
+        record_env(qk, "LOOM_SHUTTLE_LAZY_EXCLUSIVE", b ? "1" : "0", b ? "true" : "false");
       } else if (key == "auto_warmup") {
         bool b = true;
         if (!expect_bool(b)) return false;
-        if (!record_env(qk, "LOOM_AUTO_WARMUP", b ? "1" : "0")) return false;
+        record_env(qk, "LOOM_AUTO_WARMUP", b ? "1" : "0", b ? "true" : "false");
       } else {
-        std::fprintf(stderr, "[Loom][Config] Warning: ignoring unknown key [%s].%s\n",
-                     section.c_str(), key.c_str());
+        err = "line " + std::to_string(lineno) + ": unknown key '" + qk + "'";
+        return false;
       }
     } else if (section == "qwen4") {
       if (key == "dense_quant") {
@@ -405,125 +410,116 @@ bool LoomTomlConfig::parse_string(const std::string& toml_text, LoomTomlConfig& 
           err = "line " + std::to_string(lineno) + ": qwen4.dense_quant must be 'bf16' or 'fp8'";
           return false;
         }
-        if (!record_env(qk, "LOOM_QWEN4_DENSE_QUANT", s)) return false;
+        record_env(qk, "LOOM_QWEN4_DENSE_QUANT", s);
       } else if (key == "dflash2_dir") {
         std::string s;
         if (!expect_str(s)) return false;
-        if (!record_env(qk, "LOOM_DFLASH2_DIR", s)) return false;
+        record_env(qk, "LOOM_DFLASH2_DIR", s);
       } else if (key == "dflash2") {
         bool b = true;
         if (!expect_bool(b)) return false;
-        if (!record_env(qk, "LOOM_DISABLE_DFLASH2", b ? "0" : "1", b ? "true" : "false",
-                        {"LOOM_QWEN4_DFLASH2", "LOOM_DISABLE_DFLASH2", "LOOM_QWEN4_DISABLE_DFLASH2"})) {
-          return false;
-        }
-      } else if (key == "disable_dflash2") {
-        bool b = false;
-        if (!expect_bool(b)) return false;
-        if (!record_env(qk, "LOOM_DISABLE_DFLASH2", b ? "1" : "0", nullptr,
-                        {"LOOM_QWEN4_DFLASH2", "LOOM_DISABLE_DFLASH2", "LOOM_QWEN4_DISABLE_DFLASH2"})) {
-          return false;
-        }
+        record_env(qk, "LOOM_QWEN4_DFLASH2", b ? "1" : "0", b ? "true" : "false");
       } else if (key == "mtp") {
         bool b = true;
         if (!expect_bool(b)) return false;
-        if (!record_env(qk, "LOOM_QWEN4_DISABLE_MTP", b ? "0" : "1", b ? "true" : "false",
-                        {"LOOM_QWEN4_MTP", "LOOM_QWEN4_DISABLE_MTP"})) return false;
-      } else if (key == "disable_mtp") {
-        bool b = false;
-        if (!expect_bool(b)) return false;
-        if (!record_env(qk, "LOOM_QWEN4_DISABLE_MTP", b ? "1" : "0", nullptr,
-                        {"LOOM_QWEN4_MTP", "LOOM_QWEN4_DISABLE_MTP"})) return false;
+        record_env(qk, "LOOM_QWEN4_MTP", b ? "1" : "0", b ? "true" : "false");
       } else if (key == "batch_min_b") {
         int64_t b = 0;
         if (!expect_int(b, 2, 32)) return false;
-        if (!record_env(qk, "LOOM_QWEN4_BATCH_MIN_B", std::to_string(b))) return false;
+        record_env(qk, "LOOM_QWEN4_BATCH_MIN_B", std::to_string(b));
       } else if (key == "dflash2_max_ctx") {
         int64_t c = 0;
         if (!expect_int(c, 2048, 1048576)) return false;
-        if (!record_env(qk, "LOOM_QWEN4_DFLASH2_MAX_CTX", std::to_string(c))) return false;
+        record_env(qk, "LOOM_QWEN4_DFLASH2_MAX_CTX", std::to_string(c));
       } else if (key == "dflash2_min_prob") {
         double p = 0.0;
         if (!expect_num(p, 0.0, false, 1.0)) return false;
-        if (!record_env(qk, "LOOM_QWEN4_DFLASH2_MIN_PROB", v.str_val)) return false;
+        record_env(qk, "LOOM_QWEN4_DFLASH2_MIN_PROB", v.str_val);
       } else if (key == "kv_fp8") {
         bool b = false;
         if (!expect_bool(b)) return false;
-        if (!record_env(qk, "LOOM_QWEN4_KV_FP8", b ? "1" : "0")) return false;
-      } else if (key == "enable_step_profiling" || key == "profile") {
+        record_env(qk, "LOOM_QWEN4_KV_FP8", b ? "1" : "0", b ? "true" : "false");
+      } else if (key == "enable_step_profiling") {
         bool b = false;
         if (!expect_bool(b)) return false;
-        if (!record_env(qk, "LOOM_QWEN4_PROFILE", b ? "1" : "0", b ? "true" : "false",
-                        {"LOOM_QWEN4_STEP_PROFILING", "LOOM_QWEN4_PROFILE"})) return false;
+        record_env(qk, "LOOM_QWEN4_STEP_PROFILING", b ? "1" : "0", b ? "true" : "false");
       } else {
-        std::fprintf(stderr, "[Loom][Config] Warning: ignoring unknown key [%s].%s\n",
-                     section.c_str(), key.c_str());
+        err = "line " + std::to_string(lineno) + ": unknown key '" + qk + "'";
+        return false;
       }
     } else if (section == "dsv41") {
-      if (key == "l1_lookahead" || key == "1la") {
+      if (key == "l1_lookahead") {
         int64_t n = 0;
         if (!expect_int(n, 0, 16)) return false;
-        if (!record_env(qk, "LOOM_DSV41_1LA", std::to_string(n))) return false;
+        record_env(qk, "LOOM_DSV41_1LA", std::to_string(n));
       } else if (key == "dspark") {
         bool b = true;
         if (!expect_bool(b)) return false;
-        if (!record_env(qk, "LOOM_DSV41_DISABLE_DSPARK", b ? "0" : "1", b ? "true" : "false",
-                        {"LOOM_DSV41_DSPARK", "LOOM_DSV41_DISABLE_DSPARK", "LOOM_DSV41_SKIP_MTP"})) {
-          return false;
-        }
-      } else if (key == "disable_dspark") {
-        bool b = false;
-        if (!expect_bool(b)) return false;
-        if (!record_env(qk, "LOOM_DSV41_DISABLE_DSPARK", b ? "1" : "0", nullptr,
-                        {"LOOM_DSV41_DSPARK", "LOOM_DSV41_DISABLE_DSPARK", "LOOM_DSV41_SKIP_MTP"})) {
-          return false;
-        }
+        record_env(qk, "LOOM_DSV41_DSPARK", b ? "1" : "0", b ? "true" : "false");
       } else if (key == "tier_spec") {
         bool b = false;
         if (!expect_bool(b)) return false;
-        if (!record_env(qk, "LOOM_DSV41_TIER_SPEC", b ? "1" : "0", nullptr,
-                        {"LOOM_TIER_SPEC", "LOOM_DSV41_TIER_SPEC"})) return false;
+        record_env(qk, "LOOM_DSV41_TIER_SPEC", b ? "1" : "0", b ? "true" : "false");
       } else if (key == "l3_lookahead_k") {
         int64_t k = 0;
         if (!expect_int(k, 0, 16)) return false;
-        if (!record_env(qk, "LOOM_DSV41_L3_LOOKAHEAD_K", std::to_string(k))) return false;
-      } else if (key == "enable_step_profiling" || key == "profile") {
+        record_env(qk, "LOOM_DSV41_L3_LOOKAHEAD_K", std::to_string(k));
+      } else if (key == "enable_step_profiling") {
         bool b = false;
         if (!expect_bool(b)) return false;
-        if (!record_env(qk, "LOOM_DSV41_PROFILE", b ? "1" : "0", b ? "true" : "false",
-                        {"LOOM_DSV41_STEP_PROFILING", "LOOM_DSV41_PROFILE"})) return false;
+        record_env(qk, "LOOM_DSV41_STEP_PROFILING", b ? "1" : "0", b ? "true" : "false");
       } else {
-        std::fprintf(stderr, "[Loom][Config] Warning: ignoring unknown key [%s].%s\n",
-                     section.c_str(), key.c_str());
+        err = "line " + std::to_string(lineno) + ": unknown key '" + qk + "'";
+        return false;
       }
     } else if (section == "hy4") {
       if (key == "dfly2") {
         bool b = true;
         if (!expect_bool(b)) return false;
-        if (!record_env(qk, "LOOM_HY4_DISABLE_DFLY2", b ? "0" : "1", b ? "true" : "false",
-                        {"LOOM_HY4_DFLY2", "LOOM_HY4_DISABLE_DFLY2"})) return false;
-      } else if (key == "disable_dfly2") {
-        bool b = false;
-        if (!expect_bool(b)) return false;
-        if (!record_env(qk, "LOOM_HY4_DISABLE_DFLY2", b ? "1" : "0", nullptr,
-                        {"LOOM_HY4_DFLY2", "LOOM_HY4_DISABLE_DFLY2"})) return false;
+        record_env(qk, "LOOM_HY4_DFLY2", b ? "1" : "0", b ? "true" : "false");
       } else if (key == "lowbit_kv") {
         bool b = false;
         if (!expect_bool(b)) return false;
-        if (!record_env(qk, "LOOM_HY4_LOWBIT_KV", b ? "1" : "0", nullptr,
-                        {"LOOM_KV_LOWBIT", "LOOM_HY4_LOWBIT_KV"})) return false;
-      } else if (key == "enable_step_profiling" || key == "profile") {
+        record_env(qk, "LOOM_HY4_LOWBIT_KV", b ? "1" : "0", b ? "true" : "false");
+      } else if (key == "enable_step_profiling") {
         bool b = false;
         if (!expect_bool(b)) return false;
-        if (!record_env(qk, "LOOM_HY4_PROFILE", b ? "1" : "0", b ? "true" : "false",
-                        {"LOOM_HY4_STEP_PROFILING", "LOOM_HY4_PROFILE"})) return false;
+        record_env(qk, "LOOM_HY4_STEP_PROFILING", b ? "1" : "0", b ? "true" : "false");
       } else {
-        std::fprintf(stderr, "[Loom][Config] Warning: ignoring unknown key [%s].%s\n",
-                     section.c_str(), key.c_str());
+        err = "line " + std::to_string(lineno) + ": unknown key '" + qk + "'";
+        return false;
       }
-    } else {
-      std::fprintf(stderr, "[Loom][Config] Warning: ignoring key '%s' in unknown section '[%s]'\n",
-                   key.c_str(), section.c_str());
+    } else if (section == "overrides") {
+      std::string lower_key = key;
+      for (char& ch : lower_key) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      }
+      const auto* meta = TuningConfig::find_override_meta(lower_key.c_str());
+      if (!meta) {
+        err = "line " + std::to_string(lineno) + ": unknown override key 'overrides." + key + "'";
+        return false;
+      }
+      const std::string tname = meta->type_name ? meta->type_name : "";
+      if (tname == "bool" && v.kind != TomlKind::kBool) {
+        err = "line " + std::to_string(lineno) + ": 'overrides." + key + "' expects a boolean";
+        return false;
+      }
+      if ((tname == "int" || tname == "int64") && (v.kind != TomlKind::kNumber || !v.is_integer)) {
+        err = "line " + std::to_string(lineno) + ": 'overrides." + key + "' expects an integer";
+        return false;
+      }
+      if (tname == "float" && v.kind != TomlKind::kNumber) {
+        err = "line " + std::to_string(lineno) + ": 'overrides." + key + "' expects a number";
+        return false;
+      }
+      if (tname == "string" && v.kind != TomlKind::kString) {
+        err = "line " + std::to_string(lineno) + ": 'overrides." + key + "' expects a string";
+        return false;
+      }
+      const std::string normalized =
+          (v.kind == TomlKind::kBool) ? (v.bool_val ? "1" : "0") : v.str_val;
+      out.internal_overrides[lower_key] = normalized;
+      out.entries.push_back({"overrides." + lower_key, v.str_val, "LOOM_OVERRIDES"});
     }
   }
   return true;
@@ -554,16 +550,7 @@ std::string LoomTomlConfig::format_summary() const {
   for (const auto& e : entries) {
     const char* win_env_name = nullptr;
     const char* win_env_val = nullptr;
-    if (!e.override_envs.empty()) {
-      for (const auto& cand : e.override_envs) {
-        const char* v = env_raw(cand.c_str());
-        if (v && v[0] != '\0') {
-          win_env_name = cand.c_str();
-          win_env_val = v;
-          break;
-        }
-      }
-    } else if (!e.env_name.empty()) {
+    if (!e.env_name.empty() && e.env_name != "LOOM_OVERRIDES") {
       const char* v = env_raw(e.env_name.c_str());
       if (v && v[0] != '\0') {
         win_env_name = e.env_name.c_str();

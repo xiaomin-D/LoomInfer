@@ -202,6 +202,9 @@ def _strip_rust_strings_and_comments_lines(lines: list[str]) -> list[str]:
 def check_rust_no_unwrap(root: pathlib.Path) -> list[str]:
     errors: list[str] = []
     pat = re.compile(r"\.(unwrap|expect)\s*\(")
+    set_var_pat = re.compile(
+        r"\b(?:std::)?env::set_var\s*\(|\buse\s+(?:std::)?env::(?:set_var\b|\{[^}]*\bset_var\b)"
+    )
     server_dir = root / "server"
     if not server_dir.is_dir():
         return errors
@@ -243,6 +246,8 @@ def check_rust_no_unwrap(root: pathlib.Path) -> list[str]:
                     continue
                 if pat.search(code):
                     errors.append(f"[RustPanic] {path.relative_to(root)}:{lineno}: {line.strip()}")
+                if set_var_pat.search(code):
+                    errors.append(f"[RustEnvPollution] {path.relative_to(root)}:{lineno}: {line.strip()}")
     return errors
 
 
@@ -558,20 +563,95 @@ def check_tuning_env_hygiene(root: pathlib.Path, max_raw_getenv: int = 10) -> li
             + ", ".join(cat_mismatches[:8])
         )
 
-    # Also verify every kernel_env_*("LOOM_...") call in kernels/ is registered in TuningConfig.
+    # Parse internal override allowlist (`kInternalOverrides`) and verify parity with docs/TUNING.md.
+    ov_block_match = re.search(
+        r"constexpr\s+InternalOverrideMeta\s+kInternalOverrides\[\]\s*=\s*\{(.*?)\n\};",
+        reg_text,
+        flags=re.S,
+    )
+    ov_keys: set[str] = set()
+    if not ov_block_match:
+        errors.append("[TuningHygiene] Could not parse kInternalOverrides in runtime/runtime/tuning_config.cpp")
+    else:
+        ov_pairs = re.findall(r'\{\s*"([a-z0-9_]+)"\s*,\s*"(bool|int|int64|float|string)"', ov_block_match.group(1))
+        ov_entries = [k for k, _ in ov_pairs]
+        ov_dups = [k for k in sorted(set(ov_entries)) if ov_entries.count(k) > 1]
+        if ov_dups:
+            errors.append(f"[TuningHygiene] Duplicate kInternalOverrides keys: {', '.join(ov_dups)}")
+        ov_type_map = {k: t for k, t in ov_pairs}
+        ov_keys = set(ov_entries)
+
+        doc_ov_types: dict[str, str] = {}
+        doc_ov_dups: list[str] = []
+        in_ov_section = False
+        ov_row_pat = re.compile(r"^\|\s*`([a-z0-9_]+)`\s*\|\s*`(bool|int|int64|float|string)`\s*\|")
+        for line in doc_text.splitlines():
+            if line.startswith("### Internal Override Keys"):
+                in_ov_section = True
+                continue
+            if line.startswith("## "):
+                in_ov_section = False
+                continue
+            if in_ov_section:
+                m_ov = ov_row_pat.match(line)
+                if m_ov:
+                    dk, dt = m_ov.group(1), m_ov.group(2)
+                    if dk in doc_ov_types:
+                        doc_ov_dups.append(dk)
+                    doc_ov_types[dk] = dt
+        doc_ov_keys = set(doc_ov_types)
+        if doc_ov_dups:
+            errors.append(
+                "[TuningHygiene] Duplicate override key(s) in docs/TUNING.md: "
+                + ", ".join(sorted(set(doc_ov_dups)))
+            )
+        missing_ov = sorted(ov_keys - doc_ov_keys)
+        if missing_ov:
+            errors.append(
+                f"[TuningHygiene] {len(missing_ov)} kInternalOverrides key(s) missing from docs/TUNING.md: "
+                + ", ".join(missing_ov[:12])
+            )
+        stale_ov = sorted(doc_ov_keys - ov_keys)
+        if stale_ov:
+            errors.append(
+                f"[TuningHygiene] {len(stale_ov)} stale override key(s) in docs/TUNING.md not in kInternalOverrides: "
+                + ", ".join(stale_ov[:12])
+            )
+        type_mismatches = sorted(
+            f"{k}(code={ov_type_map[k]},doc={doc_ov_types[k]})"
+            for k in (ov_keys & doc_ov_keys)
+            if ov_type_map[k] != doc_ov_types[k]
+        )
+        if type_mismatches:
+            errors.append(
+                "[TuningHygiene] Type mismatch(es) between kInternalOverrides and docs/TUNING.md: "
+                + ", ".join(type_mismatches[:12])
+            )
+
+    # Also verify every kernel_env_*("LOOM_...") and kernel_config.cpp knob var in kernels/ is registered.
     kernel_env_pat = re.compile(r'\bkernel_env_\w+\s*\(\s*"(LOOM_[A-Z0-9_]+)"')
+    knob_meta_pat = re.compile(r'\{\s*"(LOOM_[A-Z0-9_]+)"\s*,')
     kernels_csrc = root / "kernels" / "csrc"
     if kernels_csrc.is_dir():
         unreg_kernel_vars: set[str] = set()
         for p in sorted(kernels_csrc.rglob("*")):
             if not p.is_file() or p.suffix.lower() not in {".c", ".h", ".cpp", ".hpp", ".cu", ".cuh", ".mm"}:
                 continue
-            for m in kernel_env_pat.finditer(p.read_text(encoding="utf-8", errors="replace")):
-                if m.group(1) not in reg_cat:
-                    unreg_kernel_vars.add(m.group(1))
+            src_txt = p.read_text(encoding="utf-8", errors="replace")
+            for m in kernel_env_pat.finditer(src_txt):
+                var = m.group(1)
+                ov_name = var[5:].lower() if var.startswith("LOOM_") else var.lower()
+                if var not in reg_cat and ov_name not in ov_keys:
+                    unreg_kernel_vars.add(var)
+            if p.name == "kernel_config.cpp":
+                for m in knob_meta_pat.finditer(src_txt):
+                    var = m.group(1)
+                    ov_name = var[5:].lower() if var.startswith("LOOM_") else var.lower()
+                    if var not in reg_cat and ov_name not in ov_keys:
+                        unreg_kernel_vars.add(var)
         if unreg_kernel_vars:
             errors.append(
-                "[TuningHygiene] Unregistered kernel_env_* LOOM_* var(s) not in TuningConfig::registry(): "
+                "[TuningHygiene] Unregistered kernel_env_* LOOM_* var(s) not in TuningConfig/kInternalOverrides: "
                 + ", ".join(sorted(unreg_kernel_vars))
             )
     return errors
@@ -802,6 +882,9 @@ def run_self_test() -> int:
             'constexpr TuningVarMeta kReg[] = {\n'
             '  {"LOOM_ALPHA", TuningCategory::kStable, "1", "", "engine", "alpha"},\n'
             '  {"LOOM_BETA", TuningCategory::kDebug, "0", "", "debug", "beta"},\n'
+            '};\n'
+            'constexpr InternalOverrideMeta kInternalOverrides[] = {\n'
+            '  {"sample_flag", "bool", "0", "sample override"},\n'
             '};\n',
             encoding="utf-8",
         )
@@ -809,6 +892,7 @@ def run_self_test() -> int:
             "# Tuning\n"
             "## Tier 1: Stable\n| `LOOM_ALPHA` | `engine` |\n"
             "## Tier 3: Debug\n| `LOOM_BETA` | `debug` |\n"
+            "### Internal Override Keys\n| `sample_flag` | `bool` |\n"
         )
         (tmp / "docs" / "TUNING.md").write_text(valid_tuning_doc, encoding="utf-8")
         errs_tune_ok = check_tuning_env_hygiene(tmp, max_raw_getenv=2)

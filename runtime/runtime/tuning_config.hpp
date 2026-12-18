@@ -1,6 +1,8 @@
 #ifndef LOOM_RUNTIME_TUNING_CONFIG_HPP
 #define LOOM_RUNTIME_TUNING_CONFIG_HPP
 
+#include "loom.h"
+#include "loom_runtime.h"
 #include "runtime/loom_config.hpp"
 
 #include <cstddef>
@@ -12,11 +14,11 @@
 
 namespace loom::runtime {
 
-/* Classification tier for every LOOM_* runtime/kernel tuning knob (single source of truth for docs/TUNING.md). */
+/* Classification tier for public LOOM_* environment variables (single source of truth for docs/TUNING.md). */
 enum class TuningCategory : uint8_t {
   kStable = 0,       /* Supported user-facing runtime & TOML configuration */
-  kExperimental = 1, /* Research / ablation / algorithm-tuning knobs */
-  kDebug = 2,        /* Diagnostics, profiling, dumps, and test-only hooks */
+  kExperimental = 1, /* Structured escape hatch (LOOM_OVERRIDES) */
+  kDebug = 2,        /* Diagnostics, profiling, and test-build hooks */
 };
 
 struct TuningVarMeta {
@@ -28,14 +30,22 @@ struct TuningVarMeta {
   const char* description;
 };
 
+struct InternalOverrideMeta {
+  const char* key;
+  const char* type_name;
+  const char* default_value;
+  const char* scope;
+  const char* description;
+};
+
 /*
- * Parsed-once, immutable-per-engine-init runtime tuning configuration.
+ * Parsed-once, immutable-per-engine-init runtime and kernel tuning configuration.
  *
  * Strict precedence everywhere:
- *   CLI / OS Environment Variable > LoomTomlConfig (loom.toml) > Built-in Default.
+ *   CLI (LoomEngineConfig flags/overrides) > OS Environment > loom.toml > Built-in Auto Defaults.
  *
- * Built at engine initialization (`loom_engine_init*`) and bound for the engine's lifetime
- * via `ScopedTuningConfig` so hot paths never invoke `std::getenv()`.
+ * Built and strictly validated at engine initialization (`loom_engine_init`) and bound for the
+ * engine's lifetime via `ScopedTuningConfig` so hot paths never invoke `std::getenv()`.
  */
 struct TuningConfig {
   /* Engine & Loader */
@@ -67,8 +77,6 @@ struct TuningConfig {
   std::string l3_cache_dir;
   std::optional<int32_t> l3_lookahead_k;
   std::string shuttle_profile;
-  std::string expert_profile;
-  std::string expert_profile_path;
   bool auto_warmup = true;
   int32_t warmup_tokens = 512;
   bool hotset = true;
@@ -88,7 +96,7 @@ struct TuningConfig {
   /* Engram Static Lookup */
   std::optional<int32_t> engram_cache_mb;
   std::optional<int32_t> engram_io_threads;
-  bool skip_engram = false;
+  bool engram = true;
 
   /* Shared MoE / Speculative Dispatch */
   std::optional<int32_t> path_b_min_t;
@@ -116,8 +124,7 @@ struct TuningConfig {
   float dsv41_l3_lookahead_min_w = 0.25f;
   std::optional<float> dsv41_conf_thresh;
   std::optional<bool> dsv41_tier_spec;
-  bool dsv41_disable_dspark = false;
-  bool dsv41_skip_mtp = false;
+  bool dsv41_dspark = true;
   bool dsv41_force_mtp = false;
   bool dsv41_prewarm_mtp_l2 = true;
   bool dsv41_l2_single_gpu = false;
@@ -131,9 +138,8 @@ struct TuningConfig {
   std::optional<int32_t> hisparse_threshold;
   std::optional<int32_t> hisparse_hot_cap;
   std::string layer_major_prefill;
-  bool hy4_disable_dfly2 = false;
+  bool hy4_dfly2 = true;
   bool hy4_lowbit_kv = true;
-  std::optional<bool> kv_lowbit;
   bool hy4_profile = false;
   std::optional<int32_t> hy4_dualbus_pct;
   bool cpu_emulate_w4a4 = true;
@@ -155,11 +161,7 @@ struct TuningConfig {
   std::string qwen4_dense_quant;
   std::string qwen4_lmhead_quant;
   std::string dflash2_dir;
-  std::string qwen4_dflash2_dir;
-  std::string draft_model_dir;
-  bool disable_dflash2 = false;
-  bool qwen4_disable_dflash2 = false;
-  bool qwen4_disable_mtp = false;
+  bool qwen4_dflash2 = true;
   bool qwen4_mtp = true;
   std::optional<int32_t> qwen4_batch_min_b;
   std::optional<int32_t> qwen4_dflash2_max_ctx;
@@ -191,17 +193,47 @@ struct TuningConfig {
   bool qwen4_mtp_nvfp4_lmhead = false;
   bool qwen4_sm120_nvfp4_draft_lmhead = true;
 
-  /* Parse once from OS environment + optional LoomTomlConfig (or active ScopedTomlConfig if toml == nullptr). */
+  /* Engine-pushed kernel feature/ablation configuration (single source for kernels/). */
+  LoomKernelConfig kernel_cfg{
+      .struct_size = static_cast<uint32_t>(sizeof(LoomKernelConfig)),
+      .dsv41_strict_tc = 1,
+      .bf16_tc_decode = true,
+      .bf16_tc_gsk = true,
+      .bf16_tc_lmhead = false,
+      .ihc_split = true,
+      .qwen4_fp8_moe_tc = true,
+      .qwen4_moe_w4a4 = true,
+      .sm120_fp4_tc_decode = true,
+      .sm120_fp8_prefill_tc = true,
+      .sm120_mxfp8_decode = true,
+      .reserved_pad = {0u, 0u, 0u},
+  };
+
+  /* Strictly parse and validate from CLI (optional) + OS environment + optional LoomTomlConfig.
+   * Returns false and populates `err` on any unknown override key or invalid bool/number/range. */
+  static bool parse(const LoomEngineConfig* cli_cfg,
+                    const LoomTomlConfig* toml,
+                    TuningConfig& out,
+                    std::string& err);
+
+  /* Deterministic pure fail-fast parser for unit tests (CLI > env_overrides > toml > defaults). */
+  static bool parse_overrides(const std::unordered_map<std::string, std::string>& env_overrides,
+                              const LoomTomlConfig* toml,
+                              TuningConfig& out,
+                              std::string& err,
+                              const LoomEngineConfig* cli_cfg = nullptr);
+
+  /* Convenience wrapper for standalone tests (outside engine init); falls back to defaults on error. */
   static TuningConfig from_env_and_toml(const LoomTomlConfig* toml = nullptr);
 
-  /* Deterministic pure parser for unit tests (strictly: env_overrides > toml > built-in defaults). */
-  static TuningConfig from_overrides(const std::unordered_map<std::string, std::string>& env_overrides,
-                                     const LoomTomlConfig* toml = nullptr);
-
-  /* Authoritative registry of all LOOM_* tuning variables (runtime + kernels). */
+  /* Authoritative registry of all public LOOM_* tuning variables. */
   static const TuningVarMeta* registry(size_t* out_count);
   static const TuningVarMeta* find_meta(const char* env_name);
   static const char* category_name(TuningCategory cat);
+
+  /* Authoritative allowlist of validated internal override keys (LOOM_OVERRIDES / [overrides]). */
+  static const InternalOverrideMeta* override_registry(size_t* out_count);
+  static const InternalOverrideMeta* find_override_meta(const char* key);
 };
 
 /* Thread-safe reference-counted handle to active engine's immutable TuningConfig (nullptr outside engine lifetime). */

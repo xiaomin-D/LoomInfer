@@ -1,15 +1,11 @@
 #!/usr/bin/env python3
 """Permanent regression suite for Qwen4 low-VRAM on-demand embedding speculative verify.
 
-Locks the exact regression trigger:
-  LOOM_VRAM_BUDGET_GIB=12
-  LOOM_QWEN4_V2_POOLS=1
-  LOOM_QWEN4_EMBED_IN_RAM=0
-across both CUDA Graph ON (LOOM_QWEN4_CUDA_GRAPH=1) and OFF (LOOM_QWEN4_CUDA_GRAPH=0),
-scrubs both DFlash2 disable aliases (LOOM_DISABLE_DFLASH2 and LOOM_QWEN4_DISABLE_DFLASH2),
-and asserts BOTH activation markers ([V2Pools] and [ShuttleEmbed]), the [Loom:perf]
-drafter/graph mode, and Tier 1/Tier 2 0-ULP parity so the test can never pass silently
-without exercising the target path.
+Locks the regression trigger via LOOM_VRAM_BUDGET_GIB=12 and LOOM_OVERRIDES
+(qwen4_v2_pools=1, qwen4_embed_in_ram=0, qwen4_cuda_graph=0|1) with canonical
+LOOM_QWEN4_DFLASH2 control, asserting activation markers ([V2Pools] and [ShuttleEmbed]),
+[Loom:perf] drafter/graph mode, and Tier 1/Tier 2 0-ULP parity so the test cannot pass
+silently without exercising the target path.
 
 Usage:
   # Validator self-tests (always runs in CI / make test-scripts without weights):
@@ -54,14 +50,7 @@ ENTRIES_PER_DECODE_TOKEN = 21
 
 LOCKED_LOW_VRAM_ENV = {
     "LOOM_VRAM_BUDGET_GIB": "12",
-    "LOOM_QWEN4_V2_POOLS": "1",
-    "LOOM_QWEN4_EMBED_IN_RAM": "0",
 }
-
-DFLASH2_DISABLE_ALIASES = (
-    "LOOM_DISABLE_DFLASH2",
-    "LOOM_QWEN4_DISABLE_DFLASH2",
-)
 
 DEFAULT_CASES = (
     {
@@ -105,12 +94,11 @@ def build_case_env(
     env = dict(base_env)
     env.update(LOCKED_LOW_VRAM_ENV)
     graph_str = "1" if int(cuda_graph) else "0"
-    env["LOOM_QWEN4_CUDA_GRAPH"] = graph_str
     env["LOOM_CUDA_GRAPH"] = graph_str
-    for alias in DFLASH2_DISABLE_ALIASES:
-        env.pop(alias, None)
-    if disable_dflash2:
-        env["LOOM_DISABLE_DFLASH2"] = "1"
+    env["LOOM_OVERRIDES"] = (
+        f"qwen4_v2_pools=1,qwen4_embed_in_ram=0,qwen4_cuda_graph={graph_str}"
+    )
+    env["LOOM_QWEN4_DFLASH2"] = "0" if disable_dflash2 else "1"
     if lib_dir is not None:
         lib_var = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
         prev = env.get(lib_var, "")
@@ -282,7 +270,7 @@ class TestQwen4LowVramSpecRegression(unittest.TestCase):
 
     SAMPLE_MTP_GRAPH_OFF_LOG = "\n".join(
         [
-            "[Loom][Qwen4][DFlash2] Disabled via LOOM_DISABLE_DFLASH2",
+            "[Loom][Qwen4][DFlash2] Disabled via LOOM_QWEN4_DFLASH2=0",
             "[Loom][Qwen4][V2Pools] Fixed-Address Pools Active (+1.20 GiB VRAM, +2.00 GiB L2 Host): RecurrentPool=18 slots",
             "[Loom][Qwen4][ShuttleEmbed] On-demand F_NOCACHE embed_tokens active (freed 0.52 GiB -> L2 expert pool, 8 MiB host cache)",
             "[Loom:perf] model=Qwen4-35B-A3B backend=CUDA(SM12.0) dense=bf16 hc=bf16 lm_head=bf16 kv=fp8 drafter=MTP(k=7) graph=0 vram=11.32GiB host_pin=16.88GiB prefix_budget=256MiB max_ctx=1048576",
@@ -432,30 +420,29 @@ class TestQwen4LowVramSpecRegression(unittest.TestCase):
                 expected_graph=1,
             )
 
-    def test_locked_env_overrides_caller_values_and_scrubs_aliases(self) -> None:
+    def test_locked_env_overrides_caller_values_and_sets_canonical_keys(self) -> None:
         dirty = {
             "LOOM_VRAM_BUDGET_GIB": "32",
-            "LOOM_QWEN4_V2_POOLS": "0",
-            "LOOM_QWEN4_EMBED_IN_RAM": "1",
-            "LOOM_DISABLE_DFLASH2": "1",
-            "LOOM_QWEN4_DISABLE_DFLASH2": "1",
+            "LOOM_OVERRIDES": "qwen4_v2_pools=0,qwen4_embed_in_ram=1",
+            "LOOM_QWEN4_DFLASH2": "0",
             "LOOM_CUDA_GRAPH": "0",
-            "LOOM_QWEN4_CUDA_GRAPH": "0",
         }
         env_on = build_case_env(dirty, cuda_graph=1, disable_dflash2=False)
         self.assertEqual(env_on["LOOM_VRAM_BUDGET_GIB"], "12")
-        self.assertEqual(env_on["LOOM_QWEN4_V2_POOLS"], "1")
-        self.assertEqual(env_on["LOOM_QWEN4_EMBED_IN_RAM"], "0")
-        self.assertEqual(env_on["LOOM_QWEN4_CUDA_GRAPH"], "1")
         self.assertEqual(env_on["LOOM_CUDA_GRAPH"], "1")
-        self.assertNotIn("LOOM_DISABLE_DFLASH2", env_on)
-        self.assertNotIn("LOOM_QWEN4_DISABLE_DFLASH2", env_on)
+        self.assertEqual(env_on["LOOM_QWEN4_DFLASH2"], "1")
+        self.assertEqual(
+            env_on["LOOM_OVERRIDES"],
+            "qwen4_v2_pools=1,qwen4_embed_in_ram=0,qwen4_cuda_graph=1",
+        )
 
         env_off = build_case_env(dirty, cuda_graph=0, disable_dflash2=True)
-        self.assertEqual(env_off["LOOM_QWEN4_CUDA_GRAPH"], "0")
         self.assertEqual(env_off["LOOM_CUDA_GRAPH"], "0")
-        self.assertEqual(env_off["LOOM_DISABLE_DFLASH2"], "1")
-        self.assertNotIn("LOOM_QWEN4_DISABLE_DFLASH2", env_off)
+        self.assertEqual(env_off["LOOM_QWEN4_DFLASH2"], "0")
+        self.assertEqual(
+            env_off["LOOM_OVERRIDES"],
+            "qwen4_v2_pools=1,qwen4_embed_in_ram=0,qwen4_cuda_graph=0",
+        )
 
     def test_select_cases_rejects_unknown_names_in_mixed_selection(self) -> None:
         all_cases = select_cases("")

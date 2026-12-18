@@ -187,7 +187,20 @@ impl fmt::Display for LoomError {
 }
 
 /// Expected runtime C ABI version (`LOOM_ABI_VERSION` in `runtime/include/loom.h`).
-pub const LOOM_ABI_VERSION: u32 = 2;
+pub const LOOM_ABI_VERSION: u32 = 3;
+
+/// Bitmask constants mirroring `enum LoomConfigFlags` in `runtime/include/loom.h`.
+pub const LOOM_CFG_NONE: u32 = 0;
+pub const LOOM_CFG_HAS_DEVICE_ID: u32 = 1 << 0;
+pub const LOOM_CFG_HAS_CPU_CORES: u32 = 1 << 1;
+pub const LOOM_CFG_HAS_PINNED_BUD: u32 = 1 << 2;
+pub const LOOM_CFG_HAS_MAX_LAYERS: u32 = 1 << 3;
+pub const LOOM_CFG_HAS_VRAM_BUDGET: u32 = 1 << 4;
+pub const LOOM_CFG_HAS_RAM_BUDGET: u32 = 1 << 5;
+pub const LOOM_CFG_HAS_DENSE_QUANT: u32 = 1 << 6;
+pub const LOOM_CFG_HAS_DRAFT_DIR: u32 = 1 << 7;
+pub const LOOM_CFG_HAS_AUTO_WARMUP: u32 = 1 << 8;
+pub const LOOM_CFG_ALL_VALID_MASK: u32 = 0x1FF;
 
 /// Minimum v1 byte size of `LoomEffectiveConfig` (`LOOM_EFFECTIVE_CONFIG_V1_SIZE`).
 pub const LOOM_EFFECTIVE_CONFIG_V1_SIZE: u32 = 64;
@@ -253,35 +266,36 @@ impl LoomModelCapabilities {
     }
 }
 
-/// C ABI configuration passed to `loom_engine_init` / `loom_engine_init_v2`.
-/// Preserves 100% exact v1 field offsets (0..47) with v2 tail extension at 48..55.
+/// Key/value override entry mirroring `LoomConfigOverride` in `runtime/include/loom.h`.
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct LoomConfigOverride {
+    pub key: *const c_char,
+    pub value: *const c_char,
+}
+
+/// Strictly versioned 96-byte C11 configuration passed to `loom_engine_init`.
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct LoomEngineConfig {
+    pub struct_size: u32,
+    pub set_flags: u32,
     pub hf_model_dir: *const c_char,
     pub config_toml_path: *const c_char,
+    pub dense_quant: *const c_char,
+    pub draft_model_dir: *const c_char,
+    pub pinned_budget_bytes: u64,
+    pub vram_budget_gib: f64,
+    pub ram_budget_gib: f64,
+    pub device_id: i32,
+    pub cpu_compute_cores: u32,
     pub max_layers_override: u32,
     pub dummy_weights: bool,
-    pub enable_trace: bool,
-    pub cpu_compute_cores: u32,
-    pub pinned_budget_bytes: u64,
-    pub device_id: i32,
-    pub reserved_pad: u32,
-    pub struct_size: u32,
+    pub auto_warmup: bool,
+    pub reserved_pad: [u8; 2],
+    pub overrides: *const LoomConfigOverride,
+    pub num_overrides: u32,
     pub reserved_abi_pad: u32,
-}
-
-/// Ragged 1D prefill batch descriptor mirroring `LoomPrefillBatchDesc`.
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct LoomPrefillBatchDesc {
-    pub num_seqs: u32,
-    pub seq_ids: *const u64,
-    pub cu_seqlens: *const u32,
-    pub pos_offsets: *const u32,
-    pub total_tokens: u32,
-    pub token_ids: *const i32,
-    pub engram_hashes: *const u64,
 }
 
 /// Maximum number of top alternative logprobs returned per generated token (`LOOM_MAX_TOP_LOGPROBS`).
@@ -405,18 +419,6 @@ impl LoomSamplingParams {
 }
 
 pub type SamplingParams = LoomSamplingParams;
-
-/// Decode + speculative verify batch descriptor mirroring `LoomDecodeBatchDesc`.
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct LoomDecodeBatchDesc {
-    pub num_seqs: u32,
-    pub seq_ids: *const u64,
-    pub last_token_ids: *const i32,
-    pub draft_k: *const u32,
-    pub engram_last_hashes: *const u64,
-    pub sampling: *const LoomSamplingParams,
-}
 
 /// Block size in tokens for Radix KV prefix cache hashing (matches `LOOM_PREFIX_BLOCK_TOKENS`).
 pub const LOOM_PREFIX_BLOCK_TOKENS: usize = 16;
@@ -565,7 +567,7 @@ extern "C" {
 
     fn loom_last_error() -> *const c_char;
 
-    fn loom_engine_init_v2(
+    fn loom_engine_init(
         cfg: *const LoomEngineConfig,
         out_handle: *mut *mut LoomEngineOpaque,
         out_caps: *mut LoomModelCapabilities,
@@ -588,19 +590,6 @@ extern "C" {
         seq_id: u64,
         allowed_bitset: *const u64,
         num_words: u32,
-    ) -> c_int;
-
-    fn loom_step_prefill(
-        handle: *mut LoomEngineOpaque,
-        batch: *const LoomPrefillBatchDesc,
-        sampling: *const LoomSamplingParams,
-        out_first_tokens: *mut i32,
-    ) -> c_int;
-
-    fn loom_step_decode_verify(
-        handle: *mut LoomEngineOpaque,
-        batch: *const LoomDecodeBatchDesc,
-        out_tokens: *mut LoomStepOutput,
     ) -> c_int;
 
     fn loom_step_unified(
@@ -790,7 +779,7 @@ mod mock_impl {
         MOCK_LAST_ERROR.with(|cell| cell.borrow().as_ptr() as *const c_char)
     }
 
-    pub unsafe fn loom_engine_init_v2(
+    pub unsafe fn loom_engine_init(
         cfg: *const LoomEngineConfig,
         out_handle: *mut *mut LoomEngineOpaque,
         out_caps: *mut LoomModelCapabilities,
@@ -805,12 +794,24 @@ mod mock_impl {
             set_mock_error("LoomEngineConfig.struct_size mismatch");
             return LoomStatus::ErrInvalidArg as c_int;
         }
+        if c.reserved_pad != [0, 0] {
+            set_mock_error("LoomEngineConfig.reserved_pad must be 0");
+            return LoomStatus::ErrInvalidArg as c_int;
+        }
         if c.reserved_abi_pad != 0 {
             set_mock_error("LoomEngineConfig.reserved_abi_pad must be 0");
             return LoomStatus::ErrInvalidArg as c_int;
         }
-        if c.device_id < 0 || c.reserved_pad != 0 {
-            set_mock_error("invalid device_id or reserved_pad");
+        if (c.set_flags & !LOOM_CFG_ALL_VALID_MASK) != 0 {
+            set_mock_error("LoomEngineConfig.set_flags contains unknown bits");
+            return LoomStatus::ErrInvalidArg as c_int;
+        }
+        if c.num_overrides > 0 && c.overrides.is_null() {
+            set_mock_error("LoomEngineConfig.overrides must be non-NULL when num_overrides > 0");
+            return LoomStatus::ErrInvalidArg as c_int;
+        }
+        if c.device_id < 0 {
+            set_mock_error("invalid device_id");
             return LoomStatus::ErrInvalidArg as c_int;
         }
         if MOCK_ENGINE_ACTIVE
@@ -842,8 +843,12 @@ mod mock_impl {
             supports_stream_mem_ops: false,
         };
         *out_caps = caps;
-        let effective_cfg = LoomEffectiveConfig {
-            device_id: c.device_id,
+        let mut effective_cfg = LoomEffectiveConfig {
+            device_id: if (c.set_flags & LOOM_CFG_HAS_DEVICE_ID) != 0 {
+                c.device_id
+            } else {
+                0
+            },
             cpu_compute_cores: c.cpu_compute_cores,
             cpu_pool_threads: if c.cpu_compute_cores > 0 {
                 c.cpu_compute_cores
@@ -852,8 +857,30 @@ mod mock_impl {
             },
             max_layers_override: c.max_layers_override,
             pinned_budget_bytes: c.pinned_budget_bytes,
+            vram_budget_gib: if (c.set_flags & LOOM_CFG_HAS_VRAM_BUDGET) != 0 {
+                c.vram_budget_gib
+            } else {
+                0.0
+            },
+            ram_budget_gib: if (c.set_flags & LOOM_CFG_HAS_RAM_BUDGET) != 0 {
+                c.ram_budget_gib
+            } else {
+                0.0
+            },
             ..LoomEffectiveConfig::default()
         };
+        if (c.set_flags & LOOM_CFG_HAS_DENSE_QUANT) != 0 && !c.dense_quant.is_null() {
+            let s = CStr::from_ptr(c.dense_quant).to_string_lossy();
+            effective_cfg.dense_quant = [0 as c_char; 16];
+            for (dst, &b) in effective_cfg
+                .dense_quant
+                .iter_mut()
+                .take(15)
+                .zip(s.as_bytes().iter())
+            {
+                *dst = b as c_char;
+            }
+        }
         let eng = Box::new(MockEngine {
             caps,
             effective_cfg,
@@ -994,115 +1021,6 @@ mod mock_impl {
             return LoomStatus::ErrInvalidArg as c_int;
         }
         seq.logit_mask = Some(words.to_vec());
-        0
-    }
-
-    pub unsafe fn loom_step_prefill(
-        handle: *mut LoomEngineOpaque,
-        batch: *const LoomPrefillBatchDesc,
-        sampling: *const LoomSamplingParams,
-        out_first_tokens: *mut i32,
-    ) -> c_int {
-        clear_mock_error();
-        if handle.is_null() || batch.is_null() || sampling.is_null() || out_first_tokens.is_null() {
-            set_mock_error("null pointer in loom_step_prefill");
-            return LoomStatus::ErrInvalidArg as c_int;
-        }
-        let sp = &*sampling;
-        if !validate_mock_sampling(sp) {
-            return LoomStatus::ErrInvalidArg as c_int;
-        }
-        let eng = &mut *(handle as *mut MockEngine);
-        let b = &*batch;
-        if b.num_seqs == 0 {
-            return 0;
-        }
-        let sids = std::slice::from_raw_parts(b.seq_ids, b.num_seqs as usize);
-        let cu = std::slice::from_raw_parts(b.cu_seqlens, (b.num_seqs as usize) + 1);
-        let pos = std::slice::from_raw_parts(b.pos_offsets, b.num_seqs as usize);
-        let toks = if b.total_tokens > 0 {
-            std::slice::from_raw_parts(b.token_ids, b.total_tokens as usize)
-        } else {
-            &[]
-        };
-        for i in 0..b.num_seqs as usize {
-            let Some(seq) = eng.seqs.get(&sids[i]) else {
-                set_mock_error("unknown seq_id in loom_step_prefill");
-                return LoomStatus::ErrNotFound as c_int;
-            };
-            if pos[i] != seq.kv_len {
-                set_mock_error("pos_offset mismatch in loom_step_prefill");
-                return LoomStatus::ErrInvalidArg as c_int;
-            }
-        }
-        for i in 0..b.num_seqs as usize {
-            let t0 = cu[i] as usize;
-            let t1 = cu[i + 1] as usize;
-            let Some(seq) = eng.seqs.get_mut(&sids[i]) else {
-                return LoomStatus::ErrNotFound as c_int;
-            };
-            seq.token_history.extend_from_slice(&toks[t0..t1]);
-            seq.kv_len += (t1 - t0) as u32;
-            let picked = pick_mock_token(seq.logit_mask.as_deref(), 42, eng.caps.vocab_size);
-            *out_first_tokens.add(i) = picked;
-        }
-        0
-    }
-
-    pub unsafe fn loom_step_decode_verify(
-        handle: *mut LoomEngineOpaque,
-        batch: *const LoomDecodeBatchDesc,
-        out_tokens: *mut LoomStepOutput,
-    ) -> c_int {
-        clear_mock_error();
-        if handle.is_null() || batch.is_null() || out_tokens.is_null() {
-            set_mock_error("null pointer in loom_step_decode_verify");
-            return LoomStatus::ErrInvalidArg as c_int;
-        }
-        let eng = &mut *(handle as *mut MockEngine);
-        let b = &*batch;
-        let o = &mut *out_tokens;
-        let stride = (eng.caps.max_draft_k as usize) + 1;
-        for i in 0..b.num_seqs as usize {
-            if !b.sampling.is_null() && !validate_mock_sampling(&*b.sampling.add(i)) {
-                return LoomStatus::ErrInvalidArg as c_int;
-            }
-            let sid = *b.seq_ids.add(i);
-            let Some(seq) = eng.seqs.get_mut(&sid) else {
-                set_mock_error("unknown seq_id in loom_step_decode_verify");
-                return LoomStatus::ErrNotFound as c_int;
-            };
-            let last_tok = *b.last_token_ids.add(i);
-            let req_k = if seq.logit_mask.is_some() || b.draft_k.is_null() {
-                0u32
-            } else {
-                (*b.draft_k.add(i)).min(eng.caps.max_draft_k)
-            };
-            let sp = if b.sampling.is_null() {
-                LoomSamplingParams::greedy()
-            } else {
-                *b.sampling.add(i)
-            };
-            let need_lp = !o.token_logprobs.is_null() && sp.wants_logprobs();
-            for j in 0..=req_k as usize {
-                let tok = pick_mock_token(
-                    seq.logit_mask.as_deref(),
-                    last_tok + 1 + j as i32,
-                    eng.caps.vocab_size,
-                );
-                *o.accepted_tokens.add(i * stride + j) = tok;
-                if need_lp {
-                    fill_mock_logprob(
-                        tok,
-                        &sp,
-                        eng.caps.vocab_size,
-                        &mut *o.token_logprobs.add(i * stride + j),
-                    );
-                }
-            }
-            seq.kv_len += req_k + 1;
-            *o.accepted_counts.add(i) = req_k + 1;
-        }
         0
     }
 
@@ -1303,110 +1221,33 @@ pub struct UnifiedBatchPartialExError {
 }
 
 /// Safe owned configuration for initializing `LoomEngine`.
+/// Every optional field maps directly to a `LOOM_CFG_HAS_*` presence flag so explicit CLI
+/// overrides cleanly supersede OS environment variables and `loom.toml` without `env::set_var`.
 #[derive(Debug, Clone, Default)]
 pub struct EngineInitConfig {
     pub hf_model_dir: String,
     pub config_toml_path: Option<String>,
-    pub max_layers_override: u32,
+    pub dense_quant: Option<String>,
+    pub draft_model_dir: Option<String>,
+    pub pinned_budget_bytes: Option<u64>,
+    pub vram_budget_gib: Option<f64>,
+    pub ram_budget_gib: Option<f64>,
+    pub device_id: Option<i32>,
+    pub cpu_compute_cores: Option<u32>,
+    pub max_layers_override: Option<u32>,
     pub dummy_weights: bool,
-    pub enable_trace: bool,
-    pub cpu_compute_cores: u32,
-    pub pinned_budget_bytes: u64,
-    pub device_id: i32,
+    pub auto_warmup: Option<bool>,
+    pub overrides: Vec<(String, String)>,
 }
 
 impl EngineInitConfig {
     pub fn dummy(max_layers: u32) -> Self {
         Self {
             dummy_weights: true,
-            max_layers_override: max_layers,
-            cpu_compute_cores: 4,
+            max_layers_override: (max_layers > 0).then_some(max_layers),
+            cpu_compute_cores: Some(4),
             ..Self::default()
         }
-    }
-}
-
-/// Safe ragged 1D prefill batch passed to `LoomEngine::step_prefill`.
-#[derive(Debug, Clone)]
-pub struct PrefillBatch {
-    pub seq_ids: Vec<u64>,
-    pub cu_seqlens: Vec<u32>,
-    pub pos_offsets: Vec<u32>,
-    pub token_ids: Vec<i32>,
-    pub engram_hashes: Option<Vec<u64>>,
-}
-
-impl PrefillBatch {
-    pub fn single(seq_id: u64, pos_offset: u32, tokens: &[i32]) -> Self {
-        Self {
-            seq_ids: vec![seq_id],
-            cu_seqlens: vec![0, tokens.len() as u32],
-            pos_offsets: vec![pos_offset],
-            token_ids: tokens.to_vec(),
-            engram_hashes: None,
-        }
-    }
-
-    pub fn from_chunks(chunks: &[(u64, u32, &[i32])]) -> Self {
-        let mut seq_ids = Vec::with_capacity(chunks.len());
-        let mut cu_seqlens = Vec::with_capacity(chunks.len() + 1);
-        let mut pos_offsets = Vec::with_capacity(chunks.len());
-        let total: usize = chunks.iter().map(|c| c.2.len()).sum();
-        let mut token_ids = Vec::with_capacity(total);
-        cu_seqlens.push(0);
-        for &(seq_id, pos_offset, toks) in chunks {
-            seq_ids.push(seq_id);
-            pos_offsets.push(pos_offset);
-            token_ids.extend_from_slice(toks);
-            cu_seqlens.push(token_ids.len() as u32);
-        }
-        Self {
-            seq_ids,
-            cu_seqlens,
-            pos_offsets,
-            token_ids,
-            engram_hashes: None,
-        }
-    }
-
-    pub fn with_engram_hashes(mut self, hashes: Vec<u64>) -> Self {
-        self.engram_hashes = Some(hashes);
-        self
-    }
-
-    pub fn validate(&self) -> Result<(), LoomError> {
-        let n = self.seq_ids.len();
-        if self.cu_seqlens.len() != n + 1 {
-            return Err(LoomError::InvalidArg(format!(
-                "cu_seqlens len {} != num_seqs + 1 ({})",
-                self.cu_seqlens.len(),
-                n + 1
-            )));
-        }
-        if self.pos_offsets.len() != n {
-            return Err(LoomError::InvalidArg(format!(
-                "pos_offsets len {} != num_seqs ({n})",
-                self.pos_offsets.len()
-            )));
-        }
-        if self.cu_seqlens.first().copied().unwrap_or(0) != 0 {
-            return Err(LoomError::InvalidArg("cu_seqlens[0] must be 0".to_string()));
-        }
-        for w in self.cu_seqlens.windows(2) {
-            if w[1] < w[0] {
-                return Err(LoomError::InvalidArg(
-                    "cu_seqlens must be non-decreasing".to_string(),
-                ));
-            }
-        }
-        let last = self.cu_seqlens.last().copied().unwrap_or(0) as usize;
-        if last != self.token_ids.len() {
-            return Err(LoomError::InvalidArg(format!(
-                "cu_seqlens last ({last}) != token_ids len ({})",
-                self.token_ids.len()
-            )));
-        }
-        Ok(())
     }
 }
 
@@ -1419,10 +1260,20 @@ pub struct LoomEngine {
     caps: LoomModelCapabilities,
 }
 
+// SAFETY: `loom.h` guarantees a `LoomEngineHandle` may be moved between threads as long as all
+// operations on the live handle are serialized by a single owning thread (enforced via `&mut self`
+// and `!Sync`).
 unsafe impl Send for LoomEngine {}
 
 impl LoomEngine {
     pub fn init(cfg: EngineInitConfig) -> Result<Self, LoomError> {
+        let runtime_abi = abi_version();
+        if runtime_abi != LOOM_ABI_VERSION {
+            return Err(LoomError::InvalidArg(format!(
+                "Loom C ABI version mismatch: library reports v{runtime_abi}, expected v{LOOM_ABI_VERSION}"
+            )));
+        }
+
         let dir_c = CString::new(cfg.hf_model_dir.as_str())
             .map_err(|_| LoomError::InvalidArg("hf_model_dir contains NUL byte".to_string()))?;
         let toml_c = match cfg.config_toml_path.as_deref() {
@@ -1431,30 +1282,106 @@ impl LoomEngine {
             })?),
             _ => None,
         };
+        let dense_quant_c =
+            match cfg.dense_quant.as_deref() {
+                Some(q) if !q.is_empty() => Some(CString::new(q).map_err(|_| {
+                    LoomError::InvalidArg("dense_quant contains NUL byte".to_string())
+                })?),
+                _ => None,
+            };
+        let draft_dir_c = match cfg.draft_model_dir.as_deref() {
+            Some(d) if !d.is_empty() => Some(CString::new(d).map_err(|_| {
+                LoomError::InvalidArg("draft_model_dir contains NUL byte".to_string())
+            })?),
+            _ => None,
+        };
+
+        let mut override_cstrings: Vec<(CString, CString)> =
+            Vec::with_capacity(cfg.overrides.len());
+        for (k, v) in &cfg.overrides {
+            let kc = CString::new(k.as_str())
+                .map_err(|_| LoomError::InvalidArg("override key contains NUL byte".to_string()))?;
+            let vc = CString::new(v.as_str()).map_err(|_| {
+                LoomError::InvalidArg("override value contains NUL byte".to_string())
+            })?;
+            override_cstrings.push((kc, vc));
+        }
+        let raw_overrides: Vec<LoomConfigOverride> = override_cstrings
+            .iter()
+            .map(|(k, v)| LoomConfigOverride {
+                key: k.as_ptr(),
+                value: v.as_ptr(),
+            })
+            .collect();
+
+        let mut set_flags = LOOM_CFG_NONE;
+        if cfg.device_id.is_some() {
+            set_flags |= LOOM_CFG_HAS_DEVICE_ID;
+        }
+        if cfg.cpu_compute_cores.is_some() {
+            set_flags |= LOOM_CFG_HAS_CPU_CORES;
+        }
+        if cfg.pinned_budget_bytes.is_some() {
+            set_flags |= LOOM_CFG_HAS_PINNED_BUD;
+        }
+        if cfg.max_layers_override.is_some() {
+            set_flags |= LOOM_CFG_HAS_MAX_LAYERS;
+        }
+        if cfg.vram_budget_gib.is_some() {
+            set_flags |= LOOM_CFG_HAS_VRAM_BUDGET;
+        }
+        if cfg.ram_budget_gib.is_some() {
+            set_flags |= LOOM_CFG_HAS_RAM_BUDGET;
+        }
+        if dense_quant_c.is_some() {
+            set_flags |= LOOM_CFG_HAS_DENSE_QUANT;
+        }
+        if draft_dir_c.is_some() {
+            set_flags |= LOOM_CFG_HAS_DRAFT_DIR;
+        }
+        if cfg.auto_warmup.is_some() {
+            set_flags |= LOOM_CFG_HAS_AUTO_WARMUP;
+        }
+
+        let num_overrides = u32::try_from(raw_overrides.len())
+            .map_err(|_| LoomError::InvalidArg("too many overrides".to_string()))?;
 
         let raw_cfg = LoomEngineConfig {
+            struct_size: std::mem::size_of::<LoomEngineConfig>() as u32,
+            set_flags,
             hf_model_dir: if cfg.hf_model_dir.is_empty() {
                 ptr::null()
             } else {
                 dir_c.as_ptr()
             },
             config_toml_path: toml_c.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
-            max_layers_override: cfg.max_layers_override,
+            dense_quant: dense_quant_c.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+            draft_model_dir: draft_dir_c.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+            pinned_budget_bytes: cfg.pinned_budget_bytes.unwrap_or(0),
+            vram_budget_gib: cfg.vram_budget_gib.unwrap_or(0.0),
+            ram_budget_gib: cfg.ram_budget_gib.unwrap_or(0.0),
+            device_id: cfg.device_id.unwrap_or(0),
+            cpu_compute_cores: cfg.cpu_compute_cores.unwrap_or(0),
+            max_layers_override: cfg.max_layers_override.unwrap_or(0),
             dummy_weights: cfg.dummy_weights,
-            enable_trace: cfg.enable_trace,
-            cpu_compute_cores: cfg.cpu_compute_cores,
-            pinned_budget_bytes: cfg.pinned_budget_bytes,
-            device_id: cfg.device_id,
-            reserved_pad: 0,
-            struct_size: std::mem::size_of::<LoomEngineConfig>() as u32,
+            auto_warmup: cfg.auto_warmup.unwrap_or(true),
+            reserved_pad: [0; 2],
+            overrides: if raw_overrides.is_empty() {
+                ptr::null()
+            } else {
+                raw_overrides.as_ptr()
+            },
+            num_overrides,
             reserved_abi_pad: 0,
         };
 
         let mut handle: *mut LoomEngineOpaque = ptr::null_mut();
         let mut caps = LoomModelCapabilities::default();
-        let st = unsafe { loom_engine_init_v2(&raw_cfg, &mut handle, &mut caps) };
+        // SAFETY: All pointers inside `raw_cfg` borrow live CStrings / slices for the duration of
+        // `loom_engine_init`, and `out_handle`/`out_caps` point to valid stack storage.
+        let st = unsafe { loom_engine_init(&raw_cfg, &mut handle, &mut caps) };
         if st != 0 || handle.is_null() {
-            return Err(LoomError::from_ffi(st, "loom_engine_init_v2"));
+            return Err(LoomError::from_ffi(st, "loom_engine_init"));
         }
         Ok(Self { handle, caps })
     }
@@ -1513,136 +1440,7 @@ impl LoomEngine {
         }
     }
 
-    pub fn step_prefill(
-        &mut self,
-        batch: &PrefillBatch,
-        sampling: &SamplingParams,
-    ) -> Result<Vec<i32>, LoomError> {
-        batch.validate()?;
-        let num_seqs = batch.seq_ids.len();
-        if num_seqs == 0 {
-            return Ok(Vec::new());
-        }
-        if let Some(ref hashes) = batch.engram_hashes {
-            let expected = batch.token_ids.len() * self.caps.engram_n_hashes as usize;
-            if expected > 0 && hashes.len() != expected {
-                return Err(LoomError::InvalidArg(format!(
-                    "engram_hashes len {} != total_tokens * engram_n_hashes ({expected})",
-                    hashes.len()
-                )));
-            }
-        }
-
-        let desc = LoomPrefillBatchDesc {
-            num_seqs: num_seqs as u32,
-            seq_ids: batch.seq_ids.as_ptr(),
-            cu_seqlens: batch.cu_seqlens.as_ptr(),
-            pos_offsets: batch.pos_offsets.as_ptr(),
-            total_tokens: batch.token_ids.len() as u32,
-            token_ids: if batch.token_ids.is_empty() {
-                ptr::null()
-            } else {
-                batch.token_ids.as_ptr()
-            },
-            engram_hashes: batch
-                .engram_hashes
-                .as_ref()
-                .map_or(ptr::null(), |h| h.as_ptr()),
-        };
-
-        let mut out_first_tokens = vec![0i32; num_seqs];
-        let st = unsafe {
-            loom_step_prefill(self.handle, &desc, sampling, out_first_tokens.as_mut_ptr())
-        };
-        if st != 0 {
-            Err(LoomError::from_ffi(st, "loom_step_prefill"))
-        } else {
-            Ok(out_first_tokens)
-        }
-    }
-
-    pub fn step_decode_verify(
-        &mut self,
-        seq_ids: &[u64],
-        last_tokens: &[i32],
-        draft_k: &[u32],
-        sampling: &[SamplingParams],
-    ) -> Result<Vec<Vec<i32>>, LoomError> {
-        self.step_decode_verify_with_engram(seq_ids, last_tokens, draft_k, None, sampling)
-    }
-
-    pub fn step_decode_verify_with_engram(
-        &mut self,
-        seq_ids: &[u64],
-        last_tokens: &[i32],
-        draft_k: &[u32],
-        engram_last_hashes: Option<&[u64]>,
-        sampling: &[SamplingParams],
-    ) -> Result<Vec<Vec<i32>>, LoomError> {
-        let num_seqs = seq_ids.len();
-        if last_tokens.len() != num_seqs || draft_k.len() != num_seqs || sampling.len() != num_seqs
-        {
-            return Err(LoomError::InvalidArg(format!(
-                "mismatched decode batch lengths: seqs={}, last_tokens={}, draft_k={}, sampling={}",
-                num_seqs,
-                last_tokens.len(),
-                draft_k.len(),
-                sampling.len()
-            )));
-        }
-        if num_seqs == 0 {
-            return Ok(Vec::new());
-        }
-        if let Some(hashes) = engram_last_hashes {
-            let expected = num_seqs * self.caps.engram_n_hashes as usize;
-            if expected > 0 && hashes.len() != expected {
-                return Err(LoomError::InvalidArg(format!(
-                    "engram_last_hashes len {} != num_seqs * engram_n_hashes ({expected})",
-                    hashes.len()
-                )));
-            }
-        }
-
-        // Clamp draft_k against reported model capability so output stride can never overflow.
-        let clamped_draft_k: Vec<u32> = draft_k
-            .iter()
-            .map(|&k| k.min(self.caps.max_draft_k))
-            .collect();
-        let stride = (self.caps.max_draft_k as usize) + 1;
-
-        let desc = LoomDecodeBatchDesc {
-            num_seqs: num_seqs as u32,
-            seq_ids: seq_ids.as_ptr(),
-            last_token_ids: last_tokens.as_ptr(),
-            draft_k: clamped_draft_k.as_ptr(),
-            engram_last_hashes: engram_last_hashes.map_or(ptr::null(), |h| h.as_ptr()),
-            sampling: sampling.as_ptr(),
-        };
-
-        let mut accepted_counts = vec![0u32; num_seqs];
-        let mut accepted_tokens = vec![0i32; num_seqs * stride];
-        let mut out = LoomStepOutput {
-            num_seqs: num_seqs as u32,
-            accepted_counts: accepted_counts.as_mut_ptr(),
-            accepted_tokens: accepted_tokens.as_mut_ptr(),
-            token_logprobs: ptr::null_mut(),
-        };
-
-        let st = unsafe { loom_step_decode_verify(self.handle, &desc, &mut out) };
-        if st != 0 {
-            return Err(LoomError::from_ffi(st, "loom_step_decode_verify"));
-        }
-
-        let mut per_seq = Vec::with_capacity(num_seqs);
-        for (i, &ac) in accepted_counts.iter().enumerate() {
-            let cnt = (ac as usize).min(stride);
-            let base = i * stride;
-            per_seq.push(accepted_tokens[base..base + cnt].to_vec());
-        }
-        Ok(per_seq)
-    }
-
-    /// Execute one vLLM V1-style unified step mixing chunked Prefill slices and Decode/SpecVerify
+    /// Execute one unified step mixing chunked Prefill slices and Decode/SpecVerify
     /// sequences in a single ragged batch.
     pub fn step_unified(
         &mut self,
@@ -1839,25 +1637,31 @@ mod tests {
         );
 
         assert_eq!(abi_version(), LOOM_ABI_VERSION);
-        assert_eq!(size_of::<LoomEngineConfig>(), 56);
-        assert_eq!(align_of::<LoomEngineConfig>(), 8);
-        assert_eq!(offset_of!(LoomEngineConfig, hf_model_dir), 0);
-        assert_eq!(offset_of!(LoomEngineConfig, config_toml_path), 8);
-        assert_eq!(offset_of!(LoomEngineConfig, max_layers_override), 16);
-        assert_eq!(offset_of!(LoomEngineConfig, dummy_weights), 20);
-        assert_eq!(offset_of!(LoomEngineConfig, enable_trace), 21);
-        assert_eq!(offset_of!(LoomEngineConfig, cpu_compute_cores), 24);
-        assert_eq!(offset_of!(LoomEngineConfig, pinned_budget_bytes), 32);
-        assert_eq!(offset_of!(LoomEngineConfig, device_id), 40);
-        assert_eq!(offset_of!(LoomEngineConfig, reserved_pad), 44);
-        assert_eq!(offset_of!(LoomEngineConfig, struct_size), 48);
-        assert_eq!(offset_of!(LoomEngineConfig, reserved_abi_pad), 52);
+        assert_eq!(size_of::<LoomConfigOverride>(), 16);
+        assert_eq!(align_of::<LoomConfigOverride>(), 8);
+        assert_eq!(offset_of!(LoomConfigOverride, key), 0);
+        assert_eq!(offset_of!(LoomConfigOverride, value), 8);
 
-        assert_eq!(size_of::<LoomPrefillBatchDesc>(), 56);
-        assert_eq!(align_of::<LoomPrefillBatchDesc>(), 8);
-        assert_eq!(offset_of!(LoomPrefillBatchDesc, total_tokens), 32);
-        assert_eq!(offset_of!(LoomPrefillBatchDesc, token_ids), 40);
-        assert_eq!(offset_of!(LoomPrefillBatchDesc, engram_hashes), 48);
+        assert_eq!(size_of::<LoomEngineConfig>(), 96);
+        assert_eq!(align_of::<LoomEngineConfig>(), 8);
+        assert_eq!(offset_of!(LoomEngineConfig, struct_size), 0);
+        assert_eq!(offset_of!(LoomEngineConfig, set_flags), 4);
+        assert_eq!(offset_of!(LoomEngineConfig, hf_model_dir), 8);
+        assert_eq!(offset_of!(LoomEngineConfig, config_toml_path), 16);
+        assert_eq!(offset_of!(LoomEngineConfig, dense_quant), 24);
+        assert_eq!(offset_of!(LoomEngineConfig, draft_model_dir), 32);
+        assert_eq!(offset_of!(LoomEngineConfig, pinned_budget_bytes), 40);
+        assert_eq!(offset_of!(LoomEngineConfig, vram_budget_gib), 48);
+        assert_eq!(offset_of!(LoomEngineConfig, ram_budget_gib), 56);
+        assert_eq!(offset_of!(LoomEngineConfig, device_id), 64);
+        assert_eq!(offset_of!(LoomEngineConfig, cpu_compute_cores), 68);
+        assert_eq!(offset_of!(LoomEngineConfig, max_layers_override), 72);
+        assert_eq!(offset_of!(LoomEngineConfig, dummy_weights), 76);
+        assert_eq!(offset_of!(LoomEngineConfig, auto_warmup), 77);
+        assert_eq!(offset_of!(LoomEngineConfig, reserved_pad), 78);
+        assert_eq!(offset_of!(LoomEngineConfig, overrides), 80);
+        assert_eq!(offset_of!(LoomEngineConfig, num_overrides), 88);
+        assert_eq!(offset_of!(LoomEngineConfig, reserved_abi_pad), 92);
 
         assert_eq!(size_of::<LoomLogprobEntry>(), 8);
         assert_eq!(align_of::<LoomLogprobEntry>(), 4);
@@ -1881,10 +1685,6 @@ mod tests {
         assert_eq!(offset_of!(LoomSamplingParams, presence_penalty), 36);
         assert_eq!(offset_of!(LoomSamplingParams, top_logprobs), 40);
         assert_eq!(offset_of!(LoomSamplingParams, return_logprobs), 44);
-
-        assert_eq!(size_of::<LoomDecodeBatchDesc>(), 48);
-        assert_eq!(align_of::<LoomDecodeBatchDesc>(), 8);
-        assert_eq!(offset_of!(LoomDecodeBatchDesc, sampling), 40);
 
         assert_eq!(size_of::<LoomStepOutput>(), 32);
         assert_eq!(align_of::<LoomStepOutput>(), 8);
@@ -1966,21 +1766,38 @@ mod tests {
             .expect("create_seq");
         assert_eq!(matched, 0);
 
-        let batch = PrefillBatch::single(1, 0, &[120000, 802, 8778, 299, 12749, 341]);
         let sampling = SamplingParams::greedy();
-        let first_tokens = engine
-            .step_prefill(&batch, &sampling)
-            .expect("step_prefill");
-        assert_eq!(first_tokens, vec![42]);
+        let prompt = [120000, 802, 8778, 299, 12749, 341];
+        let first_out = engine
+            .step_unified(&[UnifiedSeqInput {
+                seq_id: 1,
+                tokens: &prompt,
+                pos_offset: 0,
+                draft_k: 0,
+                is_prefill_chunk: true,
+                emit_next_token: true,
+                sampling,
+            }])
+            .expect("step_unified prefill");
+        assert_eq!(first_out, vec![vec![42]]);
 
-        let mut last = first_tokens[0];
-        for step in 0..4 {
+        let mut last = first_out[0][0];
+        let base_pos = prompt.len() as u32;
+        for step in 0..4u32 {
             let accepted = engine
-                .step_decode_verify(&[1], &[last], &[0], &[sampling])
-                .expect("step_decode_verify");
+                .step_unified(&[UnifiedSeqInput {
+                    seq_id: 1,
+                    tokens: &[last],
+                    pos_offset: base_pos + step,
+                    draft_k: 0,
+                    is_prefill_chunk: false,
+                    emit_next_token: true,
+                    sampling,
+                }])
+                .expect("step_unified decode");
             assert_eq!(accepted.len(), 1);
             assert_eq!(accepted[0].len(), 1);
-            assert_eq!(accepted[0][0], 42 + step + 1);
+            assert_eq!(accepted[0][0], 42 + step as i32 + 1);
             last = accepted[0][0];
         }
 
@@ -2024,19 +1841,26 @@ mod tests {
         let mut handle: *mut LoomEngineOpaque = ptr::null_mut();
         let mut caps = LoomModelCapabilities::default();
         let mut bad_cfg = LoomEngineConfig {
+            struct_size: 12,
+            set_flags: LOOM_CFG_HAS_MAX_LAYERS | LOOM_CFG_HAS_CPU_CORES,
             hf_model_dir: ptr::null(),
             config_toml_path: ptr::null(),
+            dense_quant: ptr::null(),
+            draft_model_dir: ptr::null(),
+            pinned_budget_bytes: 0,
+            vram_budget_gib: 0.0,
+            ram_budget_gib: 0.0,
+            device_id: 0,
+            cpu_compute_cores: 2,
             max_layers_override: 2,
             dummy_weights: true,
-            enable_trace: false,
-            cpu_compute_cores: 2,
-            pinned_budget_bytes: 0,
-            device_id: 0,
-            reserved_pad: 0,
-            struct_size: 12,
+            auto_warmup: true,
+            reserved_pad: [0; 2],
+            overrides: ptr::null(),
+            num_overrides: 0,
             reserved_abi_pad: 0,
         };
-        let st = unsafe { loom_engine_init_v2(&bad_cfg, &mut handle, &mut caps) };
+        let st = unsafe { loom_engine_init(&bad_cfg, &mut handle, &mut caps) };
         assert_eq!(st, LoomStatus::ErrInvalidArg as c_int);
         assert!(handle.is_null());
         let diag = last_error();
@@ -2045,20 +1869,27 @@ mod tests {
             "expected struct_size diagnostic in loom_last_error(), got: {diag}"
         );
 
-        // struct_size == 0 must also be rejected on strict loom_engine_init_v2!
+        // struct_size == 0 must also be rejected on strict loom_engine_init.
         bad_cfg.struct_size = 0;
-        let st0 = unsafe { loom_engine_init_v2(&bad_cfg, &mut handle, &mut caps) };
+        let st0 = unsafe { loom_engine_init(&bad_cfg, &mut handle, &mut caps) };
         assert_eq!(st0, LoomStatus::ErrInvalidArg as c_int);
         assert!(last_error().contains("struct_size"));
 
-        // Non-zero reserved_abi_pad must also be rejected on loom_engine_init_v2!
+        // Non-zero reserved_abi_pad must also be rejected.
         bad_cfg.struct_size = size_of::<LoomEngineConfig>() as u32;
         bad_cfg.reserved_abi_pad = 1;
-        let st_pad = unsafe { loom_engine_init_v2(&bad_cfg, &mut handle, &mut caps) };
+        let st_pad = unsafe { loom_engine_init(&bad_cfg, &mut handle, &mut caps) };
         assert_eq!(st_pad, LoomStatus::ErrInvalidArg as c_int);
         assert!(last_error().contains("reserved_abi_pad"));
 
-        // Unknown seq_id must surface LOOM_ERR_NOT_FOUND + loom_last_error() via LoomError!
+        // Unknown set_flags bits must be rejected.
+        bad_cfg.reserved_abi_pad = 0;
+        bad_cfg.set_flags = 1 << 30;
+        let st_flags = unsafe { loom_engine_init(&bad_cfg, &mut handle, &mut caps) };
+        assert_eq!(st_flags, LoomStatus::ErrInvalidArg as c_int);
+        assert!(last_error().contains("set_flags"));
+
+        // Unknown seq_id must surface LOOM_ERR_NOT_FOUND + loom_last_error() via LoomError.
         let mut engine = LoomEngine::init(EngineInitConfig::dummy(2)).expect("engine init");
         assert!(last_error().is_empty());
         let err = engine
@@ -2074,18 +1905,6 @@ mod tests {
             .expect_err("unknown seq_id must fail");
         assert_eq!(err.status(), Some(LoomStatus::ErrNotFound));
         assert!(err.detail().is_some());
-    }
-
-    #[test]
-    fn prefill_batch_validation_rejects_bad_lengths() {
-        let bad = PrefillBatch {
-            seq_ids: vec![1],
-            cu_seqlens: vec![0, 5],
-            pos_offsets: vec![0],
-            token_ids: vec![1, 2, 3],
-            engram_hashes: None,
-        };
-        assert!(matches!(bad.validate(), Err(LoomError::InvalidArg(_))));
     }
 
     #[test]
@@ -2187,7 +2006,7 @@ mod tests {
                 seq_id: 50,
                 tokens: &[10, 11, 12],
                 pos_offset: 0,
-                draft_k: 3,
+                draft_k: 0,
                 is_prefill_chunk: true,
                 emit_next_token: true,
                 sampling: sp,

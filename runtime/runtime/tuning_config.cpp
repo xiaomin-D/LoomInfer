@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +12,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <vector>
 
 namespace loom::runtime {
@@ -50,395 +52,618 @@ std::atomic<int64_t>& active_touch_mode_atom() {
   return mode;
 }
 
-enum class LookupSource { kNone, kToml, kEnv };
+std::string trim_copy(const std::string& s) {
+  size_t a = 0;
+  while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+  size_t b = s.size();
+  while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+  return s.substr(a, b - a);
+}
 
-template <typename LookupFn>
-TuningConfig parse_tuning_impl(LookupFn&& resolve_src) {
+std::string lower_copy(std::string s) {
+  for (char& c : s) {
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  }
+  return s;
+}
+
+bool parse_override_list_str(const std::string& raw,
+                             std::unordered_map<std::string, std::string>& dst,
+                             std::string& err) {
+  if (raw.empty()) return true;
+  size_t pos = 0;
+  while (pos <= raw.size()) {
+    size_t comma = raw.find(',', pos);
+    if (comma == std::string::npos) comma = raw.size();
+    const std::string item = trim_copy(raw.substr(pos, comma - pos));
+    if (item.empty()) {
+      err = "LOOM_OVERRIDES contains an empty entry (expected comma-separated key=value pairs)";
+      return false;
+    }
+    const size_t eq = item.find('=');
+    if (eq == std::string::npos || eq == 0u) {
+      err = "LOOM_OVERRIDES entry '" + item + "' must have form key=value";
+      return false;
+    }
+    const std::string key = lower_copy(trim_copy(item.substr(0, eq)));
+    const std::string val = trim_copy(item.substr(eq + 1));
+    if (key.empty() || val.empty()) {
+      err = "LOOM_OVERRIDES entry '" + item + "' has empty key or value";
+      return false;
+    }
+    dst[key] = val;
+    if (comma == raw.size()) break;
+    pos = comma + 1;
+  }
+  return true;
+}
+
+bool apply_internal_override(const std::string& key,
+                             const std::string& val,
+                             TuningConfig& tc,
+                             std::string& err) {
+  auto parse_b = [&](bool& dst) -> bool {
+    if (!try_parse_bool(val, dst)) {
+      err = "override '" + key + "' expects a boolean (0/1/true/false/yes/no/on/off), got '" + val + "'";
+      return false;
+    }
+    return true;
+  };
+  auto parse_opt_b = [&](std::optional<bool>& dst) -> bool {
+    bool b = false;
+    if (!parse_b(b)) return false;
+    dst = b;
+    return true;
+  };
+  auto parse_i32 = [&](int32_t& dst, int32_t lo, int32_t hi) -> bool {
+    int32_t v = 0;
+    if (!try_parse_int32(val, v) || v < lo || v > hi) {
+      err = "override '" + key + "' expects an integer in [" + std::to_string(lo) + ", " +
+            std::to_string(hi) + "], got '" + val + "'";
+      return false;
+    }
+    dst = v;
+    return true;
+  };
+  auto parse_opt_i32 = [&](std::optional<int32_t>& dst, int32_t lo, int32_t hi) -> bool {
+    int32_t v = 0;
+    if (!parse_i32(v, lo, hi)) return false;
+    dst = v;
+    return true;
+  };
+  auto parse_opt_u32 = [&](std::optional<uint32_t>& dst, int32_t lo, int32_t hi) -> bool {
+    int32_t v = 0;
+    if (!parse_i32(v, lo, hi)) return false;
+    dst = static_cast<uint32_t>(v);
+    return true;
+  };
+  auto parse_opt_i64 = [&](std::optional<int64_t>& dst, int64_t lo, int64_t hi) -> bool {
+    int64_t v = 0;
+    if (!try_parse_int64(val, v) || v < lo || v > hi) {
+      err = "override '" + key + "' expects an integer in [" + std::to_string(lo) + ", " +
+            std::to_string(hi) + "], got '" + val + "'";
+      return false;
+    }
+    dst = v;
+    return true;
+  };
+  auto parse_f32 = [&](float& dst, float lo, bool strict_lo, float hi, bool strict_hi) -> bool {
+    float v = 0.0f;
+    if (!try_parse_float(val, v) ||
+        (strict_lo ? (v <= lo) : (v < lo)) ||
+        (strict_hi ? (v >= hi) : (v > hi))) {
+      err = "override '" + key + "' out of range, got '" + val + "'";
+      return false;
+    }
+    dst = v;
+    return true;
+  };
+  auto parse_opt_f32 = [&](std::optional<float>& dst, float lo, bool strict_lo, float hi, bool strict_hi) -> bool {
+    float v = 0.0f;
+    if (!parse_f32(v, lo, strict_lo, hi, strict_hi)) return false;
+    dst = v;
+    return true;
+  };
+  auto parse_f64 = [&](double& dst, double lo, bool strict_lo, double hi) -> bool {
+    double v = 0.0;
+    if (!try_parse_double(val, v) || (strict_lo ? (v <= lo) : (v < lo)) || v > hi) {
+      err = "override '" + key + "' out of range, got '" + val + "'";
+      return false;
+    }
+    dst = v;
+    return true;
+  };
+  auto parse_opt_f64 = [&](std::optional<double>& dst, double lo, bool strict_lo, double hi) -> bool {
+    double v = 0.0;
+    if (!parse_f64(v, lo, strict_lo, hi)) return false;
+    dst = v;
+    return true;
+  };
+
+  constexpr int32_t kI32Max = std::numeric_limits<int32_t>::max();
+  constexpr float kF32Max = std::numeric_limits<float>::max();
+
+  /* Engine / Prefix / Shuttle internal */
+  if (key == "prefix_cache_mb") return parse_opt_i32(tc.prefix_cache_mb, 0, kI32Max);
+  if (key == "prefix_checkpoint_interval") return parse_opt_i64(tc.prefix_checkpoint_interval, 0, std::numeric_limits<int64_t>::max());
+  if (key == "force_l2_layers") {
+    int32_t v = 0;
+    if (!parse_i32(v, 0, 1024)) return false;
+    tc.force_l2_layers = static_cast<uint32_t>(v);
+    return true;
+  }
+  if (key == "force_l3_layers") {
+    int32_t v = 0;
+    if (!parse_i32(v, 0, 1024)) return false;
+    tc.force_l3_layers = static_cast<uint32_t>(v);
+    return true;
+  }
+  if (key == "exclusive_l1_l2") return parse_opt_b(tc.exclusive_l1_l2);
+  if (key == "shuttle_calibrate") return parse_opt_b(tc.shuttle_calibrate);
+  if (key == "l3_lookahead_k") return parse_opt_i32(tc.l3_lookahead_k, 0, 16);
+
+  /* L1 Expert Cache Policy */
+  if (key == "vram_expert_cache_slots") return parse_opt_i32(tc.vram_expert_cache_slots, 0, kI32Max);
+  if (key == "vram_expert_cache_gib") return parse_opt_f64(tc.vram_expert_cache_gib, 0.0, false, kMaxSafeGib);
+  if (key == "cache_promote_k") return parse_opt_u32(tc.cache_promote_k, 0, kI32Max);
+  if (key == "cache_promote_fill") return parse_opt_u32(tc.cache_promote_fill, 0, kI32Max);
+  if (key == "cache_prefill_swap") return parse_opt_u32(tc.cache_prefill_swap, 0, kI32Max);
+  if (key == "cache_decay") return parse_opt_f32(tc.cache_decay, 0.0f, true, 1.0f, false);
+  if (key == "cache_hysteresis") return parse_opt_f32(tc.cache_hysteresis, 0.0f, false, kF32Max, false);
+  if (key == "cache_no_l2_penalty") return parse_opt_f32(tc.cache_no_l2_penalty, 1.0f, false, kF32Max, false);
+  if (key == "cache_touch_mode") return parse_i32(tc.cache_touch_mode, 0, 2);
+
+  /* Engram / Shared MoE / Speculative */
+  if (key == "engram") return parse_b(tc.engram);
+  if (key == "path_b_min_t") return parse_opt_i32(tc.path_b_min_t, 1, kI32Max);
+  if (key == "l2_gpu_split") return parse_opt_i32(tc.l2_gpu_split, 0, 80);
+  if (key == "tier_spec") return parse_opt_b(tc.tier_spec);
+  if (key == "tier_spec_marginal") return parse_b(tc.tier_spec_marginal);
+  if (key == "tier_spec_rej_floor") return parse_f64(tc.tier_spec_rej_floor, 0.0, false, std::numeric_limits<double>::max());
+  if (key == "spec_cache_isolation") return parse_opt_i32(tc.spec_cache_isolation, 0, 3);
+  if (key == "mtp_touch_mult") return parse_f32(tc.mtp_touch_mult, 0.0f, true, kF32Max, false);
+  if (key == "dualbus_l1_promote") return parse_opt_b(tc.dualbus_l1_promote);
+  if (key == "profile_layers") return parse_b(tc.profile_layers);
+
+  /* DeepSeek-V4.1 internal */
+  if (key == "dsv41_1la_t1") return parse_i32(tc.dsv41_1la_t1, 0, 16);
+  if (key == "dsv41_1la_t1_min_conf") return parse_i32(tc.dsv41_1la_t1_min_conf, 1, kI32Max);
+  if (key == "dsv41_1la_min_conf2") return parse_i32(tc.dsv41_1la_min_conf2, 1, kI32Max);
+  if (key == "dsv41_1la_l1_promote") return parse_opt_b(tc.dsv41_1la_l1_promote);
+  if (key == "dsv41_1la_stats") return parse_b(tc.dsv41_1la_stats);
+  if (key == "dsv41_l3_1la") return parse_opt_i32(tc.dsv41_l3_1la, 0, 4);
+  if (key == "dsv41_l3_lookahead_min_w") return parse_f32(tc.dsv41_l3_lookahead_min_w, 0.0f, false, kF32Max, false);
+  if (key == "dsv41_conf_thresh") return parse_opt_f32(tc.dsv41_conf_thresh, 0.0f, false, 1.0f, true);
+  if (key == "dsv41_force_mtp") return parse_b(tc.dsv41_force_mtp);
+  if (key == "dsv41_prewarm_mtp_l2") return parse_b(tc.dsv41_prewarm_mtp_l2);
+  if (key == "dsv41_l2_single_gpu") return parse_b(tc.dsv41_l2_single_gpu);
+  if (key == "dsv41_fastprof") return parse_b(tc.dsv41_fastprof);
+  if (key == "dsv41_dump_logits") {
+    tc.dsv41_dump_logits = val;
+    return true;
+  }
+
+  /* Hy4-Flash & DFly2 internal */
+  if (key == "dfly2_fp8") return parse_b(tc.dfly2_fp8);
+  if (key == "dfly2_lm_head_nvfp4") return parse_b(tc.dfly2_lm_head_nvfp4);
+  if (key == "hisparse_threshold") return parse_opt_i32(tc.hisparse_threshold, 0, kI32Max);
+  if (key == "hisparse_hot_cap") return parse_opt_i32(tc.hisparse_hot_cap, 0, kI32Max);
+  if (key == "layer_major_prefill") {
+    const std::string lo = lower_copy(val);
+    if (lo != "0" && lo != "1" && lo != "auto" && lo != "full") {
+      err = "override 'layer_major_prefill' must be one of 0/1/auto/full, got '" + val + "'";
+      return false;
+    }
+    tc.layer_major_prefill = lo;
+    return true;
+  }
+  if (key == "hy4_dualbus_pct") return parse_opt_i32(tc.hy4_dualbus_pct, 0, 90);
+  if (key == "cpu_emulate_w4a4") return parse_b(tc.cpu_emulate_w4a4);
+  if (key == "lm_head_f32") return parse_b(tc.lm_head_f32);
+  if (key == "lm_head_fp8") return parse_b(tc.lm_head_fp8);
+  if (key == "backbone_fp8") return parse_b(tc.backbone_fp8);
+  if (key == "kv_b_fp8") return parse_b(tc.kv_b_fp8);
+  if (key == "embed_vram") return parse_b(tc.embed_vram);
+  if (key == "adaptive_k") return parse_b(tc.adaptive_k);
+  if (key == "conf_adaptive_k") return parse_b(tc.conf_adaptive_k);
+  if (key == "tree_spec") return parse_b(tc.tree_spec);
+  if (key == "lookahead_moe") return parse_opt_b(tc.lookahead_moe);
+  if (key == "lookahead_k") return parse_opt_i32(tc.lookahead_k, 0, 4);
+  if (key == "kv_prefetch") return parse_b(tc.kv_prefetch);
+  if (key == "batch_adaptive_k") return parse_b(tc.batch_adaptive_k);
+  if (key == "decode_nvfp4_moe") return parse_b(tc.decode_nvfp4_moe);
+
+  /* Qwen4 internal */
+  if (key == "qwen4_lmhead_quant") {
+    const std::string lo = lower_copy(val);
+    if (lo != "auto" && lo != "bf16" && lo != "fp8") {
+      err = "override 'qwen4_lmhead_quant' must be auto/bf16/fp8, got '" + val + "'";
+      return false;
+    }
+    tc.qwen4_lmhead_quant = lo;
+    return true;
+  }
+  if (key == "qwen4_dflash2_dense_quant") {
+    const std::string lo = lower_copy(val);
+    if (lo != "auto" && lo != "bf16" && lo != "fp8" && lo != "mxfp8") {
+      err = "override 'qwen4_dflash2_dense_quant' must be auto/bf16/fp8/mxfp8, got '" + val + "'";
+      return false;
+    }
+    tc.qwen4_dflash2_dense_quant = lo;
+    return true;
+  }
+  if (key == "qwen4_dflash2_bf16_lmhead") return parse_b(tc.qwen4_dflash2_bf16_lmhead);
+  if (key == "qwen4_dflash2_nvfp4_lmhead") return parse_b(tc.qwen4_dflash2_nvfp4_lmhead);
+  if (key == "qwen4_cuda_graph") return parse_opt_b(tc.qwen4_cuda_graph);
+  if (key == "qwen4_sm120_mxfp8") return parse_b(tc.qwen4_sm120_mxfp8);
+  if (key == "qwen4_shuttle_kv") return parse_b(tc.qwen4_shuttle_kv);
+  if (key == "qwen4_v2_pools") return parse_b(tc.qwen4_v2_pools);
+  if (key == "qwen4_l1_indirect") return parse_b(tc.qwen4_l1_indirect);
+  if (key == "qwen4_force_l1_cache") return parse_b(tc.qwen4_force_l1_cache);
+  if (key == "qwen4_embed_in_ram") return parse_b(tc.qwen4_embed_in_ram);
+  if (key == "qwen4_ple_tier") {
+    const std::string lo = lower_copy(val);
+    if (lo != "auto" && lo != "ram" && lo != "l2" && lo != "1" && lo != "nvme" && lo != "l3" && lo != "0") {
+      err = "override 'qwen4_ple_tier' must be auto/ram/l2/nvme/l3, got '" + val + "'";
+      return false;
+    }
+    tc.qwen4_ple_tier = lo;
+    return true;
+  }
+  if (key == "qwen4_ple_prefault") return parse_b(tc.qwen4_ple_prefault);
+  if (key == "ple_direct_io") return parse_opt_b(tc.ple_direct_io);
+  if (key == "ple_cache_mb") return parse_opt_i32(tc.ple_cache_mb, 0, kI32Max);
+  if (key == "qwen4_l3_lookahead") return parse_opt_i32(tc.qwen4_l3_lookahead, 0, 64);
+  if (key == "qwen4_l3_lookahead_minw") return parse_opt_f32(tc.qwen4_l3_lookahead_minw, 0.0f, false, kF32Max, false);
+  if (key == "shuttle_kv_l2_pages") return parse_opt_i64(tc.shuttle_kv_l2_pages, 0, 32768);
+  if (key == "qwen4_mtp_verbose") return parse_b(tc.qwen4_mtp_verbose);
+  if (key == "qwen4_mtp_pos_offset") return parse_opt_i32(tc.qwen4_mtp_pos_offset, -1024, 1024);
+  if (key == "qwen4_mtp_min_prob") return parse_opt_f32(tc.qwen4_mtp_min_prob, 0.0f, false, 1.0f, false);
+  if (key == "qwen4_mtp_bf16") return parse_b(tc.qwen4_mtp_bf16);
+  if (key == "qwen4_mtp_bf16_lmhead") return parse_b(tc.qwen4_mtp_bf16_lmhead);
+  if (key == "qwen4_mtp_nvfp4_lmhead") return parse_b(tc.qwen4_mtp_nvfp4_lmhead);
+  if (key == "qwen4_sm120_nvfp4_draft_lmhead") return parse_b(tc.qwen4_sm120_nvfp4_draft_lmhead);
+
+  /* Kernel ablation switches (pushed via LoomKernelConfig) */
+  if (key == "dsv41_strict_tc") return parse_i32(tc.kernel_cfg.dsv41_strict_tc, 0, 2);
+  if (key == "bf16_tc_decode") return parse_b(tc.kernel_cfg.bf16_tc_decode);
+  if (key == "bf16_tc_gsk") return parse_b(tc.kernel_cfg.bf16_tc_gsk);
+  if (key == "bf16_tc_lmhead") return parse_b(tc.kernel_cfg.bf16_tc_lmhead);
+  if (key == "ihc_split") return parse_b(tc.kernel_cfg.ihc_split);
+  if (key == "qwen4_fp8_moe_tc") return parse_b(tc.kernel_cfg.qwen4_fp8_moe_tc);
+  if (key == "qwen4_moe_w4a4") return parse_b(tc.kernel_cfg.qwen4_moe_w4a4);
+  if (key == "sm120_fp4_tc_decode") return parse_b(tc.kernel_cfg.sm120_fp4_tc_decode);
+  if (key == "sm120_fp8_prefill_tc") return parse_b(tc.kernel_cfg.sm120_fp8_prefill_tc);
+  if (key == "sm120_mxfp8_decode") return parse_b(tc.kernel_cfg.sm120_mxfp8_decode);
+
+  err = "unknown internal override key '" + key + "'";
+  return false;
+}
+
+template <typename EnvLookupFn>
+bool parse_tuning_strict(EnvLookupFn&& resolve_env,
+                         const LoomTomlConfig* toml,
+                         const LoomEngineConfig* cli_cfg,
+                         bool allow_active_toml_fallback,
+                         TuningConfig& out,
+                         std::string& err) {
   TuningConfig tc{};
   std::string s;
 
-  auto resolve = [&](const char* name, std::string& out) -> bool {
-    return resolve_src(name, out) != LookupSource::kNone;
+  auto resolve = [&](const char* name, std::string& val_out) -> bool {
+    val_out.clear();
+    if (resolve_env(name, val_out)) return true;
+    if (toml != nullptr) {
+      auto it = toml->env_defaults.find(name);
+      if (it != toml->env_defaults.end() && !it->second.empty()) {
+        val_out = it->second;
+        return true;
+      }
+      return false;
+    }
+    return allow_active_toml_fallback ? lookup_active_toml_env(name, val_out) : false;
+  };
+
+  auto req_bool = [&](const char* name, bool& dst) -> bool {
+    if (!resolve(name, s)) return true;
+    if (!try_parse_bool(s, dst)) {
+      err = std::string(name) + " expects a boolean (0/1/true/false/yes/no/on/off), got '" + s + "'";
+      return false;
+    }
+    return true;
+  };
+  auto req_opt_bool = [&](const char* name, std::optional<bool>& dst) -> bool {
+    if (!resolve(name, s)) return true;
+    bool b = false;
+    if (!try_parse_bool(s, b)) {
+      err = std::string(name) + " expects a boolean (0/1/true/false/yes/no/on/off), got '" + s + "'";
+      return false;
+    }
+    dst = b;
+    return true;
+  };
+  auto req_i32 = [&](const char* name, int32_t& dst, int32_t lo, int32_t hi) -> bool {
+    if (!resolve(name, s)) return true;
+    int32_t v = 0;
+    if (!try_parse_int32(s, v) || v < lo || v > hi) {
+      err = std::string(name) + " expects an integer in [" + std::to_string(lo) + ", " +
+            std::to_string(hi) + "], got '" + s + "'";
+      return false;
+    }
+    dst = v;
+    return true;
+  };
+  auto req_opt_i32 = [&](const char* name, std::optional<int32_t>& dst, int32_t lo, int32_t hi) -> bool {
+    if (!resolve(name, s)) return true;
+    int32_t v = 0;
+    if (!try_parse_int32(s, v) || v < lo || v > hi) {
+      err = std::string(name) + " expects an integer in [" + std::to_string(lo) + ", " +
+            std::to_string(hi) + "], got '" + s + "'";
+      return false;
+    }
+    dst = v;
+    return true;
+  };
+  auto req_f64 = [&](const char* name, double& dst, double lo, bool strict_lo, double hi) -> bool {
+    if (!resolve(name, s)) return true;
+    double v = 0.0;
+    if (!try_parse_double(s, v) || (strict_lo ? (v <= lo) : (v < lo)) || v > hi) {
+      err = std::string(name) + " expects a finite number " + (strict_lo ? "> " : ">= ") +
+            std::to_string(lo) + " and <= " + std::to_string(hi) + ", got '" + s + "'";
+      return false;
+    }
+    dst = v;
+    return true;
+  };
+  auto req_opt_f64 = [&](const char* name, std::optional<double>& dst, double lo, bool strict_lo, double hi) -> bool {
+    if (!resolve(name, s)) return true;
+    double v = 0.0;
+    if (!try_parse_double(s, v) || (strict_lo ? (v <= lo) : (v < lo)) || v > hi) {
+      err = std::string(name) + " expects a finite number " + (strict_lo ? "> " : ">= ") +
+            std::to_string(lo) + " and <= " + std::to_string(hi) + ", got '" + s + "'";
+      return false;
+    }
+    dst = v;
+    return true;
   };
   auto get_str = [&](const char* name) -> std::string {
-    s.clear();
     return resolve(name, s) ? s : std::string();
   };
-  auto get_str_alias = [&](const char* primary, const char* legacy) -> std::string {
-    std::string a, b;
-    const LookupSource sa = resolve_src(primary, a);
-    const LookupSource sb = resolve_src(legacy, b);
-    if (sa == LookupSource::kEnv && sb == LookupSource::kEnv && a != b) {
-      std::fprintf(stderr,
-                   "[Loom][Config] Warning: conflicting env vars %s='%s' and %s='%s'; using %s\n",
-                   primary, a.c_str(), legacy, b.c_str(), primary);
-    }
-    if (sa == LookupSource::kEnv) return a;
-    if (sb == LookupSource::kEnv) return b;
-    if (sa == LookupSource::kToml) return a;
-    if (sb == LookupSource::kToml) return b;
-    return std::string();
-  };
-  auto get_bool = [&](const char* name, bool def) -> bool {
-    s.clear();
-    return resolve(name, s) ? parse_bool_str(s) : def;
-  };
-  auto get_bool_alias = [&](const char* primary, const char* legacy, bool def) -> bool {
-    std::string a, b;
-    const LookupSource sa = resolve_src(primary, a);
-    const LookupSource sb = resolve_src(legacy, b);
-    if (sa == LookupSource::kEnv && sb == LookupSource::kEnv &&
-        parse_bool_str(a) != parse_bool_str(b)) {
-      std::fprintf(stderr,
-                   "[Loom][Config] Warning: conflicting env vars %s=%s and %s=%s; using %s\n",
-                   primary, a.c_str(), legacy, b.c_str(), primary);
-    }
-    if (sa == LookupSource::kEnv) return parse_bool_str(a);
-    if (sb == LookupSource::kEnv) return parse_bool_str(b);
-    if (sa == LookupSource::kToml) return parse_bool_str(a);
-    if (sb == LookupSource::kToml) return parse_bool_str(b);
-    return def;
-  };
-  auto get_pos_or_dis = [&](const char* pos_env, const char* dis_env, const char* dis_env2,
-                            bool default_enabled) -> bool {
-    std::string vp, vd1, vd2;
-    const LookupSource sp = resolve_src(pos_env, vp);
-    const LookupSource sd1 = resolve_src(dis_env, vd1);
-    const LookupSource sd2 = dis_env2 ? resolve_src(dis_env2, vd2) : LookupSource::kNone;
-    if (sp == LookupSource::kEnv) {
-      const bool enabled = parse_bool_str(vp);
-      if (sd1 == LookupSource::kEnv && enabled != !parse_bool_str(vd1)) {
-        std::fprintf(stderr,
-                     "[Loom][Config] Warning: conflicting env vars %s=%s and %s=%s; using %s\n",
-                     pos_env, vp.c_str(), dis_env, vd1.c_str(), pos_env);
-      }
-      if (sd2 == LookupSource::kEnv && enabled != !parse_bool_str(vd2)) {
-        std::fprintf(stderr,
-                     "[Loom][Config] Warning: conflicting env vars %s=%s and %s=%s; using %s\n",
-                     pos_env, vp.c_str(), dis_env2, vd2.c_str(), pos_env);
-      }
-      return enabled;
-    }
-    if (sd1 == LookupSource::kEnv) {
-      const bool disabled = parse_bool_str(vd1);
-      if (sd2 == LookupSource::kEnv && disabled != parse_bool_str(vd2)) {
-        std::fprintf(stderr,
-                     "[Loom][Config] Warning: conflicting env vars %s=%s and %s=%s; using %s\n",
-                     dis_env, vd1.c_str(), dis_env2, vd2.c_str(), dis_env);
-      }
-      return !disabled;
-    }
-    if (sd2 == LookupSource::kEnv) return !parse_bool_str(vd2);
-    if (sp == LookupSource::kToml) return parse_bool_str(vp);
-    if (sd1 == LookupSource::kToml) return !parse_bool_str(vd1);
-    if (sd2 == LookupSource::kToml) return !parse_bool_str(vd2);
-    return default_enabled;
-  };
-  auto get_opt_bool = [&](const char* name) -> std::optional<bool> {
-    s.clear();
-    if (!resolve(name, s)) return std::nullopt;
-    return parse_bool_str(s);
-  };
-  auto get_int = [&](const char* name, int32_t def) -> int32_t {
-    s.clear();
-    int32_t v = 0;
-    return (resolve(name, s) && try_parse_int32(s, v)) ? v : def;
-  };
-  auto get_opt_int = [&](const char* name) -> std::optional<int32_t> {
-    s.clear();
-    int32_t v = 0;
-    if (!resolve(name, s) || !try_parse_int32(s, v)) return std::nullopt;
-    return v;
-  };
-  auto get_opt_long = [&](const char* name) -> std::optional<int64_t> {
-    s.clear();
-    int64_t v = 0;
-    if (!resolve(name, s) || !try_parse_int64(s, v)) return std::nullopt;
-    return v;
-  };
-  auto get_double_nonneg = [&](const char* name, double def, double max_val = std::numeric_limits<double>::max()) -> double {
-    s.clear();
-    double v = 0.0;
-    if (!resolve(name, s) || !try_parse_double(s, v)) return def;
-    return (v >= 0.0 && v <= max_val) ? v : def;
-  };
-  auto get_opt_double_pos = [&](const char* name, double max_val = std::numeric_limits<double>::max()) -> std::optional<double> {
-    s.clear();
-    double v = 0.0;
-    if (!resolve(name, s) || !try_parse_double(s, v)) return std::nullopt;
-    if (v > 0.0 && v <= max_val) return v;
-    return std::nullopt;
-  };
-  auto get_opt_double_nonneg = [&](const char* name, double max_val = std::numeric_limits<double>::max()) -> std::optional<double> {
-    s.clear();
-    double v = 0.0;
-    if (!resolve(name, s) || !try_parse_double(s, v)) return std::nullopt;
-    if (v >= 0.0 && v <= max_val) return v;
-    return std::nullopt;
-  };
-  auto get_opt_gib_signed = [&](const char* name) -> std::optional<double> {
-    s.clear();
-    double v = 0.0;
-    if (!resolve(name, s) || !try_parse_double(s, v)) return std::nullopt;
-    if (v <= kMaxSafeGib) return v;
-    return std::nullopt;
-  };
-  auto get_opt_float = [&](const char* name) -> std::optional<float> {
-    s.clear();
-    float v = 0.0f;
-    if (!resolve(name, s) || !try_parse_float(s, v)) return std::nullopt;
-    return v;
-  };
 
-  /* Engine & Loader */
-  tc.cuda_device = get_int("LOOM_CUDA_DEVICE", 0);
-  tc.pin_driver_thread = get_bool("LOOM_PIN_DRIVER_THREAD", false);
-  if (auto lt = get_opt_int("LOOM_LOADER_THREADS"); lt.has_value() && *lt >= 1) {
-    tc.loader_threads = std::min<int32_t>(*lt, 32);
-  }
+  constexpr int32_t kI32Max = std::numeric_limits<int32_t>::max();
+
+  /* 1. Engine & Loader (Stable) */
+  if (!req_i32("LOOM_CUDA_DEVICE", tc.cuda_device, 0, 1024)) return false;
+  if (!req_bool("LOOM_PIN_DRIVER_THREAD", tc.pin_driver_thread)) return false;
+  if (!req_i32("LOOM_LOADER_THREADS", tc.loader_threads, 1, 32)) return false;
   tc.cache_dir = get_str("LOOM_CACHE_DIR");
-  tc.max_active_seqs = get_opt_int("LOOM_MAX_ACTIVE_SEQS");
-  tc.max_seq_len = get_opt_int("LOOM_MAX_SEQ_LEN");
-  tc.prefix_cache_gib = get_opt_double_nonneg("LOOM_PREFIX_CACHE_GIB", kMaxSafeGib);
-  tc.prefix_cache_mb = get_opt_int("LOOM_PREFIX_CACHE_MB");
-  tc.prefix_checkpoint_interval = get_opt_long("LOOM_PREFIX_CHECKPOINT_INTERVAL");
-  tc.cuda_graph = get_bool("LOOM_CUDA_GRAPH", true);
+  if (!req_opt_i32("LOOM_MAX_ACTIVE_SEQS", tc.max_active_seqs, 1, 1024)) return false;
+  if (!req_opt_i32("LOOM_MAX_SEQ_LEN", tc.max_seq_len, 256, kI32Max)) return false;
+  if (!req_opt_f64("LOOM_PREFIX_CACHE_GIB", tc.prefix_cache_gib, 0.0, false, kMaxSafeGib)) return false;
+  if (!req_bool("LOOM_CUDA_GRAPH", tc.cuda_graph)) return false;
 
-  /* ShuttlePaging / Memory Hierarchy */
-  tc.vram_budget_gib = get_opt_double_pos("LOOM_VRAM_BUDGET_GIB", kMaxSafeGib);
-  tc.ram_budget_gib = get_opt_double_pos("LOOM_RAM_BUDGET_GIB", kMaxSafeGib);
-  tc.vram_headroom_mib = get_opt_int("LOOM_VRAM_HEADROOM_MIB");
-  tc.l2_expert_gib = get_opt_double_pos("LOOM_L2_EXPERT_GIB", kMaxSafeGib);
-  tc.l3_prefix_gib = get_double_nonneg("LOOM_L3_PREFIX_GIB", 8.0, kMaxSafeGib);
-  if (auto pw = get_opt_double_nonneg("LOOM_SHUTTLE_PREWARM_GIB", kMaxSafeGib); pw.has_value()) {
+  /* 2. ShuttlePaging / Memory Hierarchy (Stable) */
+  if (!req_opt_f64("LOOM_VRAM_BUDGET_GIB", tc.vram_budget_gib, 0.0, true, kMaxSafeGib)) return false;
+  if (!req_opt_f64("LOOM_RAM_BUDGET_GIB", tc.ram_budget_gib, 0.0, true, kMaxSafeGib)) return false;
+  if (!req_opt_i32("LOOM_VRAM_HEADROOM_MIB", tc.vram_headroom_mib, 256, kI32Max)) return false;
+  if (!req_opt_f64("LOOM_L2_EXPERT_GIB", tc.l2_expert_gib, 0.0, true, kMaxSafeGib)) return false;
+  if (!req_f64("LOOM_L3_PREFIX_GIB", tc.l3_prefix_gib, 0.0, false, kMaxSafeGib)) return false;
+  if (resolve("LOOM_SHUTTLE_PREWARM_GIB", s)) {
+    double pw = 0.0;
+    if (!try_parse_double(s, pw) || pw < 0.0 || pw > kMaxSafeGib) {
+      err = "LOOM_SHUTTLE_PREWARM_GIB expects a finite number in [0, 1048576], got '" + s + "'";
+      return false;
+    }
     tc.shuttle_prewarm_gib_explicit = true;
-    tc.shuttle_prewarm_gib = *pw;
+    tc.shuttle_prewarm_gib = pw;
   }
-  tc.l3_io_threads = get_opt_int("LOOM_L3_IO_THREADS");
-  tc.force_l2_layers = static_cast<uint32_t>(std::max<int32_t>(0, get_int("LOOM_FORCE_L2_LAYERS", 0)));
-  tc.force_l3_layers = static_cast<uint32_t>(std::max<int32_t>(0, get_int("LOOM_FORCE_L3_LAYERS", 0)));
-  tc.exclusive_l1_l2 = get_opt_bool("LOOM_EXCLUSIVE_L1_L2");
-  tc.shuttle_lazy_exclusive = get_opt_bool("LOOM_SHUTTLE_LAZY_EXCLUSIVE");
-  tc.shuttle_calibrate = get_opt_bool("LOOM_SHUTTLE_CALIBRATE");
+  if (!req_opt_i32("LOOM_L3_IO_THREADS", tc.l3_io_threads, 1, 32)) return false;
+  if (!req_opt_bool("LOOM_SHUTTLE_LAZY_EXCLUSIVE", tc.shuttle_lazy_exclusive)) return false;
   tc.l3_cache_dir = get_str("LOOM_L3_CACHE_DIR");
-  tc.l3_lookahead_k = get_opt_int("LOOM_L3_LOOKAHEAD_K");
-  tc.shuttle_profile = get_str_alias("LOOM_SHUTTLE_HOTSET_PROFILE", "LOOM_SHUTTLE_PROFILE");
-  tc.expert_profile = get_str("LOOM_EXPERT_PROFILE");
-  tc.expert_profile_path = get_str("LOOM_EXPERT_PROFILE_PATH");
-  tc.auto_warmup = get_bool("LOOM_AUTO_WARMUP", true);
-  tc.warmup_tokens = get_int("LOOM_WARMUP_TOKENS", 512);
-  tc.hotset = get_bool("LOOM_HOTSET", true);
+  tc.shuttle_profile = get_str("LOOM_SHUTTLE_HOTSET_PROFILE");
+  if (!req_bool("LOOM_AUTO_WARMUP", tc.auto_warmup)) return false;
+  if (!req_i32("LOOM_WARMUP_TOKENS", tc.warmup_tokens, 128, 1024)) return false;
+  if (!req_bool("LOOM_HOTSET", tc.hotset)) return false;
   tc.hotset_path = get_str("LOOM_HOTSET_PATH");
 
-  /* L1 Expert Cache Policy */
-  if (auto sl = get_opt_int("LOOM_VRAM_EXPERT_CACHE_SLOTS"); sl.has_value()) {
-    tc.vram_expert_cache_slots = std::max<int32_t>(0, *sl);
-  }
-  tc.vram_expert_cache_gib = get_opt_gib_signed("LOOM_VRAM_EXPERT_CACHE_GIB");
-  if (auto pk = get_opt_int("LOOM_CACHE_PROMOTE_K"); pk.has_value()) {
-    tc.cache_promote_k = static_cast<uint32_t>(std::max<int32_t>(0, *pk));
-  }
-  if (auto pf = get_opt_int("LOOM_CACHE_PROMOTE_FILL"); pf.has_value()) {
-    tc.cache_promote_fill = static_cast<uint32_t>(std::max<int32_t>(0, *pf));
-  }
-  if (auto ps = get_opt_int("LOOM_CACHE_PREFILL_SWAP"); ps.has_value()) {
-    tc.cache_prefill_swap = static_cast<uint32_t>(std::max<int32_t>(0, *ps));
-  }
-  if (auto dec = get_opt_float("LOOM_CACHE_DECAY");
-      dec.has_value() && std::isfinite(*dec) && *dec > 0.0f && *dec <= 1.0f) {
-    tc.cache_decay = *dec;
-  }
-  if (auto hyst = get_opt_float("LOOM_CACHE_HYSTERESIS");
-      hyst.has_value() && std::isfinite(*hyst) && *hyst >= 0.0f) {
-    tc.cache_hysteresis = *hyst;
-  }
-  if (auto nl2 = get_opt_float("LOOM_CACHE_NO_L2_PENALTY");
-      nl2.has_value() && std::isfinite(*nl2) && *nl2 >= 1.0f) {
-    tc.cache_no_l2_penalty = *nl2;
-  }
-  tc.cache_touch_mode = get_int("LOOM_CACHE_TOUCH_MODE", 2);
+  /* 3. Engram (Stable) */
+  if (!req_opt_i32("LOOM_ENGRAM_CACHE_MB", tc.engram_cache_mb, 0, kI32Max)) return false;
+  if (!req_opt_i32("LOOM_ENGRAM_IO_THREADS", tc.engram_io_threads, 1, 64)) return false;
 
-  /* Engram */
-  tc.engram_cache_mb = get_opt_int("LOOM_ENGRAM_CACHE_MB");
-  tc.engram_io_threads = get_opt_int("LOOM_ENGRAM_IO_THREADS");
-  s.clear();
-  tc.skip_engram = (resolve("LOOM_SKIP_ENGRAM", s) && s == "1");
+  /* 4. DeepSeek-V4.1-Flash (Stable + Debug) */
+  if (!req_opt_i32("LOOM_DSV41_1LA", tc.dsv41_1la, 0, 16)) return false;
+  if (!req_opt_i32("LOOM_DSV41_L3_LOOKAHEAD_K", tc.dsv41_l3_lookahead_k, 0, 16)) return false;
+  if (!req_opt_bool("LOOM_DSV41_TIER_SPEC", tc.dsv41_tier_spec)) return false;
+  if (!req_bool("LOOM_DSV41_DSPARK", tc.dsv41_dspark)) return false;
+  if (!req_bool("LOOM_DSV41_STEP_PROFILING", tc.dsv41_profile)) return false;
 
-  /* Shared MoE / Speculative Dispatch */
-  if (auto pb = get_opt_int("LOOM_PATH_B_MIN_T"); pb.has_value() && *pb >= 1) {
-    tc.path_b_min_t = *pb;
-  }
-  if (auto sp = get_opt_int("LOOM_L2_GPU_SPLIT"); sp.has_value()) {
-    tc.l2_gpu_split = std::clamp<int32_t>(*sp, 0, 80);
-  }
-  tc.tier_spec = get_opt_bool("LOOM_TIER_SPEC");
-  s.clear();
-  if (resolve("LOOM_TIER_SPEC_MARGINAL", s)) {
-    tc.tier_spec_marginal = (s != "0");
-  }
-  tc.tier_spec_rej_floor = get_double_nonneg("LOOM_TIER_SPEC_REJ_FLOOR", 2.0);
-  tc.spec_cache_isolation = get_opt_int("LOOM_SPEC_CACHE_ISOLATION");
-  if (auto mm = get_opt_float("LOOM_MTP_TOUCH_MULT"); mm.has_value() && std::isfinite(*mm) && *mm > 0.0f) {
-    tc.mtp_touch_mult = *mm;
-  }
-  s.clear();
-  if (resolve("LOOM_DUALBUS_L1_PROMOTE", s)) {
-    tc.dualbus_l1_promote = (s != "0");
-  }
+  /* 5. Hy4-Flash (Stable + Debug) */
+  if (!req_bool("LOOM_HY4_DFLY2", tc.hy4_dfly2)) return false;
+  if (!req_bool("LOOM_HY4_LOWBIT_KV", tc.hy4_lowbit_kv)) return false;
+  if (!req_bool("LOOM_HY4_STEP_PROFILING", tc.hy4_profile)) return false;
 
-  /* Shared Diagnostics */
-  tc.profile = get_bool("LOOM_PROFILE", false);
-  tc.profile_layers = get_bool("LOOM_PROFILE_LAYERS", false);
-
-  /* DeepSeek-V4.1-Flash */
-  tc.dsv41_1la = get_opt_int("LOOM_DSV41_1LA");
-  tc.dsv41_1la_t1 = get_int("LOOM_DSV41_1LA_T1", 1);
-  tc.dsv41_1la_t1_min_conf = std::max<int32_t>(1, get_int("LOOM_DSV41_1LA_T1_MIN_CONF", 2));
-  tc.dsv41_1la_min_conf2 = std::max<int32_t>(1, get_int("LOOM_DSV41_1LA_MIN_CONF2", 5));
-  s.clear();
-  if (resolve("LOOM_DSV41_1LA_L1_PROMOTE", s)) {
-    tc.dsv41_1la_l1_promote = (s != "0");
+  /* 6. Qwen4-MoE (Stable + Debug) */
+  tc.qwen4_dense_quant = lower_copy(trim_copy(get_str("LOOM_QWEN4_DENSE_QUANT")));
+  if (!tc.qwen4_dense_quant.empty() && tc.qwen4_dense_quant != "bf16" && tc.qwen4_dense_quant != "fp8") {
+    err = "LOOM_QWEN4_DENSE_QUANT must be 'bf16' or 'fp8', got '" + tc.qwen4_dense_quant + "'";
+    return false;
   }
-  s.clear();
-  tc.dsv41_1la_stats = (resolve("LOOM_DSV41_1LA_STATS", s) && !s.empty() && s[0] == '1');
-  tc.dsv41_l3_1la = get_opt_int("LOOM_DSV41_L3_1LA");
-  tc.dsv41_l3_lookahead_k = get_opt_int("LOOM_DSV41_L3_LOOKAHEAD_K");
-  if (auto mw = get_opt_float("LOOM_DSV41_L3_LOOKAHEAD_MIN_W"); mw.has_value()) {
-    tc.dsv41_l3_lookahead_min_w = *mw;
-  }
-  if (auto ct = get_opt_float("LOOM_DSV41_CONF_THRESH");
-      ct.has_value() && std::isfinite(*ct) && *ct >= 0.0f && *ct < 1.0f) {
-    tc.dsv41_conf_thresh = *ct;
-  }
-  tc.dsv41_tier_spec = get_opt_bool("LOOM_DSV41_TIER_SPEC");
-  const bool dsv41_dspark_en =
-      get_pos_or_dis("LOOM_DSV41_DSPARK", "LOOM_DSV41_DISABLE_DSPARK", "LOOM_DSV41_SKIP_MTP", true);
-  tc.dsv41_disable_dspark = !dsv41_dspark_en;
-  tc.dsv41_skip_mtp = false;
-  tc.dsv41_force_mtp = get_bool("LOOM_DSV41_FORCE_MTP", false);
-  tc.dsv41_prewarm_mtp_l2 = get_bool("LOOM_DSV41_PREWARM_MTP_L2", true);
-  tc.dsv41_l2_single_gpu = get_bool("LOOM_DSV41_L2_SINGLE_GPU", false);
-  tc.dsv41_profile = get_bool_alias("LOOM_DSV41_STEP_PROFILING", "LOOM_DSV41_PROFILE", false);
-  tc.dsv41_fastprof = get_bool("LOOM_DSV41_FASTPROF", false);
-  tc.dsv41_dump_logits = get_str("LOOM_DSV41_DUMP_LOGITS");
-
-  /* Hy4-Flash & DFly2 */
-  tc.dfly2_fp8 = get_bool("LOOM_DFLY2_FP8", true);
-  s.clear();
-  if (resolve("LOOM_DFLY2_LM_HEAD_NVFP4", s)) {
-    tc.dfly2_lm_head_nvfp4 = (s != "0");
-  }
-  tc.hisparse_threshold = get_opt_int("LOOM_HISPARSE_THRESHOLD");
-  tc.hisparse_hot_cap = get_opt_int("LOOM_HISPARSE_HOT_CAP");
-  tc.layer_major_prefill = get_str("LOOM_LAYER_MAJOR_PREFILL");
-  tc.hy4_disable_dfly2 = !get_pos_or_dis("LOOM_HY4_DFLY2", "LOOM_HY4_DISABLE_DFLY2", nullptr, true);
-  tc.hy4_lowbit_kv = get_bool("LOOM_HY4_LOWBIT_KV", true);
-  tc.kv_lowbit = get_opt_bool("LOOM_KV_LOWBIT");
-  tc.hy4_profile = get_bool_alias("LOOM_HY4_STEP_PROFILING", "LOOM_HY4_PROFILE", false);
-  if (auto dp = get_opt_int("LOOM_HY4_DUALBUS_PCT"); dp.has_value()) {
-    tc.hy4_dualbus_pct = std::clamp<int32_t>(*dp, 0, 90);
-  }
-  tc.cpu_emulate_w4a4 = get_bool("LOOM_CPU_EMULATE_W4A4", true);
-  tc.lm_head_f32 = get_bool("LOOM_LM_HEAD_F32", false);
-  tc.lm_head_fp8 = get_bool("LOOM_LM_HEAD_FP8", false);
-  tc.backbone_fp8 = get_bool("LOOM_BACKBONE_FP8", true);
-  tc.kv_b_fp8 = get_bool("LOOM_KV_B_FP8", true);
-  tc.embed_vram = get_bool("LOOM_EMBED_VRAM", false);
-  tc.adaptive_k = get_bool("LOOM_ADAPTIVE_K", true);
-  tc.conf_adaptive_k = get_bool("LOOM_CONF_ADAPTIVE_K", true);
-  tc.tree_spec = get_bool("LOOM_TREE_SPEC", true);
-  tc.lookahead_moe = get_opt_bool("LOOM_LOOKAHEAD_MOE");
-  if (auto lk = get_opt_int("LOOM_LOOKAHEAD_K"); lk.has_value()) {
-    tc.lookahead_k = std::clamp<int32_t>(*lk, 0, 4);
-  }
-  tc.kv_prefetch = get_bool("LOOM_KV_PREFETCH", true);
-  tc.batch_adaptive_k = get_bool("LOOM_BATCH_ADAPTIVE_K", true);
-  tc.decode_nvfp4_moe = get_bool("LOOM_DECODE_NVFP4_MOE", true);
-
-  /* Qwen4-MoE, MTP & DFlash2 */
-  tc.qwen4_dense_quant = get_str("LOOM_QWEN4_DENSE_QUANT");
-  tc.qwen4_lmhead_quant = get_str("LOOM_QWEN4_LMHEAD_QUANT");
   tc.dflash2_dir = get_str("LOOM_DFLASH2_DIR");
-  tc.qwen4_dflash2_dir = get_str("LOOM_QWEN4_DFLASH2_DIR");
-  tc.draft_model_dir = get_str("LOOM_DRAFT_MODEL_DIR");
-  const bool qwen4_dflash2_en =
-      get_pos_or_dis("LOOM_QWEN4_DFLASH2", "LOOM_DISABLE_DFLASH2", "LOOM_QWEN4_DISABLE_DFLASH2", true);
-  tc.disable_dflash2 = !qwen4_dflash2_en;
-  tc.qwen4_disable_dflash2 = false;
-  const bool qwen4_mtp_en = get_pos_or_dis("LOOM_QWEN4_MTP", "LOOM_QWEN4_DISABLE_MTP", nullptr, true);
-  tc.qwen4_mtp = qwen4_mtp_en;
-  tc.qwen4_disable_mtp = !qwen4_mtp_en;
-  tc.qwen4_batch_min_b = get_opt_int("LOOM_QWEN4_BATCH_MIN_B");
-  tc.qwen4_dflash2_max_ctx = get_opt_int("LOOM_QWEN4_DFLASH2_MAX_CTX");
-  tc.qwen4_dflash2_min_prob = get_opt_double_nonneg("LOOM_QWEN4_DFLASH2_MIN_PROB");
-  tc.qwen4_dflash2_dense_quant = get_str("LOOM_QWEN4_DFLASH2_DENSE_QUANT");
-  tc.qwen4_dflash2_bf16_lmhead = get_bool("LOOM_QWEN4_DFLASH2_BF16_LMHEAD", false);
-  tc.qwen4_dflash2_nvfp4_lmhead = get_bool("LOOM_QWEN4_DFLASH2_NVFP4_LMHEAD", false);
-  tc.qwen4_kv_fp8 = get_bool("LOOM_QWEN4_KV_FP8", true);
-  tc.qwen4_profile = get_bool_alias("LOOM_QWEN4_STEP_PROFILING", "LOOM_QWEN4_PROFILE", false);
-  tc.qwen4_cuda_graph = get_opt_bool("LOOM_QWEN4_CUDA_GRAPH");
-  tc.qwen4_sm120_mxfp8 = get_bool("LOOM_QWEN4_SM120_MXFP8", true);
-  tc.qwen4_shuttle_kv = get_bool("LOOM_QWEN4_SHUTTLE_KV", false);
-  tc.qwen4_v2_pools = get_bool("LOOM_QWEN4_V2_POOLS", true);
-  tc.qwen4_l1_indirect = get_bool("LOOM_QWEN4_L1_INDIRECT", true);
-  tc.qwen4_force_l1_cache = get_bool("LOOM_QWEN4_FORCE_L1_CACHE", false);
-  tc.qwen4_embed_in_ram = get_bool("LOOM_QWEN4_EMBED_IN_RAM", false);
-  tc.qwen4_ple_tier = get_str("LOOM_QWEN4_PLE_TIER");
-  tc.qwen4_ple_prefault = get_bool("LOOM_QWEN4_PLE_PREFAULT", true);
-  tc.ple_direct_io = get_opt_bool("LOOM_PLE_DIRECT_IO");
-  tc.ple_cache_mb = get_opt_int("LOOM_PLE_CACHE_MB");
-  if (auto lk = get_opt_int("LOOM_QWEN4_L3_LOOKAHEAD"); lk.has_value()) {
-    tc.qwen4_l3_lookahead = std::max<int32_t>(0, *lk);
-  }
-  tc.qwen4_l3_lookahead_minw = get_opt_float("LOOM_QWEN4_L3_LOOKAHEAD_MINW");
-  tc.shuttle_kv_l2_pages = get_opt_long("LOOM_SHUTTLE_KV_L2_PAGES");
-  tc.qwen4_mtp_verbose = get_bool("LOOM_QWEN4_MTP_VERBOSE", false);
-  tc.qwen4_mtp_pos_offset = get_opt_int("LOOM_QWEN4_MTP_POS_OFFSET");
-  tc.qwen4_mtp_min_prob = get_opt_float("LOOM_QWEN4_MTP_MIN_PROB");
-  tc.qwen4_mtp_bf16 = get_bool("LOOM_QWEN4_MTP_BF16", false);
-  tc.qwen4_mtp_bf16_lmhead = get_bool("LOOM_QWEN4_MTP_BF16_LMHEAD", false);
-  tc.qwen4_mtp_nvfp4_lmhead = get_bool("LOOM_QWEN4_MTP_NVFP4_LMHEAD", false);
-  tc.qwen4_sm120_nvfp4_draft_lmhead = get_bool("LOOM_QWEN4_SM120_NVFP4_DRAFT_LMHEAD", true);
+  if (!req_bool("LOOM_QWEN4_DFLASH2", tc.qwen4_dflash2)) return false;
+  if (!req_bool("LOOM_QWEN4_MTP", tc.qwen4_mtp)) return false;
+  if (!req_opt_i32("LOOM_QWEN4_BATCH_MIN_B", tc.qwen4_batch_min_b, 2, 32)) return false;
+  if (!req_opt_i32("LOOM_QWEN4_DFLASH2_MAX_CTX", tc.qwen4_dflash2_max_ctx, 2048, 1048576)) return false;
+  if (!req_opt_f64("LOOM_QWEN4_DFLASH2_MIN_PROB", tc.qwen4_dflash2_min_prob, 0.0, false, 1.0)) return false;
+  if (!req_bool("LOOM_QWEN4_KV_FP8", tc.qwen4_kv_fp8)) return false;
+  if (!req_bool("LOOM_QWEN4_STEP_PROFILING", tc.qwen4_profile)) return false;
 
-  return tc;
+  /* 7. Shared Diagnostics (Debug) */
+  if (!req_bool("LOOM_PROFILE", tc.profile)) return false;
+
+  /* 7b. Retired v0.1.0 Tier-1 env vars: emit explicit deprecation warnings and preserve fallback
+   *     semantics when the canonical replacement variable is not set. */
+  auto apply_deprecated_disable = [&](const char* old_var, const char* new_var, bool& target) -> bool {
+    std::string old_val;
+    if (!resolve_env(old_var, old_val)) return true;
+    bool disabled = false;
+    if (!try_parse_bool(old_val, disabled)) {
+      err = std::string(old_var) + " expects a boolean (0/1/true/false), got '" + old_val + "'";
+      return false;
+    }
+    std::fprintf(stderr,
+                 "[Loom][Config] DEPRECATED: %s is deprecated; use %s=%d instead.\n",
+                 old_var, new_var, disabled ? 0 : 1);
+    std::string canonical_val;
+    if (!resolve_env(new_var, canonical_val)) {
+      target = !disabled;
+    }
+    return true;
+  };
+  if (!apply_deprecated_disable("LOOM_DISABLE_DFLASH2", "LOOM_QWEN4_DFLASH2", tc.qwen4_dflash2)) return false;
+  if (!apply_deprecated_disable("LOOM_QWEN4_DISABLE_DFLASH2", "LOOM_QWEN4_DFLASH2", tc.qwen4_dflash2)) return false;
+  if (!apply_deprecated_disable("LOOM_QWEN4_DISABLE_MTP", "LOOM_QWEN4_MTP", tc.qwen4_mtp)) return false;
+  if (!apply_deprecated_disable("LOOM_DSV41_DISABLE_DSPARK", "LOOM_DSV41_DSPARK", tc.dsv41_dspark)) return false;
+  if (!apply_deprecated_disable("LOOM_HY4_DISABLE_DFLY2", "LOOM_HY4_DFLY2", tc.hy4_dfly2)) return false;
+  if (resolve_env("LOOM_PREFIX_CACHE_MB", s)) {
+    double mb = 0.0;
+    if (!try_parse_double(s, mb) || mb < 0.0 || mb > kMaxSafeGib * 1024.0) {
+      err = "LOOM_PREFIX_CACHE_MB expects a finite number >= 0, got '" + s + "'";
+      return false;
+    }
+    std::fprintf(stderr,
+                 "[Loom][Config] DEPRECATED: LOOM_PREFIX_CACHE_MB is deprecated; use LOOM_PREFIX_CACHE_GIB instead.\n");
+    std::string canonical_val;
+    if (!resolve_env("LOOM_PREFIX_CACHE_GIB", canonical_val)) {
+      tc.prefix_cache_gib = mb / 1024.0;
+    }
+  }
+  if (resolve_env("LOOM_SHUTTLE_PROFILE", s)) {
+    std::fprintf(stderr,
+                 "[Loom][Config] DEPRECATED: LOOM_SHUTTLE_PROFILE='%s' is retired; hardware budgets are "
+                 "auto-calibrated (override with LOOM_VRAM_BUDGET_GIB / LOOM_RAM_BUDGET_GIB).\n",
+                 s.c_str());
+  }
+
+  /* 8. Internal Overrides (strict precedence: CLI overrides[] > OS Env LOOM_OVERRIDES > TOML [overrides]) */
+  std::unordered_map<std::string, std::string> merged_overrides;
+  if (toml != nullptr) {
+    for (const auto& kv : toml->internal_overrides) {
+      merged_overrides[kv.first] = kv.second;
+    }
+  }
+  if (resolve_env("LOOM_OVERRIDES", s)) {
+    if (!parse_override_list_str(s, merged_overrides, err)) return false;
+  }
+  bool cli_set_tier_spec = false;
+  if (cli_cfg != nullptr && cli_cfg->num_overrides > 0u) {
+    if (!cli_cfg->overrides) {
+      err = "LoomEngineConfig.overrides must be non-NULL when num_overrides > 0";
+      return false;
+    }
+    for (uint32_t i = 0; i < cli_cfg->num_overrides; ++i) {
+      const auto& ov = cli_cfg->overrides[i];
+      if (!ov.key || ov.key[0] == '\0' || !ov.value || ov.value[0] == '\0') {
+        err = "LoomEngineConfig.overrides[" + std::to_string(i) + "] must have non-empty key and value";
+        return false;
+      }
+      const std::string k = lower_copy(trim_copy(ov.key));
+      if (k == "tier_spec") cli_set_tier_spec = true;
+      merged_overrides[k] = trim_copy(ov.value);
+    }
+  }
+  for (const auto& kv : merged_overrides) {
+    if (!apply_internal_override(kv.first, kv.second, tc, err)) return false;
+  }
+  if (cli_set_tier_spec && tc.tier_spec.has_value()) {
+    tc.dsv41_tier_spec = tc.tier_spec;
+  }
+
+  /* 9. Explicit CLI overrides from LoomEngineConfig (highest precedence: CLI > Env > TOML > Default) */
+  if (cli_cfg != nullptr) {
+    const uint32_t f = cli_cfg->set_flags;
+    if ((f & LOOM_CFG_HAS_DEVICE_ID) != 0u) {
+      if (cli_cfg->device_id < 0 || cli_cfg->device_id > 1024) {
+        err = "CLI device_id must be in [0, 1024], got " + std::to_string(cli_cfg->device_id);
+        return false;
+      }
+      tc.cuda_device = cli_cfg->device_id;
+    }
+    if ((f & LOOM_CFG_HAS_VRAM_BUDGET) != 0u) {
+      if (!std::isfinite(cli_cfg->vram_budget_gib) || cli_cfg->vram_budget_gib <= 0.0 ||
+          cli_cfg->vram_budget_gib > kMaxSafeGib) {
+        err = "CLI vram_budget_gib must be finite in (0, 1048576]";
+        return false;
+      }
+      tc.vram_budget_gib = cli_cfg->vram_budget_gib;
+    }
+    if ((f & LOOM_CFG_HAS_RAM_BUDGET) != 0u) {
+      if (!std::isfinite(cli_cfg->ram_budget_gib) || cli_cfg->ram_budget_gib <= 0.0 ||
+          cli_cfg->ram_budget_gib > kMaxSafeGib) {
+        err = "CLI ram_budget_gib must be finite in (0, 1048576]";
+        return false;
+      }
+      tc.ram_budget_gib = cli_cfg->ram_budget_gib;
+    }
+    if ((f & LOOM_CFG_HAS_DENSE_QUANT) != 0u) {
+      if (!cli_cfg->dense_quant || cli_cfg->dense_quant[0] == '\0') {
+        err = "CLI dense_quant must be non-empty when LOOM_CFG_HAS_DENSE_QUANT is set";
+        return false;
+      }
+      const std::string dq = lower_copy(trim_copy(cli_cfg->dense_quant));
+      if (dq != "bf16" && dq != "fp8") {
+        err = "CLI dense_quant must be 'bf16' or 'fp8', got '" + dq + "'";
+        return false;
+      }
+      tc.qwen4_dense_quant = dq;
+    }
+    if ((f & LOOM_CFG_HAS_DRAFT_DIR) != 0u) {
+      if (!cli_cfg->draft_model_dir || cli_cfg->draft_model_dir[0] == '\0') {
+        err = "CLI draft_model_dir must be non-empty when LOOM_CFG_HAS_DRAFT_DIR is set";
+        return false;
+      }
+      tc.dflash2_dir = cli_cfg->draft_model_dir;
+    }
+    if ((f & LOOM_CFG_HAS_AUTO_WARMUP) != 0u) {
+      tc.auto_warmup = cli_cfg->auto_warmup;
+    }
+  }
+
+  out = std::move(tc);
+  return true;
 }
 
-/* Complete authoritative registry of all LOOM_* runtime and kernel tuning knobs.
+/* Authoritative registry of all public LOOM_* runtime environment variables.
  * Every entry MUST be documented in docs/TUNING.md (enforced by scripts/perf_lint.py). */
 constexpr TuningVarMeta kTuningRegistry[] = {
-    /* ==================== Stable (TOML + Supported Runtime Env) ==================== */
+    /* ==================== Tier 1: Stable (TOML + Supported Runtime Env) ==================== */
     {"LOOM_AUTO_WARMUP", TuningCategory::kStable, "1", "shuttle.auto_warmup", "shuttle",
      "Run automatic multi-domain warmup on cold start when no hotset profile exists."},
     {"LOOM_CACHE_DIR", TuningCategory::kStable, "auto", "", "engine",
      "Override user cache root directory for persistent hotset and Engram map files (never falls back to /tmp)."},
     {"LOOM_CUDA_DEVICE", TuningCategory::kStable, "0", "engine.device_id", "engine",
      "Select GPU device index (overridden by CLI --device)."},
+    {"LOOM_CUDA_GRAPH", TuningCategory::kStable, "1", "engine.cuda_graph", "engine",
+     "Enable CUDA Graph capture/replay for decode and drafter paths (0 disables)."},
     {"LOOM_DFLASH2_DIR", TuningCategory::kStable, "auto", "qwen4.dflash2_dir", "qwen4",
      "Explicit directory path for a Qwen4 DFlash2 speculative draft model."},
-    {"LOOM_DISABLE_DFLASH2", TuningCategory::kStable, "0", "qwen4.disable_dflash2", "qwen4",
-     "Legacy alias for LOOM_QWEN4_DFLASH2=0 to disable Qwen4 DFlash2 speculative drafter."},
     {"LOOM_DSV41_1LA", TuningCategory::kStable, "auto", "dsv41.l1_lookahead", "dsv41",
-     "Maximum 1-layer-ahead L2-to-L1 expert prefetch width (0..3) for DeepSeek-V4.1."},
-    {"LOOM_DSV41_DISABLE_DSPARK", TuningCategory::kStable, "0", "dsv41.disable_dspark", "dsv41",
-     "Legacy alias for LOOM_DSV41_DSPARK=0 to disable DeepSeek-V4.1 DSpark drafter."},
+     "Maximum 1-layer-ahead L2-to-L1 expert prefetch width (0..16) for DeepSeek-V4.1."},
     {"LOOM_DSV41_DSPARK", TuningCategory::kStable, "1", "dsv41.dspark", "dsv41",
      "Enable DeepSeek-V4.1 DSpark speculative drafter (0 disables)."},
     {"LOOM_DSV41_L3_LOOKAHEAD_K", TuningCategory::kStable, "auto", "dsv41.l3_lookahead_k", "dsv41",
-     "Number of experts prefetched per layer from L3 NVMe into L2 RAM for DeepSeek-V4.1."},
+     "Number of experts prefetched per layer from L3 NVMe into L2 RAM for DeepSeek-V4.1 (0..16)."},
     {"LOOM_DSV41_TIER_SPEC", TuningCategory::kStable, "1", "dsv41.tier_spec", "dsv41",
      "Enable tier-aware speculative prefix controller for DeepSeek-V4.1."},
     {"LOOM_ENGRAM_CACHE_MB", TuningCategory::kStable, "auto", "", "engram",
      "Host RAM LRU cache budget in MiB for Engram static embedding tables (0 disables cache)."},
     {"LOOM_ENGRAM_IO_THREADS", TuningCategory::kStable, "8/16", "", "engram",
-     "Worker thread count for parallel Engram NVMe table lookups."},
+     "Worker thread count (1..64) for parallel Engram NVMe table lookups."},
     {"LOOM_HOTSET", TuningCategory::kStable, "1", "", "shuttle",
      "Enable persistent Zipfian expert hotset tracking across restarts."},
     {"LOOM_HOTSET_PATH", TuningCategory::kStable, "auto", "", "shuttle",
      "Explicit file path for persistent expert hotset profile."},
     {"LOOM_HY4_DFLY2", TuningCategory::kStable, "1", "hy4.dfly2", "hy4",
      "Enable Hy4-Flash DFly2 speculative drafter (0 disables)."},
-    {"LOOM_HY4_DISABLE_DFLY2", TuningCategory::kStable, "0", "hy4.disable_dfly2", "hy4",
-     "Legacy alias for LOOM_HY4_DFLY2=0 to disable Hy4-Flash DFly2 drafter."},
     {"LOOM_HY4_LOWBIT_KV", TuningCategory::kStable, "1", "hy4.lowbit_kv", "hy4",
      "Enable OCP MXFP8 KV cache compression for Hy4-Flash."},
     {"LOOM_L2_EXPERT_GIB", TuningCategory::kStable, "auto", "", "shuttle",
@@ -446,21 +671,19 @@ constexpr TuningVarMeta kTuningRegistry[] = {
     {"LOOM_L3_CACHE_DIR", TuningCategory::kStable, "", "shuttle.l3_cache_dir", "shuttle",
      "Directory for persistent L3 Radix KV cache and expert profile files."},
     {"LOOM_L3_IO_THREADS", TuningCategory::kStable, "auto", "", "shuttle",
-     "Number of O_DIRECT worker threads for Shuttle L3 NVMe expert reads."},
+     "Number of O_DIRECT worker threads (1..32) for Shuttle L3 NVMe expert reads."},
     {"LOOM_L3_PREFIX_GIB", TuningCategory::kStable, "8.0", "", "shuttle",
      "Persistent L3 NVMe capacity budget in GiB for spilled Radix KV prefix blocks."},
     {"LOOM_LOADER_THREADS", TuningCategory::kStable, "8", "", "engine",
      "Parallel host thread count (1..32) for safetensors loading and packing."},
     {"LOOM_MAX_ACTIVE_SEQS", TuningCategory::kStable, "8/32", "", "engine",
-     "Maximum concurrent active sequences supported by the engine."},
+     "Maximum concurrent active sequences supported by the engine (1..1024)."},
     {"LOOM_MAX_SEQ_LEN", TuningCategory::kStable, "auto", "", "engine",
      "Cap maximum sequence context length (>=256, clamped to model maximum)."},
     {"LOOM_PIN_DRIVER_THREAD", TuningCategory::kStable, "0", "", "engine",
      "Opt in to pinning the caller driver thread to core 0 on Linux."},
     {"LOOM_PREFIX_CACHE_GIB", TuningCategory::kStable, "auto", "engine.prefix_cache_gib", "engine",
      "Host RAM budget in GiB for the Radix KV prefix cache (0 disables)."},
-    {"LOOM_PREFIX_CACHE_MB", TuningCategory::kStable, "auto", "", "qwen4",
-     "Host RAM budget in MiB for Qwen4 prefix checkpoint cache (overrides GiB if set)."},
     {"LOOM_QWEN4_BATCH_MIN_B", TuningCategory::kStable, "4", "qwen4.batch_min_b", "qwen4",
      "Minimum active batch size to enter Qwen4 batched decode path (2..32)."},
     {"LOOM_QWEN4_DENSE_QUANT", TuningCategory::kStable, "bf16", "qwen4.dense_quant", "qwen4",
@@ -468,11 +691,9 @@ constexpr TuningVarMeta kTuningRegistry[] = {
     {"LOOM_QWEN4_DFLASH2", TuningCategory::kStable, "1", "qwen4.dflash2", "qwen4",
      "Enable Qwen4 DFlash2 speculative drafter auto-discovery/loading (0 disables)."},
     {"LOOM_QWEN4_DFLASH2_MAX_CTX", TuningCategory::kStable, "auto", "qwen4.dflash2_max_ctx", "qwen4",
-     "Maximum context length for Qwen4 DFlash2 draft KV cache."},
+     "Maximum context length (2048..1048576) for Qwen4 DFlash2 draft KV cache."},
     {"LOOM_QWEN4_DFLASH2_MIN_PROB", TuningCategory::kStable, "auto", "qwen4.dflash2_min_prob", "qwen4",
-     "Minimum cumulative draft probability cutoff for Qwen4 DFlash2."},
-    {"LOOM_QWEN4_DISABLE_MTP", TuningCategory::kStable, "0", "qwen4.disable_mtp", "qwen4",
-     "Legacy alias for LOOM_QWEN4_MTP=0 to disable Qwen4 built-in MTP head."},
+     "Minimum cumulative draft probability cutoff [0, 1] for Qwen4 DFlash2."},
     {"LOOM_QWEN4_KV_FP8", TuningCategory::kStable, "1", "qwen4.kv_fp8", "qwen4",
      "Enable FP8 QSA KV cache storage for Qwen4."},
     {"LOOM_QWEN4_MTP", TuningCategory::kStable, "1", "qwen4.mtp", "qwen4",
@@ -485,278 +706,180 @@ constexpr TuningVarMeta kTuningRegistry[] = {
      "Enable lazy-exclusive L1/L2 eviction policy under ShuttlePaging."},
     {"LOOM_SHUTTLE_PREWARM_GIB", TuningCategory::kStable, "16.0", "", "shuttle",
      "Budget in GiB for initial L3-to-L2 expert prewarm on startup."},
-    {"LOOM_SHUTTLE_PROFILE", TuningCategory::kStable, "", "shuttle.profile_path", "shuttle",
-     "Legacy alias for LOOM_SHUTTLE_HOTSET_PROFILE."},
     {"LOOM_VRAM_BUDGET_GIB", TuningCategory::kStable, "auto", "shuttle.vram_budget_gib", "shuttle",
      "Cap Shuttle L1 GPU VRAM budget in GiB."},
     {"LOOM_VRAM_HEADROOM_MIB", TuningCategory::kStable, "auto", "", "shuttle",
-     "Minimum free GPU VRAM headroom in MiB reserved by BusCalibrator."},
+     "Minimum free GPU VRAM headroom in MiB (>=256) reserved by BusCalibrator."},
     {"LOOM_WARMUP_TOKENS", TuningCategory::kStable, "512", "", "shuttle",
-     "Token budget (128..1024, clamped to model max_seq_len) for automatic startup warmup when enabled."},
+     "Token budget (128..1024, clamped to model max_seq_len) for automatic startup warmup."},
 
-    /* ==================== Experimental (Ablation / Algorithm Tuning) ==================== */
-    {"LOOM_ADAPTIVE_K", TuningCategory::kExperimental, "1", "", "hy4",
-     "Enable adaptive speculative draft length selection in Hy4-Flash."},
-    {"LOOM_BACKBONE_FP8", TuningCategory::kExperimental, "1", "", "hy4",
-     "Use FP8 weights for Hy4-Flash dense backbone projections."},
-    {"LOOM_BATCH_ADAPTIVE_K", TuningCategory::kExperimental, "1", "", "hy4",
-     "Enable batch-size-aware adaptive draft length in Hy4-Flash."},
-    {"LOOM_BF16_TC_DECODE", TuningCategory::kExperimental, "1", "", "kernels",
-     "Enable BF16 TensorCore small-M decode GEMM kernel (0 falls back to scalar/legacy)."},
-    {"LOOM_BF16_TC_GSK", TuningCategory::kExperimental, "1", "", "kernels",
-     "Enable BF16 TensorCore grid split-K decode GEMM path."},
-    {"LOOM_BF16_TC_LMHEAD", TuningCategory::kExperimental, "0", "", "kernels",
-     "Opt in to BF16 TensorCore decode GEMM for LM head projection."},
-    {"LOOM_CACHE_DECAY", TuningCategory::kExperimental, "0.95", "", "cache",
-     "Exponential decay factor (0, 1] for L1 VRAM expert cache heat scores."},
-    {"LOOM_CACHE_HYSTERESIS", TuningCategory::kExperimental, "0.05", "", "cache",
-     "Minimum heat margin (>=0) required before evicting an L1 expert slot."},
-    {"LOOM_CACHE_NO_L2_PENALTY", TuningCategory::kExperimental, "6.0", "", "cache",
-     "Eviction penalty multiplier (>=1) for L1 experts not backed in L2 RAM."},
-    {"LOOM_CACHE_PREFILL_SWAP", TuningCategory::kExperimental, "512", "", "cache",
-     "Max L1 expert cache swaps permitted per prefill chunk."},
-    {"LOOM_CACHE_PROMOTE_FILL", TuningCategory::kExperimental, "256", "", "cache",
-     "Max L1 expert promotions per step while filling empty VRAM slots."},
-    {"LOOM_CACHE_PROMOTE_K", TuningCategory::kExperimental, "64", "", "cache",
-     "Max steady-state L1 expert promotions per decode step."},
-    {"LOOM_CACHE_TOUCH_MODE", TuningCategory::kExperimental, "2", "", "cache",
-     "Expert cache heat touch weighting mode (0=unit, 1=unique, 2=token-weighted)."},
-    {"LOOM_CONF_ADAPTIVE_K", TuningCategory::kExperimental, "1", "", "hy4",
-     "Use drafter token confidence to prune speculative tree depth in Hy4-Flash."},
-    {"LOOM_CPU_EMULATE_W4A4", TuningCategory::kExperimental, "1", "", "hy4",
-     "Emulate GPU W4A4 quantization on CPU AVX-512 MoE path for 0-ULP parity."},
-    {"LOOM_CUDA_GRAPH", TuningCategory::kExperimental, "1", "", "engine",
-     "Enable CUDA Graph capture/replay for decode and drafter paths (0 disables)."},
-    {"LOOM_DECODE_NVFP4_MOE", TuningCategory::kExperimental, "1", "", "hy4",
-     "Enable fused SM120 NVFP4 small-M decode MoE kernel in Hy4-Flash."},
-    {"LOOM_DFLY2_FP8", TuningCategory::kExperimental, "1", "", "speculative",
-     "Enable FP8 dense projections in DFly2 speculative drafter."},
-    {"LOOM_DFLY2_LM_HEAD_NVFP4", TuningCategory::kExperimental, "1", "", "speculative",
-     "Enable NVFP4 draft LM head for DFly2 speculative drafter."},
-    {"LOOM_DRAFT_MODEL_DIR", TuningCategory::kExperimental, "", "", "qwen4",
-     "Legacy alias for LOOM_DFLASH2_DIR specifying draft model directory."},
-    {"LOOM_DSV41_1LA_L1_PROMOTE", TuningCategory::kExperimental, "1", "", "dsv41",
-     "Allow 1-layer-ahead prefetched experts to promote directly into L1 VRAM."},
-    {"LOOM_DSV41_1LA_MIN_CONF2", TuningCategory::kExperimental, "5", "", "dsv41",
-     "Minimum router confidence score for slot-2 1-layer-ahead prefetch in DeepSeek-V4.1."},
-    {"LOOM_DSV41_1LA_T1", TuningCategory::kExperimental, "1", "", "dsv41",
-     "Maximum 1-layer-ahead prefetch width when T=1 in DeepSeek-V4.1."},
-    {"LOOM_DSV41_1LA_T1_MIN_CONF", TuningCategory::kExperimental, "2", "", "dsv41",
-     "Minimum confidence score for T=1 1-layer-ahead prefetch in DeepSeek-V4.1."},
-    {"LOOM_DSV41_CONF_THRESH", TuningCategory::kExperimental, "auto", "", "dsv41",
-     "Static confidence threshold in [0, 1) for DSpark draft pruning."},
-    {"LOOM_DSV41_FORCE_MTP", TuningCategory::kExperimental, "0", "", "dsv41",
-     "Force loading DeepSeek-V4.1 MTP/DSpark weights even with truncated max_layers."},
-    {"LOOM_DSV41_L2_SINGLE_GPU", TuningCategory::kExperimental, "0", "", "dsv41",
-     "Disable dual-bus L2 CPU/GPU split and route all L2 experts to GPU in DeepSeek-V4.1."},
-    {"LOOM_DSV41_L3_1LA", TuningCategory::kExperimental, "auto", "", "dsv41",
-     "1-layer-ahead L3 NVMe prefetch width (0..4) for DeepSeek-V4.1."},
-    {"LOOM_DSV41_L3_LOOKAHEAD_MIN_W", TuningCategory::kExperimental, "0.25", "", "dsv41",
-     "Minimum router weight threshold for L3 lookahead prefetch in DeepSeek-V4.1."},
-    {"LOOM_DSV41_PREWARM_MTP_L2", TuningCategory::kExperimental, "1", "", "dsv41",
-     "Prewarm DeepSeek-V4.1 MTP experts into L2 RAM on startup."},
-    {"LOOM_DSV41_SKIP_MTP", TuningCategory::kExperimental, "0", "", "dsv41",
-     "Alias for LOOM_DSV41_DISABLE_DSPARK to skip loading MTP weights."},
-    {"LOOM_DSV41_STRICT_TC", TuningCategory::kExperimental, "1", "", "kernels",
-     "DeepSeek-V4.1 MXFP4 TensorCore mode (0=scalar, 1=TC+DoubleSingle, 2=TC+FP64)."},
-    {"LOOM_DUALBUS_L1_PROMOTE", TuningCategory::kExperimental, "1", "", "dsv41",
-     "Allow dual-bus GPU-streamed L2 experts to promote into L1 VRAM."},
-    {"LOOM_EMBED_VRAM", TuningCategory::kExperimental, "0", "", "hy4",
-     "Place Hy4-Flash embedding table in GPU VRAM instead of pinned host UVA."},
-    {"LOOM_EXCLUSIVE_L1_L2", TuningCategory::kExperimental, "auto", "", "shuttle",
-     "Enforce strict exclusive residency between L1 VRAM and L2 RAM expert caches."},
-    {"LOOM_EXPERT_PROFILE", TuningCategory::kExperimental, "", "", "shuttle",
-     "Alias for LOOM_SHUTTLE_PROFILE specifying expert heat profile file."},
-    {"LOOM_EXPERT_PROFILE_PATH", TuningCategory::kExperimental, "", "", "hy4",
-     "Alias for LOOM_SHUTTLE_PROFILE specifying expert heat profile file in Hy4-Flash."},
-    {"LOOM_FORCE_L2_LAYERS", TuningCategory::kExperimental, "0", "", "shuttle",
-     "Force at least N dense layers into L2 host RAM for paging ablation."},
-    {"LOOM_FORCE_L3_LAYERS", TuningCategory::kExperimental, "0", "", "shuttle",
-     "Force at least N dense layers to spill to L3 NVMe for paging ablation."},
-    {"LOOM_HISPARSE_HOT_CAP", TuningCategory::kExperimental, "auto", "", "hy4",
-     "Maximum hot KV token capacity in Hy4-Flash HiSparse attention."},
-    {"LOOM_HISPARSE_THRESHOLD", TuningCategory::kExperimental, "2048", "", "hy4",
-     "Sequence length threshold to activate HiSparse sparse KV selection."},
-    {"LOOM_HY4_DUALBUS_PCT", TuningCategory::kExperimental, "auto", "", "hy4",
-     "Explicit percentage (0..90) of L2 MoE experts offloaded to GPU over PCIe in Hy4-Flash."},
-    {"LOOM_IHC_SPLIT", TuningCategory::kExperimental, "1", "", "kernels",
-     "Enable split-16 IHC fused norm+RoPE kernel variant."},
-    {"LOOM_KV_B_FP8", TuningCategory::kExperimental, "1", "", "hy4",
-     "Use FP8 KV-B projection weights in Hy4-Flash."},
-    {"LOOM_KV_LOWBIT", TuningCategory::kExperimental, "1", "", "hy4",
-     "Alias overriding LOOM_HY4_LOWBIT_KV for OCP MXFP8 KV cache compression."},
-    {"LOOM_KV_PREFETCH", TuningCategory::kExperimental, "1", "", "hy4",
-     "Enable asynchronous host-to-device KV prefetch in Hy4-Flash."},
-    {"LOOM_L2_GPU_SPLIT", TuningCategory::kExperimental, "auto", "", "dsv41",
-     "Explicit percentage (0..80) of L2 MoE work dispatched to GPU in DeepSeek-V4.1."},
-    {"LOOM_L3_LOOKAHEAD_K", TuningCategory::kExperimental, "auto", "", "shuttle",
-     "Override BusCalibrator automatic L3-to-L2 lookahead width (0..16)."},
-    {"LOOM_LAYER_MAJOR_PREFILL", TuningCategory::kExperimental, "auto", "", "hy4",
-     "Control layer-major prefill scheduling in Hy4-Flash (0=off, full=force)."},
-    {"LOOM_LM_HEAD_F32", TuningCategory::kExperimental, "0", "", "hy4",
-     "Compute Hy4-Flash LM head in FP32 for precision ablation."},
-    {"LOOM_LM_HEAD_FP8", TuningCategory::kExperimental, "0", "", "hy4",
-     "Compute Hy4-Flash LM head in FP8 for throughput ablation."},
-    {"LOOM_LOOKAHEAD_K", TuningCategory::kExperimental, "auto", "", "hy4",
-     "Explicit 1-layer-ahead MoE prefetch width (0..4) in Hy4-Flash."},
-    {"LOOM_LOOKAHEAD_MOE", TuningCategory::kExperimental, "1", "", "hy4",
-     "Enable 1-layer-ahead MoE expert prefetch in Hy4-Flash."},
-    {"LOOM_MTP_TOUCH_MULT", TuningCategory::kExperimental, "2.5", "", "dsv41",
-     "L1 cache heat multiplier applied to MTP expert touches in DeepSeek-V4.1."},
-    {"LOOM_PATH_B_MIN_T", TuningCategory::kExperimental, "24", "", "engine",
-     "Minimum token count T to switch MoE dispatch to bulk Path B staging."},
-    {"LOOM_PLE_CACHE_MB", TuningCategory::kExperimental, "auto", "", "qwen4",
-     "Host LRU cache budget in MiB for Qwen4 per-layer embeddings (PLE)."},
-    {"LOOM_PLE_DIRECT_IO", TuningCategory::kExperimental, "auto", "", "qwen4",
-     "Use O_DIRECT unbuffered reads for Qwen4 L3 PLE lookups."},
-    {"LOOM_PREFIX_CHECKPOINT_INTERVAL", TuningCategory::kExperimental, "2048", "", "qwen4",
-     "Token interval between Qwen4 recurrent/KV prefix cache checkpoints (0 disables)."},
-    {"LOOM_QWEN4_CUDA_GRAPH", TuningCategory::kExperimental, "auto", "", "qwen4",
-     "Enable CUDA Graph capture/replay for Qwen4 decode (auto=on on discrete CUDA)."},
-    {"LOOM_QWEN4_DFLASH2_BF16_LMHEAD", TuningCategory::kExperimental, "0", "", "qwen4",
-     "Force BF16 LM head for Qwen4 DFlash2 draft steps."},
-    {"LOOM_QWEN4_DFLASH2_DENSE_QUANT", TuningCategory::kExperimental, "auto", "", "qwen4",
-     "Override dense weight precision for Qwen4 DFlash2 draft model."},
-    {"LOOM_QWEN4_DFLASH2_DIR", TuningCategory::kExperimental, "", "", "qwen4",
-     "Alias for LOOM_DFLASH2_DIR specifying Qwen4 DFlash2 draft directory."},
-    {"LOOM_QWEN4_DFLASH2_NVFP4_LMHEAD", TuningCategory::kExperimental, "0", "", "qwen4",
-     "Opt in to NVFP4 draft LM head for Qwen4 DFlash2."},
-    {"LOOM_QWEN4_DISABLE_DFLASH2", TuningCategory::kExperimental, "0", "", "qwen4",
-     "Alias for LOOM_DISABLE_DFLASH2 to disable Qwen4 DFlash2."},
-    {"LOOM_QWEN4_EMBED_IN_RAM", TuningCategory::kExperimental, "0", "", "qwen4",
-     "Keep Qwen4 embedding table in host RAM rather than L3 on-demand reads."},
-    {"LOOM_QWEN4_FORCE_L1_CACHE", TuningCategory::kExperimental, "0", "", "qwen4",
-     "Force Qwen4 L1 VRAM expert cache path even when full model fits in VRAM."},
-    {"LOOM_QWEN4_FP8_MOE_TC", TuningCategory::kExperimental, "1", "", "kernels",
-     "Enable FP8 small-M MoE BF16-TC kernel for Qwen4."},
-    {"LOOM_QWEN4_L1_INDIRECT", TuningCategory::kExperimental, "1", "", "qwen4",
-     "Enable GPU-indirect L1 expert slot indirection table for Qwen4."},
-    {"LOOM_QWEN4_L3_LOOKAHEAD", TuningCategory::kExperimental, "auto", "", "qwen4",
-     "Number of experts prefetched from L3 NVMe per layer for Qwen4."},
-    {"LOOM_QWEN4_L3_LOOKAHEAD_MINW", TuningCategory::kExperimental, "auto", "", "qwen4",
-     "Minimum router weight threshold for Qwen4 L3 lookahead prefetch."},
-    {"LOOM_QWEN4_LMHEAD_QUANT", TuningCategory::kExperimental, "auto", "", "qwen4",
-     "Override Qwen4 target LM head precision (bf16 or fp8)."},
-    {"LOOM_QWEN4_MOE_W4A4", TuningCategory::kExperimental, "1", "", "kernels",
-     "Enable W4A4 quantized MoE decode kernel for Qwen4."},
-    {"LOOM_QWEN4_MTP_BF16", TuningCategory::kExperimental, "0", "", "qwen4",
-     "Force BF16 weights for Qwen4 MTP drafter layers."},
-    {"LOOM_QWEN4_MTP_BF16_LMHEAD", TuningCategory::kExperimental, "0", "", "qwen4",
-     "Force BF16 LM head for Qwen4 MTP drafter."},
-    {"LOOM_QWEN4_MTP_MIN_PROB", TuningCategory::kExperimental, "auto", "", "qwen4",
-     "Minimum cumulative probability threshold for Qwen4 MTP drafting."},
-    {"LOOM_QWEN4_MTP_NVFP4_LMHEAD", TuningCategory::kExperimental, "0", "", "qwen4",
-     "Opt in to NVFP4 draft LM head for Qwen4 MTP."},
-    {"LOOM_QWEN4_MTP_POS_OFFSET", TuningCategory::kExperimental, "auto", "", "qwen4",
-     "Debug position offset override for Qwen4 MTP drafting."},
-    {"LOOM_QWEN4_PLE_PREFAULT", TuningCategory::kExperimental, "1", "", "qwen4",
-     "Prefault Qwen4 L2 PLE pages at load time."},
-    {"LOOM_QWEN4_PLE_TIER", TuningCategory::kExperimental, "auto", "", "qwen4",
-     "Explicit memory tier for Qwen4 PLE table (ram/l2/1 or nvme/l3/0)."},
-    {"LOOM_QWEN4_SHUTTLE_KV", TuningCategory::kExperimental, "0", "", "qwen4",
-     "Force Shuttle paged L2 KV pool in Qwen4 even when VRAM is plentiful."},
-    {"LOOM_QWEN4_SM120_MXFP8", TuningCategory::kExperimental, "1", "", "qwen4",
-     "Enable SM120 MXFP8 decode GEMM fast path in Qwen4."},
-    {"LOOM_QWEN4_SM120_NVFP4_DRAFT_LMHEAD", TuningCategory::kExperimental, "1", "", "qwen4",
-     "Enable SM120 NVFP4 draft-only LM head quantization in Qwen4."},
-    {"LOOM_QWEN4_V2_POOLS", TuningCategory::kExperimental, "1", "", "qwen4",
-     "Enable Qwen4 V2 paged KV and recurrent state pools for batched decode."},
-    {"LOOM_SHUTTLE_CALIBRATE", TuningCategory::kExperimental, "1", "", "shuttle",
-     "Run startup PCIe/DDR bus bandwidth micro-calibration in BusCalibrator."},
-    {"LOOM_SHUTTLE_KV_L2_PAGES", TuningCategory::kExperimental, "auto", "", "qwen4",
-     "Explicit L2 host page count (0..32768) for Qwen4 Shuttle KV pool."},
-    {"LOOM_SKIP_ENGRAM", TuningCategory::kExperimental, "0", "", "dsv41",
-     "Skip loading Engram tables in DeepSeek-V4.1 for ablation."},
-    {"LOOM_SM120_FP4_TC_DECODE", TuningCategory::kExperimental, "1", "", "kernels",
-     "Enable SM120 FP4 TensorCore decode MoE kernel (0 falls back)."},
-    {"LOOM_SM120_FP8_PREFILL_TC", TuningCategory::kExperimental, "1", "", "kernels",
-     "Enable SM120 FP8 cuBLASLt prefill TensorCore path (0 disables)."},
-    {"LOOM_SM120_MXFP8_DECODE", TuningCategory::kExperimental, "1", "", "kernels",
-     "Enable SM120 MXFP8 decode GEMM kernel (0 disables)."},
-    {"LOOM_SPEC_CACHE_ISOLATION", TuningCategory::kExperimental, "1", "", "dsv41",
-     "Speculative draft cache isolation mode (0=none, 1=L1+L2, 2=L2-only, 3=L1-only)."},
-    {"LOOM_TIER_SPEC", TuningCategory::kExperimental, "1", "", "dsv41",
-     "Global override for tier-aware speculative controller."},
-    {"LOOM_TIER_SPEC_MARGINAL", TuningCategory::kExperimental, "1", "", "dsv41",
-     "Treat DSpark confidence head outputs as marginal probabilities (0=conditional)."},
-    {"LOOM_TIER_SPEC_REJ_FLOOR", TuningCategory::kExperimental, "2.0", "", "speculative",
-     "Warm L3 tail risk floor (>=0) for rejected draft tokens in TierAwareSpecController."},
-    {"LOOM_TREE_SPEC", TuningCategory::kExperimental, "1", "", "hy4",
-     "Enable speculative tree verification in Hy4-Flash."},
-    {"LOOM_VRAM_EXPERT_CACHE_GIB", TuningCategory::kExperimental, "auto", "", "cache",
-     "Explicit L1 VRAM expert cache budget in GiB (0 disables L1 expert cache)."},
-    {"LOOM_VRAM_EXPERT_CACHE_SLOTS", TuningCategory::kExperimental, "auto", "", "cache",
-     "Explicit L1 VRAM expert cache capacity in slots (overrides GiB)."},
+    /* ==================== Tier 2: Internal Overrides Escape Hatch ==================== */
+    {"LOOM_OVERRIDES", TuningCategory::kExperimental, "", "overrides.*", "engine",
+     "Comma-separated key=value internal/ablation/kernel overrides (validated against strict allowlist)."},
 
-    /* ==================== Debug (Diagnostics / Profiling / Test Hooks) ==================== */
-    {"LOOM_DSV41_1LA_STATS", TuningCategory::kDebug, "0", "", "debug",
-     "Print DeepSeek-V4.1 1-layer-ahead prefetch precision statistics on shutdown."},
-    {"LOOM_DSV41_DUMP_LOGITS", TuningCategory::kDebug, "", "", "debug",
-     "File prefix for dumping DeepSeek-V4.1 raw FP32 logits per step."},
-    {"LOOM_DSV41_FASTPROF", TuningCategory::kDebug, "0", "", "debug",
-     "Enable lightweight stage profiling in DeepSeek-V4.1."},
-    {"LOOM_DSV41_PROFILE", TuningCategory::kDebug, "0", "dsv41.profile", "debug",
-     "Legacy alias for LOOM_DSV41_STEP_PROFILING."},
+    /* ==================== Tier 3: Debug (Profiling & Test Hooks) ==================== */
     {"LOOM_DSV41_STEP_PROFILING", TuningCategory::kDebug, "0", "dsv41.enable_step_profiling", "debug",
      "Enable per-step microsecond breakdown logging in DeepSeek-V4.1."},
-    {"LOOM_HY4_PROFILE", TuningCategory::kDebug, "0", "hy4.profile", "debug",
-     "Legacy alias for LOOM_HY4_STEP_PROFILING."},
     {"LOOM_HY4_STEP_PROFILING", TuningCategory::kDebug, "0", "hy4.enable_step_profiling", "debug",
      "Enable per-step microsecond breakdown logging in Hy4-Flash."},
     {"LOOM_PROFILE", TuningCategory::kDebug, "0", "", "debug",
      "Enable per-step microsecond profiling across supported models."},
-    {"LOOM_PROFILE_LAYERS", TuningCategory::kDebug, "0", "", "debug",
-     "Enable per-layer breakdown telemetry in Hy4-Flash."},
-    {"LOOM_QWEN4_MTP_VERBOSE", TuningCategory::kDebug, "0", "", "debug",
-     "Emit verbose Qwen4 MTP and DFlash2 drafting diagnostics."},
-    {"LOOM_QWEN4_PROFILE", TuningCategory::kDebug, "0", "qwen4.profile", "debug",
-     "Legacy alias for LOOM_QWEN4_STEP_PROFILING."},
     {"LOOM_QWEN4_STEP_PROFILING", TuningCategory::kDebug, "0", "qwen4.enable_step_profiling", "debug",
      "Enable per-step stage profiling in Qwen4."},
     {"LOOM_TEST_FAULT_INJECT", TuningCategory::kDebug, "", "", "debug",
-     "Test-only deterministic fault injection hook (active strictly under dummy weights)."},
+     "Test-only deterministic fault injection hook (compiled only when LOOM_ENABLE_TEST_HOOKS=1)."},
+};
+
+/* Authoritative allowlist of validated internal override keys accepted via LOOM_OVERRIDES,
+ * TOML [overrides], and LoomEngineConfig.overrides[]. */
+constexpr InternalOverrideMeta kInternalOverrides[] = {
+    /* Engine / Prefix / Shuttle */
+    {"exclusive_l1_l2", "bool", "auto", "shuttle", "Enforce strict exclusive residency between L1 VRAM and L2 RAM."},
+    {"force_l2_layers", "int", "0", "shuttle", "Force at least N dense layers into L2 host RAM for paging ablation."},
+    {"force_l3_layers", "int", "0", "shuttle", "Force at least N dense layers to spill to L3 NVMe for paging ablation."},
+    {"l3_lookahead_k", "int", "auto", "shuttle", "Override BusCalibrator automatic L3-to-L2 lookahead width (0..16)."},
+    {"prefix_cache_mb", "int", "auto", "qwen4", "Host RAM budget in MiB for Qwen4 prefix checkpoint cache."},
+    {"prefix_checkpoint_interval", "int64", "2048", "qwen4", "Token interval between Qwen4 prefix cache checkpoints (0 disables)."},
+    {"shuttle_calibrate", "bool", "1", "shuttle", "Run startup PCIe/DDR bus bandwidth micro-calibration."},
+    /* L1 Expert Cache Policy */
+    {"cache_decay", "float", "0.95", "cache", "Exponential decay factor (0, 1] for L1 VRAM expert cache heat scores."},
+    {"cache_hysteresis", "float", "0.05", "cache", "Minimum heat margin (>=0) required before evicting an L1 expert slot."},
+    {"cache_no_l2_penalty", "float", "6.0", "cache", "Eviction penalty multiplier (>=1) for L1 experts not backed in L2 RAM."},
+    {"cache_prefill_swap", "int", "512", "cache", "Max L1 expert cache swaps permitted per prefill chunk."},
+    {"cache_promote_fill", "int", "256", "cache", "Max L1 expert promotions per step while filling empty VRAM slots."},
+    {"cache_promote_k", "int", "64", "cache", "Max steady-state L1 expert promotions per decode step."},
+    {"cache_touch_mode", "int", "2", "cache", "Expert cache heat touch weighting mode (0=unit, 1=unique, 2=token-weighted)."},
+    {"vram_expert_cache_gib", "float", "auto", "cache", "Explicit L1 VRAM expert cache budget in GiB (0 disables)."},
+    {"vram_expert_cache_slots", "int", "auto", "cache", "Explicit L1 VRAM expert cache capacity in slots (overrides GiB)."},
+    /* Engram / Shared MoE / Speculative / Diagnostics */
+    {"dualbus_l1_promote", "bool", "1", "dsv41", "Allow dual-bus GPU-streamed L2 experts to promote into L1 VRAM."},
+    {"engram", "bool", "1", "dsv41", "Enable loading Engram static lookup tables (0 disables for ablation)."},
+    {"l2_gpu_split", "int", "auto", "dsv41", "Explicit percentage (0..80) of L2 MoE work dispatched to GPU."},
+    {"mtp_touch_mult", "float", "2.5", "dsv41", "L1 cache heat multiplier applied to MTP expert touches."},
+    {"path_b_min_t", "int", "24", "engine", "Minimum token count T to switch MoE dispatch to bulk Path B staging."},
+    {"profile_layers", "bool", "0", "debug", "Enable per-layer breakdown telemetry in Hy4-Flash."},
+    {"spec_cache_isolation", "int", "1", "dsv41", "Speculative draft cache isolation mode (0=none, 1=L1+L2, 2=L2, 3=L1)."},
+    {"tier_spec", "bool", "1", "dsv41", "Global override for tier-aware speculative controller."},
+    {"tier_spec_marginal", "bool", "1", "dsv41", "Treat DSpark confidence head outputs as marginal probabilities."},
+    {"tier_spec_rej_floor", "float", "2.0", "speculative", "Warm L3 tail risk floor (>=0) for rejected draft tokens."},
+    /* DeepSeek-V4.1 internal */
+    {"dsv41_1la_l1_promote", "bool", "1", "dsv41", "Allow 1-layer-ahead prefetched experts to promote directly into L1."},
+    {"dsv41_1la_min_conf2", "int", "5", "dsv41", "Minimum router confidence score for slot-2 1-layer-ahead prefetch."},
+    {"dsv41_1la_stats", "bool", "0", "debug", "Print DeepSeek-V4.1 1-layer-ahead prefetch precision stats on shutdown."},
+    {"dsv41_1la_t1", "int", "1", "dsv41", "Maximum 1-layer-ahead prefetch width when T=1 in DeepSeek-V4.1."},
+    {"dsv41_1la_t1_min_conf", "int", "2", "dsv41", "Minimum confidence score for T=1 1-layer-ahead prefetch."},
+    {"dsv41_conf_thresh", "float", "auto", "dsv41", "Static confidence threshold in [0, 1) for DSpark draft pruning."},
+    {"dsv41_dump_logits", "string", "", "debug", "File prefix for dumping DeepSeek-V4.1 raw FP32 logits per step."},
+    {"dsv41_fastprof", "bool", "0", "debug", "Enable lightweight stage profiling in DeepSeek-V4.1."},
+    {"dsv41_force_mtp", "bool", "0", "dsv41", "Force loading DeepSeek-V4.1 MTP/DSpark weights with truncated max_layers."},
+    {"dsv41_l2_single_gpu", "bool", "0", "dsv41", "Disable dual-bus L2 split and route all L2 experts to GPU."},
+    {"dsv41_l3_1la", "int", "auto", "dsv41", "1-layer-ahead L3 NVMe prefetch width (0..4) for DeepSeek-V4.1."},
+    {"dsv41_l3_lookahead_min_w", "float", "0.25", "dsv41", "Minimum router weight threshold for L3 lookahead prefetch."},
+    {"dsv41_prewarm_mtp_l2", "bool", "1", "dsv41", "Prewarm DeepSeek-V4.1 MTP experts into L2 RAM on startup."},
+    /* Hy4-Flash & DFly2 internal */
+    {"adaptive_k", "bool", "1", "hy4", "Enable adaptive speculative draft length selection in Hy4-Flash."},
+    {"backbone_fp8", "bool", "1", "hy4", "Use FP8 weights for Hy4-Flash dense backbone projections."},
+    {"batch_adaptive_k", "bool", "1", "hy4", "Enable batch-size-aware adaptive draft length in Hy4-Flash."},
+    {"conf_adaptive_k", "bool", "1", "hy4", "Use drafter token confidence to prune speculative tree depth."},
+    {"cpu_emulate_w4a4", "bool", "1", "hy4", "Emulate GPU W4A4 quantization on CPU AVX-512 MoE path."},
+    {"decode_nvfp4_moe", "bool", "1", "hy4", "Enable fused SM120 NVFP4 small-M decode MoE kernel in Hy4-Flash."},
+    {"dfly2_fp8", "bool", "1", "speculative", "Enable FP8 dense projections in DFly2 speculative drafter."},
+    {"dfly2_lm_head_nvfp4", "bool", "1", "speculative", "Enable NVFP4 draft LM head for DFly2 speculative drafter."},
+    {"embed_vram", "bool", "0", "hy4", "Place Hy4-Flash embedding table in GPU VRAM instead of pinned host UVA."},
+    {"hisparse_hot_cap", "int", "auto", "hy4", "Maximum hot KV token capacity in Hy4-Flash HiSparse attention."},
+    {"hisparse_threshold", "int", "2048", "hy4", "Sequence length threshold to activate HiSparse sparse KV selection."},
+    {"hy4_dualbus_pct", "int", "auto", "hy4", "Explicit percentage (0..90) of L2 MoE experts offloaded to GPU."},
+    {"kv_b_fp8", "bool", "1", "hy4", "Use FP8 KV-B projection weights in Hy4-Flash."},
+    {"kv_prefetch", "bool", "1", "hy4", "Enable asynchronous host-to-device KV prefetch in Hy4-Flash."},
+    {"layer_major_prefill", "string", "auto", "hy4", "Control layer-major prefill scheduling (0/1/auto/full)."},
+    {"lm_head_f32", "bool", "0", "hy4", "Compute Hy4-Flash LM head in FP32 for precision ablation."},
+    {"lm_head_fp8", "bool", "0", "hy4", "Compute Hy4-Flash LM head in FP8 for throughput ablation."},
+    {"lookahead_k", "int", "auto", "hy4", "Explicit 1-layer-ahead MoE prefetch width (0..4) in Hy4-Flash."},
+    {"lookahead_moe", "bool", "1", "hy4", "Enable 1-layer-ahead MoE expert prefetch in Hy4-Flash."},
+    {"tree_spec", "bool", "1", "hy4", "Enable speculative tree verification in Hy4-Flash."},
+    /* Qwen4 internal */
+    {"ple_cache_mb", "int", "auto", "qwen4", "Host LRU cache budget in MiB for Qwen4 per-layer embeddings (PLE)."},
+    {"ple_direct_io", "bool", "auto", "qwen4", "Use O_DIRECT unbuffered reads for Qwen4 L3 PLE lookups."},
+    {"qwen4_cuda_graph", "bool", "auto", "qwen4", "Enable CUDA Graph capture/replay for Qwen4 decode."},
+    {"qwen4_dflash2_bf16_lmhead", "bool", "0", "qwen4", "Force BF16 LM head for Qwen4 DFlash2 draft steps."},
+    {"qwen4_dflash2_dense_quant", "string", "auto", "qwen4", "Override dense precision for Qwen4 DFlash2 (auto/bf16/fp8/mxfp8)."},
+    {"qwen4_dflash2_nvfp4_lmhead", "bool", "0", "qwen4", "Opt in to NVFP4 draft LM head for Qwen4 DFlash2."},
+    {"qwen4_embed_in_ram", "bool", "0", "qwen4", "Keep Qwen4 embedding table in host RAM instead of L3 on-demand reads."},
+    {"qwen4_force_l1_cache", "bool", "0", "qwen4", "Force Qwen4 L1 VRAM expert cache path even when full model fits."},
+    {"qwen4_l1_indirect", "bool", "1", "qwen4", "Enable GPU-indirect L1 expert slot indirection table for Qwen4."},
+    {"qwen4_l3_lookahead", "int", "auto", "qwen4", "Number of experts prefetched from L3 NVMe per layer for Qwen4."},
+    {"qwen4_l3_lookahead_minw", "float", "auto", "qwen4", "Minimum router weight threshold for Qwen4 L3 lookahead prefetch."},
+    {"qwen4_lmhead_quant", "string", "auto", "qwen4", "Override Qwen4 target LM head precision (auto/bf16/fp8)."},
+    {"qwen4_mtp_bf16", "bool", "0", "qwen4", "Force BF16 weights for Qwen4 MTP drafter layers."},
+    {"qwen4_mtp_bf16_lmhead", "bool", "0", "qwen4", "Force BF16 LM head for Qwen4 MTP drafter."},
+    {"qwen4_mtp_min_prob", "float", "auto", "qwen4", "Minimum cumulative probability threshold [0, 1] for Qwen4 MTP."},
+    {"qwen4_mtp_nvfp4_lmhead", "bool", "0", "qwen4", "Opt in to NVFP4 draft LM head for Qwen4 MTP."},
+    {"qwen4_mtp_pos_offset", "int", "auto", "qwen4", "Debug position offset override for Qwen4 MTP drafting."},
+    {"qwen4_mtp_verbose", "bool", "0", "debug", "Emit verbose Qwen4 MTP and DFlash2 drafting diagnostics."},
+    {"qwen4_ple_prefault", "bool", "1", "qwen4", "Prefault Qwen4 L2 PLE pages at load time."},
+    {"qwen4_ple_tier", "string", "auto", "qwen4", "Explicit memory tier for Qwen4 PLE table (auto/ram/l2/nvme/l3)."},
+    {"qwen4_shuttle_kv", "bool", "0", "qwen4", "Force Shuttle paged L2 KV pool in Qwen4 even when VRAM is plentiful."},
+    {"qwen4_sm120_mxfp8", "bool", "1", "qwen4", "Enable SM120 MXFP8 decode GEMM fast path in Qwen4."},
+    {"qwen4_sm120_nvfp4_draft_lmhead", "bool", "1", "qwen4", "Enable SM120 NVFP4 draft-only LM head quantization in Qwen4."},
+    {"qwen4_v2_pools", "bool", "1", "qwen4", "Enable Qwen4 V2 paged KV and recurrent state pools for batched decode."},
+    {"shuttle_kv_l2_pages", "int64", "auto", "qwen4", "Explicit L2 host page count (0..32768) for Qwen4 Shuttle KV pool."},
+    /* Kernel ablation switches (pushed into LoomKernelConfig at engine init) */
+    {"bf16_tc_decode", "bool", "1", "kernels", "Enable BF16 TensorCore small-M decode GEMM kernel."},
+    {"bf16_tc_gsk", "bool", "1", "kernels", "Enable BF16 TensorCore grid split-K decode GEMM path."},
+    {"bf16_tc_lmhead", "bool", "0", "kernels", "Opt in to BF16 TensorCore decode GEMM for LM head projection."},
+    {"dsv41_strict_tc", "int", "1", "kernels", "DeepSeek-V4.1 MXFP4 TensorCore mode (0=scalar, 1=TC+DoubleSingle, 2=TC+FP64)."},
+    {"ihc_split", "bool", "1", "kernels", "Enable split-16 IHC fused norm+RoPE kernel variant."},
+    {"qwen4_fp8_moe_tc", "bool", "1", "kernels", "Enable FP8 small-M MoE BF16-TC kernel for Qwen4."},
+    {"qwen4_moe_w4a4", "bool", "1", "kernels", "Enable W4A4 quantized MoE decode kernel for Qwen4."},
+    {"sm120_fp4_tc_decode", "bool", "1", "kernels", "Enable SM120 FP4 TensorCore decode MoE kernel."},
+    {"sm120_fp8_prefill_tc", "bool", "1", "kernels", "Enable SM120 FP8 cuBLASLt prefill TensorCore path."},
+    {"sm120_mxfp8_decode", "bool", "1", "kernels", "Enable SM120 MXFP8 decode GEMM kernel."},
 };
 
 }  // namespace
 
-TuningConfig TuningConfig::from_env_and_toml(const LoomTomlConfig* toml) {
-  return parse_tuning_impl([toml](const char* name, std::string& out) -> LookupSource {
-    if (const char* s = env_raw(name); s != nullptr) {
-      out = s;
-      return LookupSource::kEnv;
-    }
-    if (toml != nullptr) {
-      auto it = toml->env_defaults.find(name);
-      if (it != toml->env_defaults.end() && !it->second.empty()) {
-        out = it->second;
-        return LookupSource::kToml;
-      }
-      return LookupSource::kNone;
-    }
-    return lookup_active_toml_env(name, out) ? LookupSource::kToml : LookupSource::kNone;
-  });
+bool TuningConfig::parse(const LoomEngineConfig* cli_cfg,
+                         const LoomTomlConfig* toml,
+                         TuningConfig& out,
+                         std::string& err) {
+  return parse_tuning_strict(
+      [](const char* name, std::string& val_out) -> bool {
+        if (const char* s = env_raw(name); s != nullptr) {
+          val_out = s;
+          return true;
+        }
+        return false;
+      },
+      toml, cli_cfg, /*allow_active_toml_fallback=*/true, out, err);
 }
 
-TuningConfig TuningConfig::from_overrides(
+bool TuningConfig::parse_overrides(
     const std::unordered_map<std::string, std::string>& env_overrides,
-    const LoomTomlConfig* toml) {
-  return parse_tuning_impl([&env_overrides, toml](const char* name, std::string& out) -> LookupSource {
-    if (name != nullptr && name[0] != '\0') {
-      auto it = env_overrides.find(name);
-      if (it != env_overrides.end() && !it->second.empty()) {
-        out = it->second;
-        return LookupSource::kEnv;
-      }
-      if (toml != nullptr) {
-        auto tit = toml->env_defaults.find(name);
-        if (tit != toml->env_defaults.end() && !tit->second.empty()) {
-          out = tit->second;
-          return LookupSource::kToml;
+    const LoomTomlConfig* toml,
+    TuningConfig& out,
+    std::string& err,
+    const LoomEngineConfig* cli_cfg) {
+  return parse_tuning_strict(
+      [&env_overrides](const char* name, std::string& val_out) -> bool {
+        if (!name || name[0] == '\0') return false;
+        auto it = env_overrides.find(name);
+        if (it != env_overrides.end() && !it->second.empty()) {
+          val_out = it->second;
+          return true;
         }
-      }
-    }
-    return LookupSource::kNone;
-  });
+        return false;
+      },
+      toml, cli_cfg, /*allow_active_toml_fallback=*/false, out, err);
+}
+
+TuningConfig TuningConfig::from_env_and_toml(const LoomTomlConfig* toml) {
+  TuningConfig tc{};
+  std::string err;
+  if (!parse(nullptr, toml, tc, err)) {
+    std::fprintf(stderr, "[Loom][Config] Error parsing tuning config: %s\n", err.c_str());
+    return TuningConfig{};
+  }
+  return tc;
 }
 
 const TuningVarMeta* TuningConfig::registry(size_t* out_count) {
@@ -784,6 +907,24 @@ const char* TuningConfig::category_name(TuningCategory cat) {
     case TuningCategory::kDebug: return "Debug";
   }
   return "Unknown";
+}
+
+const InternalOverrideMeta* TuningConfig::override_registry(size_t* out_count) {
+  constexpr size_t kCount = sizeof(kInternalOverrides) / sizeof(kInternalOverrides[0]);
+  if (out_count) *out_count = kCount;
+  return kInternalOverrides;
+}
+
+const InternalOverrideMeta* TuningConfig::find_override_meta(const char* key) {
+  if (!key || key[0] == '\0') return nullptr;
+  size_t n = 0;
+  const InternalOverrideMeta* reg = override_registry(&n);
+  for (size_t i = 0; i < n; ++i) {
+    if (std::strcmp(reg[i].key, key) == 0) {
+      return &reg[i];
+    }
+  }
+  return nullptr;
 }
 
 std::shared_ptr<const TuningConfig> try_active_tuning_config() {
@@ -863,7 +1004,6 @@ void ScopedTuningConfig::reset() {
     }
     token_ = 0;
   }
-  /* `retired` releases outside the mutex only when all concurrent readers drop their shared_ptr. */
 }
 
 }  // namespace loom::runtime

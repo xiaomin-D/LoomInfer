@@ -174,7 +174,7 @@ class TieredMoEExecutor {
       if (runtime::try_active_cache_touch_mode(active_mode)) {
         return static_cast<int>(active_mode);
       }
-      return runtime::env_int("LOOM_CACHE_TOUCH_MODE", 2);
+      return static_cast<int>(runtime::current_tuning_config().cache_touch_mode);
     }();
 
     plan.missed_eids.reserve(plan.uniq_eids.size());

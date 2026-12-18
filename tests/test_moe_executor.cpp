@@ -139,7 +139,7 @@ void test_moe_plan_guards_and_overflow() {
   plan.build_assignments(4, 1, 1, &dummy_id, nullptr);
   CHECK(plan.uniq_eids.empty(), "null topk_weights produces empty plan");
 
-  /* Signed int32_t overflow guard: num_tokens * top_k > INT32_MAX must safely short-circuit! */
+  /* Signed int32_t overflow guard: num_tokens * top_k > INT32_MAX must safely short-circuit */
   plan.build_assignments(8, 100000, 100000, &dummy_id, &dummy_w);
   CHECK(plan.uniq_eids.empty(), "num_tokens * top_k int32 overflow safely rejected");
 
@@ -148,41 +148,53 @@ void test_moe_plan_guards_and_overflow() {
 }
 
 void test_tuning_config_precedence_and_registry() {
-  /* 1. Authoritative registry sanity: non-empty, LOOM_ prefix, no duplicates, find_meta works. */
+  /* 1. Authoritative public env registry + internal override allowlist sanity. */
   size_t reg_count = 0u;
   const TuningVarMeta* reg = TuningConfig::registry(&reg_count);
-  CHECK(reg != nullptr && reg_count >= 100u, "TuningConfig::registry populated");
+  CHECK(reg != nullptr && reg_count >= 35u && reg_count <= 55u, "TuningConfig::registry compact & populated");
   std::unordered_set<std::string> seen;
   for (size_t i = 0; i < reg_count; ++i) {
     CHECK(reg[i].name != nullptr && std::strncmp(reg[i].name, "LOOM_", 5) == 0, "entry starts with LOOM_");
     CHECK(reg[i].description != nullptr && reg[i].description[0] != '\0', "entry has non-empty description");
     CHECK(seen.insert(reg[i].name).second, "no duplicate registry entries");
   }
+  size_t ov_count = 0u;
+  const loom::runtime::InternalOverrideMeta* ov_reg = TuningConfig::override_registry(&ov_count);
+  CHECK(ov_reg != nullptr && ov_count >= 60u, "override_registry populated");
+  std::unordered_set<std::string> seen_ov;
+  for (size_t i = 0; i < ov_count; ++i) {
+    CHECK(ov_reg[i].key != nullptr && ov_reg[i].key[0] != '\0', "override key non-empty");
+    CHECK(seen_ov.insert(ov_reg[i].key).second, "no duplicate override keys");
+  }
   const TuningVarMeta* vram_meta = TuningConfig::find_meta("LOOM_VRAM_BUDGET_GIB");
   CHECK(vram_meta != nullptr && vram_meta->category == TuningCategory::kStable &&
             std::strcmp(vram_meta->toml_key, "shuttle.vram_budget_gib") == 0,
         "find_meta locates LOOM_VRAM_BUDGET_GIB");
   CHECK(TuningConfig::find_meta("LOOM_DOES_NOT_EXIST_XYZ") == nullptr, "find_meta returns nullptr on unknown");
+  CHECK(TuningConfig::find_override_meta("bf16_tc_decode") != nullptr, "find_override_meta locates kernel switch");
   CHECK(std::strcmp(TuningConfig::category_name(TuningCategory::kStable), "Stable") == 0 &&
             std::strcmp(TuningConfig::category_name(TuningCategory::kExperimental), "Experimental") == 0 &&
             std::strcmp(TuningConfig::category_name(TuningCategory::kDebug), "Debug") == 0,
         "category_name exact");
 
-  /* 2. Built-in defaults via empty overrides (completely isolated from host OS env!). */
-  const TuningConfig def_tc = TuningConfig::from_overrides({}, nullptr);
+  /* 2. Built-in defaults via empty overrides (completely isolated from host OS env). */
+  TuningConfig def_tc{};
+  std::string err;
+  CHECK(TuningConfig::parse_overrides({}, nullptr, def_tc, err), "default config parses cleanly");
   CHECK(def_tc.cuda_device == 0 && def_tc.loader_threads == 8 && def_tc.cache_touch_mode == 2,
         "built-in integer defaults");
   CHECK(def_tc.cuda_graph == true && def_tc.dfly2_fp8 == true && def_tc.qwen4_sm120_nvfp4_draft_lmhead == true,
         "built-in bool defaults");
+  CHECK(def_tc.kernel_cfg.struct_size == sizeof(LoomKernelConfig) && def_tc.kernel_cfg.bf16_tc_decode == true,
+        "built-in kernel_cfg defaults");
   CHECK(std::fabs(def_tc.mtp_touch_mult - 2.5f) < 1e-6f && std::fabs(def_tc.tier_spec_rej_floor - 2.0) < 1e-9,
         "built-in float/double defaults");
   CHECK(!def_tc.vram_budget_gib.has_value() && !def_tc.cache_promote_k.has_value() &&
             !def_tc.dsv41_conf_thresh.has_value(),
         "optional auto knobs unset by default");
 
-  /* 3. Strict precedence: Env > TOML > Default. */
+  /* 3. Strict precedence: CLI > Env (+ LOOM_OVERRIDES) > TOML (+ [overrides]) > Default. */
   LoomTomlConfig toml{};
-  std::string err;
   const std::string toml_text =
       "[engine]\n"
       "device_id = 2\n"
@@ -194,10 +206,14 @@ void test_tuning_config_precedence_and_registry() {
       "dense_quant = \"fp8\"\n"
       "dflash2_max_ctx = 16384\n"
       "[dsv41]\n"
-      "1la = 3\n";
-  CHECK(LoomTomlConfig::parse_string(toml_text, toml, err), "sample TOML parses cleanly");
+      "l1_lookahead = 3\n"
+      "[overrides]\n"
+      "cache_hysteresis = 0.15\n"
+      "bf16_tc_decode = false\n";
+  CHECK(LoomTomlConfig::parse_string(toml_text, toml, err), ("sample TOML parses cleanly: " + err).c_str());
 
-  const TuningConfig toml_only = TuningConfig::from_overrides({}, &toml);
+  TuningConfig toml_only{};
+  CHECK(TuningConfig::parse_overrides({}, &toml, toml_only, err), ("TOML-only parse: " + err).c_str());
   CHECK(toml_only.cuda_device == 2, "TOML sets cuda_device");
   CHECK(toml_only.vram_budget_gib.has_value() && std::fabs(*toml_only.vram_budget_gib - 24.0) < 1e-6,
         "TOML sets vram_budget_gib");
@@ -206,67 +222,71 @@ void test_tuning_config_precedence_and_registry() {
   CHECK(toml_only.qwen4_dflash2_max_ctx.has_value() && *toml_only.qwen4_dflash2_max_ctx == 16384,
         "TOML sets qwen4_dflash2_max_ctx");
   CHECK(toml_only.dsv41_1la.has_value() && *toml_only.dsv41_1la == 3, "TOML sets dsv41_1la");
+  CHECK(toml_only.cache_hysteresis.has_value() && std::fabs(*toml_only.cache_hysteresis - 0.15f) < 1e-6f,
+        "TOML [overrides] sets cache_hysteresis");
+  CHECK(toml_only.kernel_cfg.bf16_tc_decode == false, "TOML [overrides] sets kernel_cfg.bf16_tc_decode");
 
   std::unordered_map<std::string, std::string> env_ov = {
       {"LOOM_CUDA_DEVICE", "1"},
       {"LOOM_QWEN4_DENSE_QUANT", "bf16"},
-      {"LOOM_LOADER_THREADS", "999"},        /* clamped to 32 */
-      {"LOOM_L2_GPU_SPLIT", "95"},           /* clamped to 80 */
-      {"LOOM_CACHE_DECAY", "1.5"},           /* out of (0,1] -> ignored */
-      {"LOOM_DSV41_CONF_THRESH", "1.2"},     /* out of [0,1) -> ignored */
-      {"LOOM_CACHE_NO_L2_PENALTY", "0.5"},   /* < 1.0 -> ignored */
-      {"LOOM_CACHE_HYSTERESIS", "0.25"},
-      {"LOOM_TIER_SPEC_REJ_FLOOR", "-5.0"},  /* negative -> fallback 2.0 */
+      {"LOOM_LOADER_THREADS", "16"},
+      {"LOOM_OVERRIDES", "l2_gpu_split=60,cache_hysteresis=0.25,cache_promote_k=16,bf16_tc_decode=true,qwen4_mtp_bf16=true"},
   };
-  const TuningConfig merged = TuningConfig::from_overrides(env_ov, &toml);
-  CHECK(merged.cuda_device == 1, "env overrides TOML device_id");
+  LoomEngineConfig cli_cfg{};
+  cli_cfg.struct_size = static_cast<uint32_t>(sizeof(LoomEngineConfig));
+  cli_cfg.set_flags = LOOM_CFG_HAS_DEVICE_ID | LOOM_CFG_HAS_AUTO_WARMUP;
+  cli_cfg.device_id = 0; /* Explicit CLI --device 0 MUST override Env LOOM_CUDA_DEVICE=1 */
+  cli_cfg.auto_warmup = true;
+  LoomConfigOverride cli_ovs[1] = {{"cache_promote_k", "48"}};
+  cli_cfg.overrides = cli_ovs;
+  cli_cfg.num_overrides = 1;
+
+  TuningConfig merged{};
+  CHECK(TuningConfig::parse_overrides(env_ov, &toml, merged, err, &cli_cfg), ("merged parse: " + err).c_str());
+  CHECK(merged.cuda_device == 0, "explicit CLI device_id=0 overrides env LOOM_CUDA_DEVICE=1");
+  CHECK(merged.auto_warmup == true, "explicit CLI auto_warmup=true overrides TOML false");
   CHECK(merged.qwen4_dense_quant == "bf16", "env overrides TOML qwen4_dense_quant");
   CHECK(merged.vram_budget_gib.has_value() && std::fabs(*merged.vram_budget_gib - 24.0) < 1e-6,
         "unset env retains TOML vram_budget_gib");
-  CHECK(merged.loader_threads == 32, "loader_threads clamped to 32");
-  CHECK(merged.l2_gpu_split.has_value() && *merged.l2_gpu_split == 80, "l2_gpu_split clamped to 80");
-  CHECK(!merged.cache_decay.has_value(), "out-of-range cache_decay rejected");
-  CHECK(!merged.dsv41_conf_thresh.has_value(), "out-of-range conf_thresh rejected");
-  CHECK(!merged.cache_no_l2_penalty.has_value(), "out-of-range no_l2_penalty rejected");
+  CHECK(merged.loader_threads == 16, "env sets loader_threads");
+  CHECK(merged.l2_gpu_split.has_value() && *merged.l2_gpu_split == 60, "LOOM_OVERRIDES sets l2_gpu_split");
   CHECK(merged.cache_hysteresis.has_value() && std::fabs(*merged.cache_hysteresis - 0.25f) < 1e-6f,
-        "valid cache_hysteresis accepted");
-  CHECK(std::fabs(merged.tier_spec_rej_floor - 2.0) < 1e-9, "negative rej_floor falls back to 2.0");
+        "LOOM_OVERRIDES overrides TOML [overrides] cache_hysteresis");
+  CHECK(merged.kernel_cfg.bf16_tc_decode == true, "LOOM_OVERRIDES overrides TOML kernel switch");
+  CHECK(merged.qwen4_mtp_bf16 == true, "LOOM_OVERRIDES parses bool true");
+  CHECK(merged.cache_promote_k.has_value() && *merged.cache_promote_k == 48u,
+        "CLI LoomEngineConfig.overrides sets cache_promote_k");
 
-  /* 4. Malformed, NaN, Inf, non-numeric, and overflow env strings MUST fall back cleanly without UB. */
-  const TuningConfig bad_tc = TuningConfig::from_overrides(
-      {
-          {"LOOM_CUDA_DEVICE", "9999999999999999999999"},
-          {"LOOM_LOADER_THREADS", "abc"},
-          {"LOOM_CACHE_PROMOTE_K", "bogus"},
-          {"LOOM_CACHE_TOUCH_MODE", "not_int"},
-          {"LOOM_VRAM_EXPERT_CACHE_GIB", "nan"},
-          {"LOOM_VRAM_BUDGET_GIB", "1e30"},
-          {"LOOM_PREFIX_CACHE_GIB", "bogus"},
-          {"LOOM_L3_PREFIX_GIB", "bogus"},
-          {"LOOM_SHUTTLE_PREWARM_GIB", "inf"},
-          {"LOOM_DSV41_L3_LOOKAHEAD_MIN_W", "nan"},
-          {"LOOM_QWEN4_L3_LOOKAHEAD_MINW", "nan"},
-          {"LOOM_QWEN4_MTP_MIN_PROB", "inf"},
-          {"LOOM_QWEN4_MTP_BF16", "true"},
-          {"LOOM_QWEN4_SM120_NVFP4_DRAFT_LMHEAD", "false"},
-      },
-      nullptr);
-  CHECK(bad_tc.cuda_device == 0, "int32 overflow LOOM_CUDA_DEVICE falls back to 0");
-  CHECK(bad_tc.loader_threads == 8, "non-numeric LOOM_LOADER_THREADS keeps default 8");
-  CHECK(!bad_tc.cache_promote_k.has_value(), "non-numeric LOOM_CACHE_PROMOTE_K rejected (not silently 0)");
-  CHECK(bad_tc.cache_touch_mode == 2, "non-numeric LOOM_CACHE_TOUCH_MODE keeps default 2");
-  CHECK(!bad_tc.vram_expert_cache_gib.has_value(), "NaN LOOM_VRAM_EXPERT_CACHE_GIB rejected");
-  CHECK(!bad_tc.vram_budget_gib.has_value(), "extreme 1e30 LOOM_VRAM_BUDGET_GIB rejected");
-  CHECK(!bad_tc.prefix_cache_gib.has_value(), "non-numeric LOOM_PREFIX_CACHE_GIB rejected (not silently 0)");
-  CHECK(std::fabs(bad_tc.l3_prefix_gib - 8.0) < 1e-9, "non-numeric LOOM_L3_PREFIX_GIB keeps default 8.0");
-  CHECK(!bad_tc.shuttle_prewarm_gib_explicit && std::fabs(bad_tc.shuttle_prewarm_gib - 16.0) < 1e-9,
-        "Inf LOOM_SHUTTLE_PREWARM_GIB keeps default 16.0 and not explicit");
-  CHECK(std::isfinite(bad_tc.dsv41_l3_lookahead_min_w) && std::fabs(bad_tc.dsv41_l3_lookahead_min_w - 0.25f) < 1e-6f,
-        "NaN LOOM_DSV41_L3_LOOKAHEAD_MIN_W keeps default 0.25");
-  CHECK(!bad_tc.qwen4_l3_lookahead_minw.has_value(), "NaN LOOM_QWEN4_L3_LOOKAHEAD_MINW rejected");
-  CHECK(!bad_tc.qwen4_mtp_min_prob.has_value(), "Inf LOOM_QWEN4_MTP_MIN_PROB rejected");
-  CHECK(bad_tc.qwen4_mtp_bf16 == true, "LOOM_QWEN4_MTP_BF16=true parsed consistently as bool");
-  CHECK(bad_tc.qwen4_sm120_nvfp4_draft_lmhead == false, "LOOM_QWEN4_SM120_NVFP4_DRAFT_LMHEAD=false parsed as bool");
+  /* 4. Fail-fast validation: malformed bools, NaN/Inf, out-of-range, and unknown overrides MUST fail */
+  const std::vector<std::unordered_map<std::string, std::string>> bad_cases = {
+      {{"LOOM_CUDA_DEVICE", "9999999999999999999999"}},
+      {{"LOOM_LOADER_THREADS", "abc"}},
+      {{"LOOM_LOADER_THREADS", "999"}},
+      {{"LOOM_VRAM_BUDGET_GIB", "1e30"}},
+      {{"LOOM_VRAM_BUDGET_GIB", "-1"}},
+      {{"LOOM_PREFIX_CACHE_GIB", "bogus"}},
+      {{"LOOM_L3_PREFIX_GIB", "nan"}},
+      {{"LOOM_SHUTTLE_PREWARM_GIB", "inf"}},
+      {{"LOOM_AUTO_WARMUP", "maybe"}},
+      {{"LOOM_AUTO_WARMUP", "2"}},
+      {{"LOOM_QWEN4_DENSE_QUANT", "int4"}},
+      {{"LOOM_OVERRIDES", "unknown_knob_xyz=1"}},
+      {{"LOOM_OVERRIDES", "cache_decay=1.5"}},
+      {{"LOOM_OVERRIDES", "dsv41_conf_thresh=1.2"}},
+      {{"LOOM_OVERRIDES", "cache_no_l2_penalty=0.5"}},
+      {{"LOOM_OVERRIDES", "tier_spec_rej_floor=-5.0"}},
+      {{"LOOM_OVERRIDES", "l2_gpu_split=95"}},
+      {{"LOOM_OVERRIDES", "vram_expert_cache_gib=nan"}},
+      {{"LOOM_OVERRIDES", "cache_promote_k=bogus"}},
+      {{"LOOM_OVERRIDES", "bf16_tc_decode=notabool"}},
+      {{"LOOM_OVERRIDES", "missing_equals"}},
+  };
+  for (size_t i = 0; i < bad_cases.size(); ++i) {
+    TuningConfig bad_tc{};
+    err.clear();
+    CHECK(!TuningConfig::parse_overrides(bad_cases[i], nullptr, bad_tc, err) && !err.empty(),
+          "invalid config input must fail fast with diagnostic error");
+  }
 
   /* 5. Live OS env + ScopedTomlConfig + ScopedTuningConfig stack & reference-counted active snapshot. */
   CHECK(loom::runtime::try_active_tuning_config() == nullptr, "no active TuningConfig initially");
@@ -296,7 +316,7 @@ void test_tuning_config_precedence_and_registry() {
   CHECK(loom::runtime::try_active_tuning_config() == nullptr, "ScopedTuningConfig clears active pointer on exit");
   CHECK(!loom::runtime::try_active_cache_touch_mode(touch_mode_out), "cache_touch_mode cleared on exit");
 
-  /* 6. Multi-threaded concurrency stress: concurrent push/pop vs readers must NEVER use-after-free! */
+  /* 6. Multi-threaded concurrency stress: concurrent push/pop vs readers must NEVER use-after-free */
   {
     // Force one snapshot to outlive its guard, independent of thread scheduling.
     TuningConfig initial{};
@@ -419,7 +439,7 @@ void test_async_routed_cpu_batch_guard_unwind_and_reuse() {
   }
 
   /* 2. Throw std::bad_alloc AFTER successful begin() while CPU workers are in flight:
-   *    inner AsyncRoutedCpuBatchGuard MUST drain workers BEFORE outer scope guard runs! */
+   *    inner AsyncRoutedCpuBatchGuard MUST drain workers BEFORE outer scope guard runs */
   std::vector<float> unw_exp_out(static_cast<size_t>(kM) * kH, 0.0f);
   std::vector<double> unw_tok_f64(static_cast<size_t>(kM) * kH, 0.0);
   bool caught_throw = false;
@@ -429,7 +449,7 @@ void test_async_routed_cpu_batch_guard_unwind_and_reuse() {
     LoomCpuRoutedReduceDesc rd = make_reduce(unw_exp_out.data(), unw_tok_f64.data());
     auto outer_unpin = loom::execution::make_scoped_noexcept_guard([&]() noexcept {
       /* Verify inner guard already drained the pool so a probe begin() is NOT rejected with -1,
-       * and the in-flight batch finished writing its deterministic FP64 output before unpin! */
+       * and the in-flight batch finished writing its deterministic FP64 output before unpin */
       drained_before_outer = (std::memcmp(unw_tok_f64.data(), ref_tok_f64.data(),
                                           ref_tok_f64.size() * sizeof(double)) == 0);
     });
@@ -443,7 +463,7 @@ void test_async_routed_cpu_batch_guard_unwind_and_reuse() {
   CHECK(caught_throw, "caught simulated post-begin exception");
   CHECK(drained_before_outer, "AsyncRoutedCpuBatchGuard drained workers before outer unpin guard");
 
-  /* 3. Immediately reuse the EXACT SAME pool on a second request -> begin()==0 & bit-exact output! */
+  /* 3. Immediately reuse the EXACT SAME pool on a second request -> begin()==0 & bit-exact output */
   std::vector<float> retry_exp_out(static_cast<size_t>(kM) * kH, 0.0f);
   std::vector<double> retry_tok_f64(static_cast<size_t>(kM) * kH, 0.0);
   {
@@ -482,7 +502,7 @@ void test_grouped_nvfp4_host_scratch_zero_alloc() {
     offsets_all[g + 1u] = offsets_all[g] + static_cast<int32_t>((g % 4u) + 1u);
   }
 
-  /* Sanity-check that our operator new counter catches unreserved first-growth allocations! */
+  /* Sanity-check that our operator new counter catches unreserved first-growth allocations */
   {
     loom::execution::GroupedNvfp4HostScratch unreserved;
     std::vector<loom::blocks::GpuExpertView> sub_views(views_all.begin(), views_all.begin() + 16);
@@ -509,7 +529,7 @@ void test_grouped_nvfp4_host_scratch_zero_alloc() {
     offset_slices.emplace_back(offsets_all.begin(), offsets_all.begin() + static_cast<std::ptrdiff_t>(g_sz + 1u));
   }
 
-  /* Launch a real concurrent CPU MoE batch and verify 0 host allocations across ALL increasing G! */
+  /* Launch a real concurrent CPU MoE batch and verify 0 host allocations across ALL increasing G */
   LoomCpuPoolHandle pool = loom_cpu_pool_create(nullptr, 2u, 200u);
   CHECK(pool != nullptr, "create 2-thread CPU pool for concurrent zero-alloc MoE test");
   if (!pool) return;

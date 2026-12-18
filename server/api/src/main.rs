@@ -312,37 +312,22 @@ fn main() {
         }
     };
 
-    // Apply optional CLI engine knobs cleanly before spawning the worker thread (single-threaded here).
-    if let Some(ref q) = cli.dense_quant {
-        env::set_var("LOOM_QWEN4_DENSE_QUANT", q);
-    }
-    if let Some(ref d) = cli.dflash2_dir {
-        env::set_var("LOOM_DFLASH2_DIR", d);
-    }
-    if cli.no_warmup {
-        env::set_var("LOOM_AUTO_WARMUP", "0");
-    }
-    if let Some(v) = cli.vram_budget_gib {
-        env::set_var("LOOM_VRAM_BUDGET_GIB", format!("{v}"));
-    }
-    if let Some(r) = cli.ram_budget_gib {
-        env::set_var("LOOM_RAM_BUDGET_GIB", format!("{r}"));
-    }
-    if let Some(dev) = cli.device_id {
-        // Explicit CLI --device (including --device 0) strictly overrides Env & TOML!
-        env::set_var("LOOM_CUDA_DEVICE", format!("{dev}"));
-    }
-
     let model_id = resolve_served_model_id(&cli);
     let init_cfg = EngineInitConfig {
         hf_model_dir: cli.model_dir.clone(),
         config_toml_path: cli.config_toml_path.clone(),
-        max_layers_override: cli.max_layers,
+        dense_quant: cli.dense_quant.clone(),
+        draft_model_dir: cli.dflash2_dir.clone(),
+        pinned_budget_bytes: (cli.pinned_budget_gib > 0)
+            .then_some(cli.pinned_budget_gib.saturating_mul(1024 * 1024 * 1024)),
+        vram_budget_gib: cli.vram_budget_gib,
+        ram_budget_gib: cli.ram_budget_gib,
+        device_id: cli.device_id,
+        cpu_compute_cores: (cli.cpu_cores > 0).then_some(cli.cpu_cores),
+        max_layers_override: (cli.max_layers > 0).then_some(cli.max_layers),
         dummy_weights: cli.dummy_weights,
-        enable_trace: false,
-        cpu_compute_cores: cli.cpu_cores,
-        pinned_budget_bytes: cli.pinned_budget_gib.saturating_mul(1024 * 1024 * 1024),
-        device_id: cli.device_id.unwrap_or(0),
+        auto_warmup: cli.no_warmup.then_some(false),
+        overrides: Vec::new(),
     };
 
     let (worker, worker_join) =
@@ -1485,12 +1470,11 @@ mod tests {
         let init_cfg = EngineInitConfig {
             hf_model_dir: cli.model_dir.clone(),
             config_toml_path: cli.config_toml_path.clone(),
-            max_layers_override: cli.max_layers,
+            max_layers_override: (cli.max_layers > 0).then_some(cli.max_layers),
             dummy_weights: true,
-            enable_trace: false,
-            cpu_compute_cores: cli.cpu_cores,
-            pinned_budget_bytes: 0,
-            device_id: cli.device_id.unwrap_or(0),
+            cpu_compute_cores: (cli.cpu_cores > 0).then_some(cli.cpu_cores),
+            device_id: cli.device_id,
+            ..EngineInitConfig::default()
         };
         let (worker, join) =
             spawn_engine_worker(init_cfg, tok, cli.draft_k, cli.prefill_chunk_size)

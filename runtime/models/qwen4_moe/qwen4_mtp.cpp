@@ -21,8 +21,8 @@ inline size_t align_up_256(size_t v) { return static_cast<size_t>(execution::ali
 LoomStatus Qwen4FlashModel::init_mtp_drafter() {
   mtp_.enabled = false;
   const auto tc = runtime::current_tuning_config();
-  if (tc.qwen4_disable_mtp) {
-    std::fprintf(stderr, "[Loom][Qwen4][MTP] Disabled via LOOM_QWEN4_DISABLE_MTP\n");
+  if (!tc.qwen4_mtp) {
+    std::fprintf(stderr, "[Loom][Qwen4][MTP] Disabled via configuration (LOOM_QWEN4_MTP=0 / qwen4.mtp=false)\n");
     return LOOM_OK;
   }
   if (tc.qwen4_mtp_verbose) {

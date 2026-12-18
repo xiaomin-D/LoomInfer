@@ -59,6 +59,26 @@ typedef struct LoomCudaDeviceInfo {
   char name[128];
 } LoomCudaDeviceInfo;
 
+/* Engine-pushed kernel feature/ablation switches (avoids scattered std::getenv in kernels). */
+typedef struct LoomKernelConfig {
+  uint32_t struct_size;       /* Must equal sizeof(LoomKernelConfig) */
+  int32_t dsv41_strict_tc;    /* 0=scalar, 1=TC+DoubleSingle, 2=TC+FP64 */
+  bool bf16_tc_decode;
+  bool bf16_tc_gsk;
+  bool bf16_tc_lmhead;
+  bool ihc_split;
+  bool qwen4_fp8_moe_tc;
+  bool qwen4_moe_w4a4;
+  bool sm120_fp4_tc_decode;
+  bool sm120_fp8_prefill_tc;
+  bool sm120_mxfp8_decode;
+  uint8_t reserved_pad[3];
+} LoomKernelConfig;
+
+/* Push kernel runtime configuration once at engine init (passing NULL resets to defaults).
+ * Returns 0 on success, or -1 if cfg->struct_size does not match sizeof(LoomKernelConfig). */
+LOOM_CUDA_API int32_t loom_device_set_kernel_config(const LoomKernelConfig* cfg);
+
 /* Query active accelerator backend kind (LoomDeviceBackendKind). */
 LOOM_CUDA_API int32_t loom_device_backend_kind(void);
 

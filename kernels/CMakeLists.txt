@@ -80,6 +80,7 @@ if(LOOM_ENABLE_CUDA AND CMAKE_CUDA_COMPILER)
     csrc/qwen4/qwen4_elementwise.cu
     csrc/qwen4/qwen4_gdn_attn.cu
     csrc/qwen4/qwen4_moe_linear.cu
+    csrc/common/kernel_config.cpp
     csrc/common/op_dispatch.cpp
     csrc/dsv41/dsv41_quant_gemm.cu
     csrc/dsv41/dsv41_mhc_engram_gate.cu
@@ -125,6 +126,7 @@ elseif(APPLE AND LOOM_ENABLE_METAL)
     VERBATIM
   )
   add_library(loom_cuda_ops SHARED
+    csrc/common/kernel_config.cpp
     csrc/common/op_dispatch.cpp
     csrc/metal/metal_runtime.mm
     csrc/metal/metal_ops.mm
@@ -141,6 +143,7 @@ else()
   set(LOOM_METAL_ENABLED FALSE)
   message(STATUS "[loom/kernels] CUDA/Metal unavailable; building CPU-only stub for libloom_cuda_ops")
   add_library(loom_cuda_ops SHARED
+    csrc/common/kernel_config.cpp
     csrc/common/op_dispatch.cpp
     csrc/cpu/cuda_ops_stub.cpp
   )
