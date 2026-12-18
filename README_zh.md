@@ -136,7 +136,7 @@ make doctor && make build && make serve-dummy
 - **[架构设计](docs/ARCHITECTURE.md) 与 [请求生命周期](docs/REQUEST_FLOW.md)** — `ShuttlePaging`、C11 边界与执行管线
 - **[CLI 与 API 参考](docs/CLI_AND_API.md) 与 [配置样例](loom.toml.example)** — 启动参数、接口协议与 `loom.toml`
 - **[完整基准](docs/BENCHMARKS.md)、[精度说明](docs/PRECISION.md) 与 [配置调优](docs/TUNING.md)** — 实测数据、一致性规则与配置参考
-- **[贡献指南](CONTRIBUTING.md) 与 [Agent 开发指南](AGENTS.md)** — 开发流程、质量门禁与编程 Agent 规范
+- **[贡献指南](CONTRIBUTING.md)** — 开发流程、质量门禁与 PR 检查项
 
 ## 开源协议
 

@@ -227,6 +227,6 @@ loom_ensure_built() {
       return 1
     fi
     echo "[loominfer] Building pure-Rust loom-server (release)..." >&2
-    LOOM_BUILD_DIR="${build_abs}" cargo build --release --manifest-path "${LOOM_ROOT}/Cargo.toml"
+    LOOM_BUILD_DIR="${build_abs}" cargo build --release --locked --manifest-path "${LOOM_ROOT}/Cargo.toml"
   fi
 }

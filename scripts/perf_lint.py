@@ -7,17 +7,16 @@ Checks:
   2. Platform firewall: zero OS `#ifdef` & zero CUDA/CUTLASS/Metal headers in `runtime/` (outside `pal_*`).
   3. CUDA Graph capture safety (no `&&`-short-circuited `loom_cuda_graph_end_capture`).
   4. Zero hot-path `cudaDeviceSynchronize` inside `runtime/models/` and `kernels/csrc/`.
-  5. Zero production `.unwrap()` / `.expect()` in Rust server (`server/{api,ffi,scheduler}/src`).
-  6. Legacy path regression guard: forbid removed `engine/(core|include|kernels)` paths in active
-     source, build, script, workflow, and product doc files (cleanly exempting migration mapping
-     tables and historical logs).
+  5. Zero production `.unwrap()` / `.expect()` across all Rust crates (`server/*/src`).
+  6. Legacy path regression guard: forbid removed `engine/(core|include|kernels)` paths.
   7. Tuning & env hygiene guard: enforce raw `getenv("LOOM_` count <= 10 across `runtime/`,
-     `kernels/`, `server/`, and verify every `TuningConfig` registry entry is documented in
-     `docs/TUNING.md`.
-  8. Optional `--cubin-audit <libloom_cuda_ops.so>`: global deny-by-default 0-byte STACK & LOCAL
+     `kernels/`, `server/`, audit `kernel_env_*` names, and verify every `TuningConfig`
+     registry entry is documented in `docs/TUNING.md`.
+  8. Documentation & asset relative link verification (Markdown, HTML, reference links).
+  9. Optional `--cubin-audit <libloom_cuda_ops.so>`: global deny-by-default 0-byte STACK & LOCAL
      audit across ALL custom Loom kernels (narrowly allowlisting third-party CUTLASS <=16B STACK)
      plus SM120 uninitialized 64-bit UR pair SASS check.
-  9. Optional `--self-test`: run negative/positive unit self-tests for the lint guards.
+  10. Optional `--self-test`: run negative/positive unit self-tests for the lint guards.
 """
 
 from __future__ import annotations
@@ -28,6 +27,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 
 
 def check_c11_firewall(root: pathlib.Path) -> list[str]:
@@ -121,38 +121,128 @@ def check_platform_firewall(root: pathlib.Path) -> list[str]:
     return errors
 
 
+def _strip_rust_strings_and_comments_lines(lines: list[str]) -> list[str]:
+    """Strip Rust comments and string/char literals across lines (including multiline raw strings)."""
+    out_lines: list[str] = []
+    block_comment_depth = 0
+    in_string = False
+    raw_hashes: int | None = None  # None = not inside raw string; >=0 = inside r#*"..."#*
+
+    for line in lines:
+        out: list[str] = []
+        i = 0
+        n = len(line)
+        while i < n:
+            if block_comment_depth > 0:
+                if line[i] == "/" and i + 1 < n and line[i + 1] == "*":
+                    block_comment_depth += 1
+                    i += 2
+                elif line[i] == "*" and i + 1 < n and line[i + 1] == "/":
+                    block_comment_depth -= 1
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if raw_hashes is not None:
+                closing = '"' + ("#" * raw_hashes)
+                end = line.find(closing, i)
+                if end == -1:
+                    break
+                raw_hashes = None
+                i = end + len(closing)
+                continue
+            if in_string:
+                if line[i] == "\\":
+                    i += 2
+                elif line[i] == '"':
+                    in_string = False
+                    i += 1
+                else:
+                    i += 1
+                continue
+
+            ch = line[i]
+            nxt = line[i + 1] if i + 1 < n else ""
+            if ch == "/" and nxt == "/":
+                break
+            if ch == "/" and nxt == "*":
+                block_comment_depth += 1
+                i += 2
+                continue
+            # Raw string literal: r"...", r#"..."#, br#"..."# (not preceded by ident char)
+            prev = line[i - 1] if i > 0 else ""
+            if (ch == "r" or (ch == "b" and nxt == "r")) and not (prev.isalnum() or prev == "_"):
+                start = i + (2 if ch == "b" else 1)
+                j = start
+                while j < n and line[j] == "#":
+                    j += 1
+                if j < n and line[j] == '"':
+                    raw_hashes = j - start
+                    i = j + 1
+                    continue
+            if ch == '"':
+                in_string = True
+                i += 1
+                continue
+            if ch == "'" and i + 2 < n:
+                if line[i + 1] == "\\" and i + 3 < n:
+                    end = line.find("'", i + 3)
+                    if end != -1 and end - i <= 12:
+                        i = end + 1
+                        continue
+                elif line[i + 2] == "'":
+                    i += 3
+                    continue
+            out.append(ch)
+            i += 1
+        out_lines.append("".join(out))
+    return out_lines
+
+
 def check_rust_no_unwrap(root: pathlib.Path) -> list[str]:
     errors: list[str] = []
     pat = re.compile(r"\.(unwrap|expect)\s*\(")
-    for crate in ["api", "ffi", "scheduler"]:
-        src_dir = root / "server" / crate / "src"
-        if not src_dir.exists():
+    server_dir = root / "server"
+    if not server_dir.is_dir():
+        return errors
+    for src_dir in sorted(server_dir.glob("*/src")):
+        if not src_dir.is_dir():
             continue
         for path in sorted(src_dir.rglob("*.rs")):
             lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            clean_lines = _strip_rust_strings_and_comments_lines(lines)
             in_test_mod = False
             seen_open_brace = False
             brace_depth = 0
-            for lineno, line in enumerate(lines, 1):
-                stripped = line.strip()
+            for lineno, (line, code) in enumerate(zip(lines, clean_lines), 1):
+                stripped = code.strip()
                 if stripped.startswith("#[cfg(test)]"):
+                    rest = stripped[len("#[cfg(test)]") :].strip()
                     in_test_mod = True
                     seen_open_brace = False
                     brace_depth = 0
+                    if rest:
+                        opens = rest.count("{")
+                        closes = rest.count("}")
+                        if opens > 0:
+                            seen_open_brace = True
+                        brace_depth += opens - closes
+                        if (seen_open_brace and brace_depth <= 0) or (not seen_open_brace and ";" in rest):
+                            in_test_mod = False
                     continue
                 if in_test_mod:
-                    opens = line.count("{")
-                    closes = line.count("}")
+                    opens = code.count("{")
+                    closes = code.count("}")
                     if opens > 0:
                         seen_open_brace = True
                     brace_depth += opens - closes
-                    if seen_open_brace and brace_depth <= 0:
+                    if (seen_open_brace and brace_depth <= 0) or (not seen_open_brace and ";" in code):
                         in_test_mod = False
                     continue
-                if stripped.startswith("//"):
+                if not stripped:
                     continue
-                if pat.search(line):
-                    errors.append(f"[RustPanic] {path.relative_to(root)}:{lineno}: {stripped}")
+                if pat.search(code):
+                    errors.append(f"[RustPanic] {path.relative_to(root)}:{lineno}: {line.strip()}")
     return errors
 
 
@@ -287,7 +377,6 @@ def check_no_legacy_paths(root: pathlib.Path) -> list[str]:
     )
 
     exempt_rel_prefixes = (
-        "docs/development/",
         "kernels/third_party/",
         "third_party/",
         "target/",
@@ -295,9 +384,6 @@ def check_no_legacy_paths(root: pathlib.Path) -> list[str]:
         ".git/",
     )
     exempt_basenames = {
-        "REFACTOR_PLAN.md",
-        "CHANGELOG.md",
-        "BUG_AUDIT_LOG.md",
         "perf_lint.py",
     }
     scan_exts = {
@@ -471,7 +557,183 @@ def check_tuning_env_hygiene(root: pathlib.Path, max_raw_getenv: int = 10) -> li
             f"[TuningHygiene] {len(cat_mismatches)} tier mismatch(es) between TuningConfig::registry() and docs/TUNING.md: "
             + ", ".join(cat_mismatches[:8])
         )
+
+    # Also verify every kernel_env_*("LOOM_...") call in kernels/ is registered in TuningConfig.
+    kernel_env_pat = re.compile(r'\bkernel_env_\w+\s*\(\s*"(LOOM_[A-Z0-9_]+)"')
+    kernels_csrc = root / "kernels" / "csrc"
+    if kernels_csrc.is_dir():
+        unreg_kernel_vars: set[str] = set()
+        for p in sorted(kernels_csrc.rglob("*")):
+            if not p.is_file() or p.suffix.lower() not in {".c", ".h", ".cpp", ".hpp", ".cu", ".cuh", ".mm"}:
+                continue
+            for m in kernel_env_pat.finditer(p.read_text(encoding="utf-8", errors="replace")):
+                if m.group(1) not in reg_cat:
+                    unreg_kernel_vars.add(m.group(1))
+        if unreg_kernel_vars:
+            errors.append(
+                "[TuningHygiene] Unregistered kernel_env_* LOOM_* var(s) not in TuningConfig::registry(): "
+                + ", ".join(sorted(unreg_kernel_vars))
+            )
     return errors
+
+
+DEV_ONLY_DOCS = {"AGENTS.md", "CONTRIBUTING.md"}
+
+
+def _strip_fenced_code_blocks(text: str) -> str:
+    out: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
+    for line in text.splitlines():
+        m = re.match(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$", line)
+        if m:
+            run, rest = m.group(1), m.group(2)
+            if fence_char is None:
+                if run[0] == "~" or "`" not in rest:
+                    fence_char = run[0]
+                    fence_len = len(run)
+                    out.append("")
+                    continue
+            elif run[0] == fence_char and len(run) >= fence_len and rest.strip() == "":
+                fence_char = None
+                fence_len = 0
+                out.append("")
+                continue
+        out.append(line if fence_char is None else "")
+    return "\n".join(out)
+
+
+def _strip_inline_code_and_html_code(text: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] == "`":
+            j = i
+            while j < n and text[j] == "`":
+                j += 1
+            run = text[i:j]
+            k = text.find(run, j)
+            while k != -1:
+                before_ok = k == 0 or text[k - 1] != "`"
+                after_ok = k + len(run) == n or text[k + len(run)] != "`"
+                if before_ok and after_ok:
+                    break
+                k = text.find(run, k + 1)
+            if k != -1:
+                i = k + len(run)
+                continue
+            out.append(run)
+            i = j
+        else:
+            out.append(text[i])
+            i += 1
+    stripped = "".join(out)
+    return re.sub(r"<(pre|code)\b[^>]*>.*?</\1>", "", stripped, flags=re.IGNORECASE | re.DOTALL)
+
+
+def _extract_markdown_targets(text: str) -> list[str]:
+    targets: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n - 1:
+        if text[i] == "]" and text[i + 1] == "(":
+            bs = 0
+            p = i - 1
+            while p >= 0 and text[p] == "\\":
+                bs += 1
+                p -= 1
+            if bs % 2 == 1:
+                i += 2
+                continue
+            j = i + 2
+            while j < n and text[j] in " \t":
+                j += 1
+            if j >= n:
+                break
+            if text[j] == "<":
+                end = text.find(">", j + 1)
+                if end != -1:
+                    targets.append(text[j + 1 : end])
+                    i = end + 1
+                    continue
+            depth = 1
+            start = j
+            while j < n and depth > 0:
+                ch = text[j]
+                if ch == "\n":
+                    break
+                if ch == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            if depth == 0:
+                raw = text[start:j].strip()
+                if raw:
+                    targets.append(raw.split()[0])
+                i = j + 1
+                continue
+        i += 1
+    return targets
+
+
+def check_doc_links(root: pathlib.Path, ignore_dev_docs: bool = False) -> tuple[list[str], int, int]:
+    pkg_root = root.resolve()
+    md_files = sorted(p for p in pkg_root.glob("*.md") if p.is_file())
+    docs_dir = pkg_root / "docs"
+    if docs_dir.is_dir():
+        md_files.extend(sorted(p for p in docs_dir.rglob("*.md") if p.is_file()))
+    scheme_re = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+    errors: list[str] = []
+    checked = 0
+    for md_file in md_files:
+        rel_src = md_file.relative_to(pkg_root).as_posix()
+        cleaned = _strip_inline_code_and_html_code(_strip_fenced_code_blocks(md_file.read_text(encoding="utf-8")))
+        raw_targets = _extract_markdown_targets(cleaned)
+        for m in re.finditer(r"""\b(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)')""", cleaned, re.IGNORECASE):
+            val = m.group(1) if m.group(1) is not None else m.group(2)
+            if val is not None:
+                raw_targets.append(val.strip())
+        for m in re.finditer(r"""\bsrcset\s*=\s*(?:"([^"]*)"|'([^']*)')""", cleaned, re.IGNORECASE):
+            val = m.group(1) if m.group(1) is not None else m.group(2)
+            if val is not None:
+                for item in val.split(","):
+                    cand = item.strip().split()[0] if item.strip() else ""
+                    if cand:
+                        raw_targets.append(cand)
+        for line in cleaned.splitlines():
+            m = re.match(r"^[ \t]*\[[^\]\n]+\]:[ \t]*(?:<([^>\n]+)>|([^\s]+))", line)
+            if m:
+                val = m.group(1) if m.group(1) is not None else m.group(2)
+                if val:
+                    raw_targets.append(val.strip())
+        for raw in raw_targets:
+            if not raw or raw.startswith("#") or raw.startswith("//") or scheme_re.match(raw):
+                continue
+            path_part = urllib.parse.unquote(raw.split("#", 1)[0].split("?", 1)[0].strip())
+            if not path_part:
+                continue
+            if path_part.startswith("/"):
+                errors.append(f"[DocLinks] {rel_src}: absolute link '{raw}' is not relocatable")
+                continue
+            resolved = (md_file.parent / path_part).resolve()
+            try:
+                rel_target = resolved.relative_to(pkg_root).as_posix()
+            except ValueError:
+                errors.append(f"[DocLinks] {rel_src}: relative link '{raw}' escapes root directory")
+                continue
+            if ignore_dev_docs and rel_target in DEV_ONLY_DOCS:
+                continue
+            checked += 1
+            if not resolved.is_file():
+                errors.append(f"[DocLinks] {rel_src}: broken relative link '{raw}' -> '{rel_target}'")
+    return errors, checked, len(md_files)
 
 
 def run_self_test() -> int:
@@ -485,14 +747,11 @@ def run_self_test() -> int:
         (tmp / "runtime" / "include").mkdir(parents=True)
         (tmp / "kernels" / "include").mkdir(parents=True)
         (tmp / "scripts").mkdir(parents=True)
-        (tmp / "docs" / "development").mkdir(parents=True)
+        (tmp / "docs").mkdir(parents=True)
 
-        # 1. Clean tree with exempted historical log + migration table row must PASS.
+        # 1. Clean tree with explicit migration table row must PASS.
         (tmp / "CMakeLists.txt").write_text("add_subdirectory(kernels)\n", encoding="utf-8")
         (tmp / "runtime" / "c_api.cpp").write_text('#include "loom.h"\n', encoding="utf-8")
-        (tmp / "docs" / "development" / "history.md").write_text(
-            f"Historical log: moved {legacy_core} -> runtime/c_api.cpp\n", encoding="utf-8"
-        )
         (tmp / "docs" / "MIGRATION.md").write_text(
             f"| `{legacy_core}` | `runtime/c_api.cpp` | migration table |\n", encoding="utf-8"
         )
@@ -597,9 +856,37 @@ def run_self_test() -> int:
             print(f"[perf_lint --self-test] FAIL: did not catch raw getenv spam: {errs_tune_env}", file=sys.stderr)
             return 1
 
+        # 5. Rust panic lint covers server/tokenizer and handles braces inside string literals.
+        tok_src = tmp / "server" / "tokenizer" / "src"
+        tok_src.mkdir(parents=True)
+        (tok_src / "lib.rs").write_text(
+            'pub fn ok() { let _ = "{"; let _ = \'\\\'\'; }\n'
+            '#[cfg(test)]\n'
+            'use std::fmt;\n'
+            '#[cfg(test)] mod external_tests;\n'
+            '#[cfg(test)]\n'
+            'mod tests {\n'
+            '    #[test]\n'
+            '    fn t() { let s = "}}}"; let _ = Some(s).unwrap(); }\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        if check_rust_no_unwrap(tmp):
+            print("[perf_lint --self-test] FAIL: false positive on string/char braces or brace-less #[cfg(test)]", file=sys.stderr)
+            return 1
+        (tok_src / "bad.rs").write_text(
+            '#[cfg(test)]\n'
+            'use std::io;\n'
+            'pub fn bad_after_cfg_use() { let _ = \'\\\'\'; let _ = Some(1).expect("boom"); }\n',
+            encoding="utf-8",
+        )
+        if not any("server/tokenizer/src/bad.rs:3:" in e for e in check_rust_no_unwrap(tmp)):
+            print("[perf_lint --self-test] FAIL: missed .expect() after brace-less #[cfg(test)] or escaped quote", file=sys.stderr)
+            return 1
+
     print(
-        "[perf_lint --self-test] PASS (caught reintroduced legacy paths across CMake/runtime/scripts/doc-table; "
-        "exempted history & explicit old->new migration table; verified TuningConfig doc-drift & raw-getenv guards)."
+        "[perf_lint --self-test] PASS (legacy path guard, TuningConfig doc-drift & raw-getenv guards, "
+        "and string-aware Rust panic lint across all server crates)."
     )
     return 0
 
@@ -609,10 +896,25 @@ def main() -> int:
     ap.add_argument("--root", type=pathlib.Path, default=pathlib.Path(__file__).resolve().parents[1])
     ap.add_argument("--cubin-audit", type=pathlib.Path, default=None)
     ap.add_argument("--self-test", action="store_true", help="Run negative/positive self-tests for lint guards")
+    ap.add_argument("--doc-links-only", action="store_true", help="Run only relative Markdown/HTML doc link verification")
+    ap.add_argument(
+        "--ignore-dev-docs",
+        action="store_true",
+        help="Ignore links to contributor docs (AGENTS.md, CONTRIBUTING.md) in release tarballs",
+    )
     args = ap.parse_args()
 
     if args.self_test:
         return run_self_test()
+
+    if args.doc_links_only:
+        link_errs, checked, file_count = check_doc_links(args.root, ignore_dev_docs=args.ignore_dev_docs)
+        if link_errs:
+            for e in link_errs:
+                print(e, file=sys.stderr)
+            return 1
+        print(f"[perf_lint] Verified {checked} relative doc/asset link(s) across {file_count} markdown file(s).")
+        return 0
 
     errors: list[str] = []
     errors.extend(check_c11_firewall(args.root))
@@ -622,6 +924,8 @@ def main() -> int:
     errors.extend(check_rust_no_unwrap(args.root))
     errors.extend(check_no_legacy_paths(args.root))
     errors.extend(check_tuning_env_hygiene(args.root))
+    link_errs, _, _ = check_doc_links(args.root, ignore_dev_docs=args.ignore_dev_docs)
+    errors.extend(link_errs)
     cubin_msg = ""
     if args.cubin_audit is not None:
         cubin_errs, total_k, cutlass_tot, cutlass_stk = check_cubin_spills(args.cubin_audit)

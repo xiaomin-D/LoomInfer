@@ -35,7 +35,6 @@ set(LOOM_CUTLASS_DIR "" CACHE PATH "Path to CUTLASS 4.0 root directory (containi
 if(NOT LOOM_CUTLASS_DIR)
   foreach(_cand
       "$ENV{CUTLASS_DIR}"
-      "$ENV{HOME}/project/cutlass"
       "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cutlass"
       "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/cutlass"
       "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/cutlass")

@@ -859,7 +859,25 @@ impl Tokenizer {
                 special: true,
             },
         ];
-        Self::from_parts(vocab, Vec::new(), added).expect("dummy tokenizer build")
+        match Self::from_parts(vocab, Vec::new(), added) {
+            Ok(tok) => tok,
+            Err(_) => Self {
+                vocab: HashMap::new(),
+                merges: HashMap::new(),
+                byte_to_id: [None; 256],
+                byte_to_unicode: b2u,
+                unicode_to_byte: [u16::MAX; 324],
+                id_to_bytes: Vec::new(),
+                added_by_id: HashMap::new(),
+                added_matcher: AddedTokenMatcher::new(&[]),
+                vocab_size: 0,
+                bos_token_id: None,
+                eos_token_id: None,
+                pad_token_id: None,
+                eot_token_id: None,
+                schema_vocab_index: OnceLock::new(),
+            },
+        }
     }
 
     fn apply_tokenizer_config(&mut self, cfg_json: &str) {

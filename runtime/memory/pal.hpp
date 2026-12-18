@@ -42,8 +42,11 @@ void advise_fd_willneed(FileHandle fd, uint64_t offset, size_t bytes);
 FileHandle open_readonly(const std::string& path);
 FileHandle open_readonly_random(const std::string& path);
 FileHandle open_readwrite(const std::string& path, bool truncate);
+FileHandle open_readwrite_exclusive(const std::string& path);
 /* Open a file for 4K-aligned unbuffered NVMe reads (returns kInvalidFileHandle if unsupported). */
 FileHandle open_readonly_direct(const std::string& path);
+/* Return true if both open handles refer to the exact same underlying inode/device. */
+bool same_file(FileHandle a, FileHandle b);
 void close_file(FileHandle fd);
 inline void close_fd(FileHandle fd) { close_file(fd); }
 void sync_file(FileHandle fd);

@@ -74,12 +74,18 @@ build-cpp:
 	cmake --build $(BUILD_DIR) -j $(JOBS)
 
 build-rust: build-cpp
-	LOOM_BUILD_DIR=$(CURDIR)/$(BUILD_DIR) cargo build --release --manifest-path Cargo.toml
+	LOOM_BUILD_DIR=$(CURDIR)/$(BUILD_DIR) cargo build --release --locked --manifest-path Cargo.toml
 
 build: build-cpp build-rust
 
-test-cpp: build-cpp
-	$(LIB_PATH_VAR)=$(LIB_PATH_VAL) $(CTEST_ENV) ctest --test-dir $(BUILD_DIR) --output-on-failure
+test-cpp:
+	@if [ ! -f "$(BUILD_DIR)/CMakeCache.txt" ]; then \
+	  cmake -S . -B $(BUILD_DIR) $(CMAKE_GEN) $(CMAKE_FLAGS) -DLOOM_BUILD_TESTS=ON; \
+	elif ! grep -q '^LOOM_BUILD_TESTS:BOOL=ON$$' "$(BUILD_DIR)/CMakeCache.txt"; then \
+	  cmake -S . -B $(BUILD_DIR) $(CMAKE_FLAGS) -DLOOM_BUILD_TESTS=ON; \
+	fi
+	cmake --build $(BUILD_DIR) -j $(JOBS)
+	$(LIB_PATH_VAR)=$(LIB_PATH_VAL) $(CTEST_ENV) ctest --test-dir $(BUILD_DIR) --output-on-failure --no-tests=error
 
 test-rust: build-cpp
 	$(LIB_PATH_VAR)=$(LIB_PATH_VAL) LOOM_BUILD_DIR=$(CURDIR)/$(BUILD_DIR) RUSTFLAGS="-D warnings" cargo test --workspace
@@ -90,7 +96,10 @@ test-scripts:
 	python3 tests/test_readme_quickstart.py
 	python3 tests/test_qwen4_low_vram_spec.py
 
-test: test-cpp test-rust test-scripts
+test:
+	$(MAKE) test-cpp
+	$(MAKE) test-rust
+	$(MAKE) test-scripts
 
 smoke-api: build
 	LOOM_BUILD_DIR=$(CURDIR)/$(BUILD_DIR) ./scripts/smoke_api.sh --no-auto-build

@@ -470,10 +470,10 @@ impl<'a> SchemaCompiler<'a> {
             let mut merged_props: Vec<PropSpec> = Vec::new();
             let mut merged_add = AdditionalProps::AllowAny;
             for id in concrete {
-                let (props, add) = match self.nodes[id].clone() {
-                    SchemaNode::Object { props, additional } => (props, additional),
-                    _ => unreachable!(),
+                let SchemaNode::Object { props, additional } = self.nodes[id].clone() else {
+                    continue;
                 };
+                let add = additional;
                 for p in props {
                     if let Some(existing) = merged_props
                         .iter_mut()
