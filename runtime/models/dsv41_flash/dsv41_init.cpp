@@ -808,6 +808,14 @@ void Dsv41FlashModel::shrink_workspace_to_decode() {
 
 LoomStatus Dsv41FlashModel::load(const LoomEngineConfig& cfg) {
   if (!cfg.hf_model_dir || cfg.hf_model_dir[0] == '\0') return LOOM_ERR_INVALID_ARG;
+  dsv41_ops_ = loom_dev_get_ext_dsv41();
+  if (!dsv41_ops_ || dsv41_ops_->abi_version != LOOM_KERNEL_ABI_VERSION ||
+      dsv41_ops_->struct_size < sizeof(LoomExtDsv41Ops)) {
+    std::fprintf(stderr,
+                 "[Loom][DSV4.1] Model requires compatible CUDA SM120 kernel extension ABI v%u (unavailable on active backend)\n",
+                 LOOM_KERNEL_ABI_VERSION);
+    return LOOM_ERR_UNSUPPORTED_MODEL;
+  }
   model_dir_ = cfg.hf_model_dir;
 
   LoomStatus st = parse_config_json(model_dir_ + "/config.json");

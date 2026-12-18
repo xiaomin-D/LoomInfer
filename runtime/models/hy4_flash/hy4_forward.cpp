@@ -879,13 +879,7 @@ LoomStatus Hy4FlashModel::forward_seq_multi(SeqState& seq,
         }
         if (emit_next_router_in_graph) {
           const Hy4LayerGpu& nl = layers_[l + 1];
-          if (loom_cuda_ihc_pre_rmsnorm(compute_stream_, s.d_residual.ptr,
-                                        static_cast<const float*>(nl.hc_mlp.hc_fn.ptr),
-                                        static_cast<const float*>(nl.hc_mlp.hc_scale.ptr),
-                                        static_cast<const float*>(nl.hc_mlp.hc_base.ptr),
-                                        nl.post_attention_layernorm.ptr,
-                                        T, HC, D, cfg_.hc_magnitude, cfg_.hc_eps, cfg_.rms_norm_eps,
-                                        nullptr, s.d_hidden.ptr, static_cast<float*>(s.d_attn_gate.ptr)) != 0 ||
+          if (hy4_ops_->ihc_pre_rmsnorm(compute_stream_, s.d_residual.ptr, static_cast<const float*>(nl.hc_mlp.hc_fn.ptr), static_cast<const float*>(nl.hc_mlp.hc_scale.ptr), static_cast<const float*>(nl.hc_mlp.hc_base.ptr), nl.post_attention_layernorm.ptr, T, HC, D, cfg_.hc_magnitude, cfg_.hc_eps, cfg_.rms_norm_eps, nullptr, s.d_hidden.ptr, static_cast<float*>(s.d_attn_gate.ptr)) != 0 ||
               run_router_topk(compute_stream_, s.d_hidden.ptr, nl, T,
                               router_next_ids_dev(T), s.d_topk_weights.ptr) != LOOM_OK) {
             return LOOM_ERR_CUDA;
@@ -900,13 +894,7 @@ LoomStatus Hy4FlashModel::forward_seq_multi(SeqState& seq,
         if (emit_next_router_in_graph) {
           /* M13 Zero-Extra-Sync 1-Layer-Ahead MoE Router captured inside Layer `l` CUDA Graph! */
           const Hy4LayerGpu& nl = layers_[l + 1];
-          if (loom_cuda_ihc_pre_rmsnorm(compute_stream_, s.d_residual.ptr,
-                                        static_cast<const float*>(nl.hc_mlp.hc_fn.ptr),
-                                        static_cast<const float*>(nl.hc_mlp.hc_scale.ptr),
-                                        static_cast<const float*>(nl.hc_mlp.hc_base.ptr),
-                                        nl.post_attention_layernorm.ptr,
-                                        T, HC, D, cfg_.hc_magnitude, cfg_.hc_eps, cfg_.rms_norm_eps,
-                                        nullptr, s.d_hidden.ptr, static_cast<float*>(s.d_attn_gate.ptr)) != 0 ||
+          if (hy4_ops_->ihc_pre_rmsnorm(compute_stream_, s.d_residual.ptr, static_cast<const float*>(nl.hc_mlp.hc_fn.ptr), static_cast<const float*>(nl.hc_mlp.hc_scale.ptr), static_cast<const float*>(nl.hc_mlp.hc_base.ptr), nl.post_attention_layernorm.ptr, T, HC, D, cfg_.hc_magnitude, cfg_.hc_eps, cfg_.rms_norm_eps, nullptr, s.d_hidden.ptr, static_cast<float*>(s.d_attn_gate.ptr)) != 0 ||
               run_router_topk(compute_stream_, s.d_hidden.ptr, nl, T,
                               router_next_ids_dev(T), s.d_topk_weights.ptr) != LOOM_OK) {
             return LOOM_ERR_CUDA;
@@ -914,10 +902,7 @@ LoomStatus Hy4FlashModel::forward_seq_multi(SeqState& seq,
         }
       }
       if (use_mapped_router) {
-        /* Zero-Copy Mapped Router Signal: eliminates Copy-Engine DMA + ev_d2h_done_ sync on all 41 MoE layers! */
-        if (loom_dsv41_publish_pkt_and_signal(compute_stream_, s.d_dec_router_pkt.ptr,
-                                              s.d_dec_router_pkt_mapped.ptr, dec_pkt_bytes,
-                                              static_cast<uint32_t*>(s.d_router_flag_mapped.ptr)) != 0) {
+        if (loom_dev_publish_pkt_and_signal(compute_stream_, s.d_dec_router_pkt.ptr, s.d_dec_router_pkt_mapped.ptr, dec_pkt_bytes, static_cast<uint32_t*>(s.d_router_flag_mapped.ptr)) != 0) {
           return LOOM_ERR_CUDA;
         }
       } else if (can_use_dec_router_pkt(T) &&
@@ -954,13 +939,7 @@ LoomStatus Hy4FlashModel::forward_seq_multi(SeqState& seq,
                  LoomStatus cst = LOOM_OK;
                  bool lg_done = false;
                  if (use_aux_dag) {
-                   if (loom_cuda_ihc_pre_rmsnorm(compute_stream_, s.d_residual.ptr,
-                                                 static_cast<const float*>(lg.hc_attn.hc_fn.ptr),
-                                                 static_cast<const float*>(lg.hc_attn.hc_scale.ptr),
-                                                 static_cast<const float*>(lg.hc_attn.hc_base.ptr),
-                                                 lg.input_layernorm.ptr,
-                                                 T, HC, D, cfg_.hc_magnitude, cfg_.hc_eps, cfg_.rms_norm_eps,
-                                                 nullptr, s.d_normed.ptr, static_cast<float*>(s.d_post_gates.ptr)) != 0 ||
+                   if (hy4_ops_->ihc_pre_rmsnorm(compute_stream_, s.d_residual.ptr, static_cast<const float*>(lg.hc_attn.hc_fn.ptr), static_cast<const float*>(lg.hc_attn.hc_scale.ptr), static_cast<const float*>(lg.hc_attn.hc_base.ptr), lg.input_layernorm.ptr, T, HC, D, cfg_.hc_magnitude, cfg_.hc_eps, cfg_.rms_norm_eps, nullptr, s.d_normed.ptr, static_cast<float*>(s.d_post_gates.ptr)) != 0 ||
                        run_dual_q_kv_a_proj(compute_stream_, s.d_normed.ptr, lg, T, cfg_.q_lora_rank,
                                             cfg_.kv_lora_rank + lg.qk_rope_dim, D,
                                             s.d_q_a.ptr, s.d_kv_a.ptr) != LOOM_OK ||
@@ -1028,13 +1007,7 @@ LoomStatus Hy4FlashModel::forward_seq_multi(SeqState& seq,
                  model_dsa_pre_graphs_[T][l], s.d_residual.ptr, dsa_k0, dsa_k1, s.d_positions.ptr, s.d_q_abs.ptr,
                  [&]() -> LoomStatus {
                    if (use_aux_dag) {
-                     if (loom_cuda_ihc_pre_rmsnorm(compute_stream_, s.d_residual.ptr,
-                                                   static_cast<const float*>(lg.hc_attn.hc_fn.ptr),
-                                                   static_cast<const float*>(lg.hc_attn.hc_scale.ptr),
-                                                   static_cast<const float*>(lg.hc_attn.hc_base.ptr),
-                                                   lg.input_layernorm.ptr,
-                                                   T, HC, D, cfg_.hc_magnitude, cfg_.hc_eps, cfg_.rms_norm_eps,
-                                                   nullptr, s.d_normed.ptr, static_cast<float*>(s.d_post_gates.ptr)) != 0 ||
+                     if (hy4_ops_->ihc_pre_rmsnorm(compute_stream_, s.d_residual.ptr, static_cast<const float*>(lg.hc_attn.hc_fn.ptr), static_cast<const float*>(lg.hc_attn.hc_scale.ptr), static_cast<const float*>(lg.hc_attn.hc_base.ptr), lg.input_layernorm.ptr, T, HC, D, cfg_.hc_magnitude, cfg_.hc_eps, cfg_.rms_norm_eps, nullptr, s.d_normed.ptr, static_cast<float*>(s.d_post_gates.ptr)) != 0 ||
                          run_dual_q_kv_a_proj(compute_stream_, s.d_normed.ptr, lg, T, cfg_.q_lora_rank,
                                               cfg_.kv_lora_rank + lg.qk_rope_dim, D,
                                               s.d_q_a.ptr, s.d_kv_a.ptr) != LOOM_OK ||
@@ -1189,8 +1162,7 @@ LoomStatus Hy4FlashModel::forward_seq_multi(SeqState& seq,
       (s.d_next_tok_mapped.ptr != nullptr) && (s.d_head_flag_mapped.ptr != nullptr);
   if (use_mapped_head) {
     const size_t pub_bytes = (static_cast<size_t>(M_head) * sizeof(int32_t) + 15ULL) & ~15ULL;
-    if (loom_dsv41_publish_pkt_and_signal(compute_stream_, s.d_next_tok.ptr, s.d_next_tok_mapped.ptr,
-                                          pub_bytes, static_cast<uint32_t*>(s.d_head_flag_mapped.ptr)) != 0) {
+    if (loom_dev_publish_pkt_and_signal(compute_stream_, s.d_next_tok.ptr, s.d_next_tok_mapped.ptr, pub_bytes, static_cast<uint32_t*>(s.d_head_flag_mapped.ptr)) != 0) {
       return LOOM_ERR_CUDA;
     }
     ++head_signal_seq_;

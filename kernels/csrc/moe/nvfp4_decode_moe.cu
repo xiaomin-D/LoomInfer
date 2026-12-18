@@ -12,7 +12,7 @@
  *     bit-invariance AND exact parity with CPU Zen 5 AVX-512 Path C (`emulate_w4a4=true`).
  *   - 128-slot ring buffer eliminates host ring contention and WDDM sync stalls.
  */
-#include "loom_cuda_ops.h"
+#include "../common/cuda_internal_ops.h"
 #include "../common/kernel_env.h"
 
 #include <cuda_bf16.h>

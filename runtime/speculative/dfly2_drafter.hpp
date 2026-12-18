@@ -3,7 +3,8 @@
 
 #include "loader/safetensors_loader.hpp"
 #include "loom.h"
-#include "loom_cuda_ops.h"
+#include "loom_device_ops.h"
+#include "loom_ext_hy4.h"
 #include "memory/hisparse_kv.hpp"
 
 #include <cstddef>
@@ -198,8 +199,6 @@ class DFly2Drafter {
     LinearWeight mlp_down_proj;
   };
 
-  static bool cuda_graph_enabled();
-  static bool fp8_enabled();
   static void fill_tree_topology(int32_t K, DFly2TreeCandidates& out);
 
   const int32_t* d_q_tokens_ptr() const { return static_cast<const int32_t*>(d_ctrl_.ptr); }
@@ -339,9 +338,12 @@ class DFly2Drafter {
   std::vector<const void*> cur_hist_kpe_;
   std::vector<const int32_t*> cur_hist_slots_;
   std::vector<int32_t> cur_hist_cap_;
+  bool bound_to_engine_ = false;
+  bool cuda_graph_enabled_ = true;
   bool last_used_cuda_graph_ = false;
   uint64_t graph_captures_ = 0;
   uint64_t graph_replays_ = 0;
+  const LoomExtHy4Ops* hy4_ops_ = nullptr;
 };
 
 }  // namespace loom::blocks

@@ -1,4 +1,5 @@
 #include "memory/hisparse_kv.hpp"
+#include "runtime/gpu_types.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -21,6 +22,12 @@ bool HiSparseKvPool::init(int32_t kv_lora_rank,
                           uint64_t* host_kv_tracker,
                           bool lowbit_mxfp8) {
   reset();
+  hy4_ops_ = loom_dev_get_ext_hy4();
+  if (hy4_ops_ && (hy4_ops_->abi_version != LOOM_KERNEL_ABI_VERSION ||
+                   hy4_ops_->struct_size < sizeof(LoomExtHy4Ops))) {
+    hy4_ops_ = nullptr;
+    return false;
+  }
   if (kv_lora_rank <= 0 || qk_rope_dim <= 0 || hot_capacity <= 0 || compress_ratio <= 0 || group_budget <= 0) {
     return false;
   }
@@ -460,12 +467,9 @@ bool HiSparseKvPool::append_kv_mxfp8(void* stream, int32_t pos0, int32_t num_tok
       auto* pp = patch_dev ? reinterpret_cast<int32_t*>(host_[kHPatchPos].data()) : nullptr;
       auto* ps = patch_dev ? reinterpret_cast<int32_t*>(host_[kHPatchSlot].data()) : nullptr;
       const int32_t n_patches = assign_victims_and_patches(num_tokens, nullptr, pos0, slots_h, pp, ps, nullptr);
-      if (loom_cuda_memcpy_h2d(stream, dev_[kMissSlots].ptr, slots_h,
+      if (!hy4_ops_ || loom_cuda_memcpy_h2d(stream, dev_[kMissSlots].ptr, slots_h,
                                static_cast<size_t>(num_tokens) * sizeof(int32_t)) != 0 ||
-          loom_cuda_hisparse_scatter_kv_mxfp8(stream, d_new_kv_mxfp8,
-                                              static_cast<const int32_t*>(dev_[kMissSlots].ptr),
-                                              num_tokens, static_cast<int32_t>(row_bytes_mxfp8_),
-                                              dev_[kHotKvMxfp8].ptr) != 0) {
+          hy4_ops_->hisparse_scatter_kv_mxfp8(stream, d_new_kv_mxfp8, static_cast<const int32_t*>(dev_[kMissSlots].ptr), num_tokens, static_cast<int32_t>(row_bytes_mxfp8_), dev_[kHotKvMxfp8].ptr) != 0) {
         return false;
       }
       if (patch_dev && n_patches > 0) {
@@ -560,16 +564,10 @@ bool HiSparseKvPool::update_indexer_groups(void* stream, int32_t pos0, int32_t n
       return false;
     }
 
+    if (!hy4_ops_) return false;
     const int32_t pool_rc = lowbit_mxfp8_
-        ? loom_cuda_indexer_pool_groups_mxfp4(
-              stream, d_raw_groups_scratch, w.key_val_proj, w.key_gate_proj, w.intra_group_ape, w.key_norm,
-              static_cast<const int32_t*>(d_group_pos_scratch), n_new_groups, R, eps, rope_theta,
-              ptr_off(dev_[kGroupFp4].ptr, static_cast<size_t>(old_groups) * LOOM_IDX_MXFP4_DATA_BYTES),
-              ptr_off(dev_[kGroupUe].ptr, static_cast<size_t>(old_groups) * LOOM_IDX_MXFP4_SCALE_BYTES))
-        : loom_cuda_indexer_pool_groups_bf16(
-              stream, d_raw_groups_scratch, w.key_val_proj, w.key_gate_proj, w.intra_group_ape, w.key_norm,
-              static_cast<const int32_t*>(d_group_pos_scratch), n_new_groups, R, eps, rope_theta,
-              ptr_off(dev_[kGroupKeys].ptr, static_cast<size_t>(old_groups) * row_bytes));
+        ? hy4_ops_->indexer_pool_groups_mxfp4(stream, d_raw_groups_scratch, w.key_val_proj, w.key_gate_proj, w.intra_group_ape, w.key_norm, static_cast<const int32_t*>(d_group_pos_scratch), n_new_groups, R, eps, rope_theta, ptr_off(dev_[kGroupFp4].ptr, static_cast<size_t>(old_groups) * LOOM_IDX_MXFP4_DATA_BYTES), ptr_off(dev_[kGroupUe].ptr, static_cast<size_t>(old_groups) * LOOM_IDX_MXFP4_SCALE_BYTES))
+        : hy4_ops_->indexer_pool_groups_bf16(stream, d_raw_groups_scratch, w.key_val_proj, w.key_gate_proj, w.intra_group_ape, w.key_norm, static_cast<const int32_t*>(d_group_pos_scratch), n_new_groups, R, eps, rope_theta, ptr_off(dev_[kGroupKeys].ptr, static_cast<size_t>(old_groups) * row_bytes));
     if (pool_rc != 0) return false;
 
     if (new_tail > 0 &&
@@ -618,11 +616,8 @@ bool HiSparseKvPool::attend_sparse_full_streaming(void* stream, int32_t pos0, in
                            d_new_k_pe, static_cast<size_t>(num_q_tokens) * kpe_row) != 0) {
     return false;
   }
-  return loom_cuda_mla_absorbed_sparse_attn_bf16(
-             stream, q_absorbed_bf16, q_pe_bf16, q_pe_head_stride, q_pe_token_stride,
-             d_temp_kv_c, d_temp_k_pe, d_topk_logical_dev, topk_width_, sinks_f32,
-             num_q_tokens, topk_width_, total_kv, num_heads, kv_lora_rank_, qk_rope_dim_,
-             attn_scale, out_latent_bf16) == 0;
+  if (!hy4_ops_) return false;
+  return loom::runtime::call_desc(hy4_ops_->mla_absorbed_sparse_attn_bf16, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = q_absorbed_bf16, .q_pe_bf16 = q_pe_bf16, .q_pe_head_stride = q_pe_head_stride, .q_pe_token_stride = q_pe_token_stride, .kv_c_cache = d_temp_kv_c, .k_pe_cache = d_temp_k_pe, .slots_dev = d_topk_logical_dev, .sinks_f32 = sinks_f32, .num_q_tokens = num_q_tokens, .kv_len = topk_width_, .capacity = total_kv, .slots_row_stride = topk_width_, .num_heads = num_heads, .kv_lora_rank = kv_lora_rank_, .qk_rope_dim = qk_rope_dim_, .attn_scale = attn_scale, .out_latent_bf16 = out_latent_bf16}) == 0;
 }
 
 bool HiSparseKvPool::attend_sparse_full_streaming_mxfp8(void* stream, int32_t pos0, int32_t num_q_tokens,
@@ -647,11 +642,8 @@ bool HiSparseKvPool::attend_sparse_full_streaming_mxfp8(void* stream, int32_t po
                            d_new_kv_mxfp8, static_cast<size_t>(num_q_tokens) * row_bytes_mxfp8_) != 0) {
     return false;
   }
-  return loom_cuda_mla_absorbed_sparse_attn_mxfp8(
-             stream, q_absorbed_bf16, q_pe_bf16, q_pe_head_stride, q_pe_token_stride,
-             d_temp_kv_mxfp8, d_topk_logical_dev, topk_width_, sinks_f32,
-             num_q_tokens, topk_width_, total_kv, num_heads, kv_lora_rank_, qk_rope_dim_,
-             attn_scale, out_latent_bf16) == 0;
+  if (!hy4_ops_) return false;
+  return loom::runtime::call_desc(hy4_ops_->mla_absorbed_sparse_attn_mxfp8, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = q_absorbed_bf16, .q_pe_bf16 = q_pe_bf16, .q_pe_head_stride = q_pe_head_stride, .q_pe_token_stride = q_pe_token_stride, .kv_c_cache = d_temp_kv_mxfp8, .slots_dev = d_topk_logical_dev, .sinks_f32 = sinks_f32, .num_q_tokens = num_q_tokens, .kv_len = topk_width_, .capacity = total_kv, .slots_row_stride = topk_width_, .num_heads = num_heads, .kv_lora_rank = kv_lora_rank_, .qk_rope_dim = qk_rope_dim_, .attn_scale = attn_scale, .out_latent_bf16 = out_latent_bf16}) == 0;
 }
 
 bool HiSparseKvPool::resolve_and_attend_sparse(void* stream, const void* q_absorbed_bf16, const void* q_pe_bf16,
@@ -661,6 +653,7 @@ bool HiSparseKvPool::resolve_and_attend_sparse(void* stream, const void* q_absor
                                                void* out_latent_bf16, uint64_t* out_lookups, uint64_t* out_hits,
                                                bool allow_gpu_fastpath) {
   if (!initialized_ || num_q_tokens <= 0) return initialized_;
+  if (!hy4_ops_) return false;
   entered_sparse_mode_ = true;
   const size_t total_entries = static_cast<size_t>(num_q_tokens) * static_cast<size_t>(topk_width_);
 
@@ -672,12 +665,9 @@ bool HiSparseKvPool::resolve_and_attend_sparse(void* stream, const void* q_absor
     if (out_hits) *out_hits = total_entries;
   };
 
-  /* M17 Zero-Sync Identity-Resident Sparse Fast-Path (kept ABOVE ensure_active_slots_capacity!). */
+  /* Zero-sync identity-resident sparse fast path (kept above ensure_active_slots_capacity). */
   if (is_identity_resident()) {
-    if (loom_cuda_mla_absorbed_sparse_attn_mxfp8(
-            stream, q_absorbed_bf16, q_pe_bf16, q_pe_head_stride, q_pe_token_stride,
-            dev_[kHotKvMxfp8].ptr, d_topk_logical_dev, topk_width_, sinks_f32, num_q_tokens,
-            topk_width_, hot_capacity_, num_heads, kv_lora_rank_, qk_rope_dim_, attn_scale, out_latent_bf16) != 0) {
+    if (loom::runtime::call_desc(hy4_ops_->mla_absorbed_sparse_attn_mxfp8, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = q_absorbed_bf16, .q_pe_bf16 = q_pe_bf16, .q_pe_head_stride = q_pe_head_stride, .q_pe_token_stride = q_pe_token_stride, .kv_c_cache = dev_[kHotKvMxfp8].ptr, .slots_dev = d_topk_logical_dev, .sinks_f32 = sinks_f32, .num_q_tokens = num_q_tokens, .kv_len = topk_width_, .capacity = hot_capacity_, .slots_row_stride = topk_width_, .num_heads = num_heads, .kv_lora_rank = kv_lora_rank_, .qk_rope_dim = qk_rope_dim_, .attn_scale = attn_scale, .out_latent_bf16 = out_latent_bf16}) != 0) {
       return false;
     }
     record_fastpath_hit();
@@ -690,11 +680,7 @@ bool HiSparseKvPool::resolve_and_attend_sparse(void* stream, const void* q_absor
   if (allow_gpu_fastpath && lowbit_mxfp8_ && num_q_tokens <= 8 &&
       dev_[kLogicalToSlot].ptr && h_mapped_miss_cnt_ && d_mapped_miss_cnt_ && ev_map_done_ && kv_len_ > 0) {
     if (!sync_dev_slot_map_if_dirty(stream)) return false;
-    if (loom_cuda_hisparse_map_slots_gpu(stream, d_topk_logical_dev,
-                                         static_cast<const int32_t*>(dev_[kLogicalToSlot].ptr),
-                                         static_cast<int32_t>(total_entries), kv_len_,
-                                         static_cast<int32_t*>(dev_[kActiveSlots].ptr),
-                                         static_cast<int32_t*>(d_mapped_miss_cnt_)) != 0 ||
+    if (hy4_ops_->hisparse_map_slots_gpu(stream, d_topk_logical_dev, static_cast<const int32_t*>(dev_[kLogicalToSlot].ptr), static_cast<int32_t>(total_entries), kv_len_, static_cast<int32_t*>(dev_[kActiveSlots].ptr), static_cast<int32_t*>(d_mapped_miss_cnt_)) != 0 ||
         loom_cuda_memcpy_d2h(stream, host_[kHTopkLogical].data(), d_topk_logical_dev,
                              total_entries * sizeof(int32_t)) != 0 ||
         loom_cuda_event_record(ev_map_done_, stream) != 0 ||
@@ -702,11 +688,7 @@ bool HiSparseKvPool::resolve_and_attend_sparse(void* stream, const void* q_absor
       return false;
     }
     if (*h_mapped_miss_cnt_ == 0) {
-      if (loom_cuda_mla_absorbed_sparse_attn_mxfp8(
-              stream, q_absorbed_bf16, q_pe_bf16, q_pe_head_stride, q_pe_token_stride,
-              dev_[kHotKvMxfp8].ptr, static_cast<const int32_t*>(dev_[kActiveSlots].ptr),
-              topk_width_, sinks_f32, num_q_tokens, topk_width_, hot_capacity_, num_heads,
-              kv_lora_rank_, qk_rope_dim_, attn_scale, out_latent_bf16) != 0) {
+      if (loom::runtime::call_desc(hy4_ops_->mla_absorbed_sparse_attn_mxfp8, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = q_absorbed_bf16, .q_pe_bf16 = q_pe_bf16, .q_pe_head_stride = q_pe_head_stride, .q_pe_token_stride = q_pe_token_stride, .kv_c_cache = dev_[kHotKvMxfp8].ptr, .slots_dev = static_cast<const int32_t*>(dev_[kActiveSlots].ptr), .sinks_f32 = sinks_f32, .num_q_tokens = num_q_tokens, .kv_len = topk_width_, .capacity = hot_capacity_, .slots_row_stride = topk_width_, .num_heads = num_heads, .kv_lora_rank = kv_lora_rank_, .qk_rope_dim = qk_rope_dim_, .attn_scale = attn_scale, .out_latent_bf16 = out_latent_bf16}) != 0) {
         return false;
       }
       record_fastpath_hit();
@@ -801,14 +783,8 @@ bool HiSparseKvPool::resolve_and_attend_sparse(void* stream, const void* q_absor
     const void* qp_sub = cptr_off(q_pe_bf16, static_cast<size_t>(t_beg) * q_pe_token_stride * 2);
     void* out_sub = ptr_off(out_latent_bf16, q_off);
     const int32_t attn_rc = lowbit_mxfp8_
-        ? loom_cuda_mla_absorbed_sparse_attn_mxfp8(
-              stream, qa_sub, qp_sub, q_pe_head_stride, q_pe_token_stride, dev_[kHotKvMxfp8].ptr, d_slots_sub,
-              topk_width_, sinks_f32, sub_t, topk_width_, hot_capacity_, num_heads, kv_lora_rank_, qk_rope_dim_,
-              attn_scale, out_sub)
-        : loom_cuda_mla_absorbed_sparse_attn_bf16(
-              stream, qa_sub, qp_sub, q_pe_head_stride, q_pe_token_stride, dev_[kHotKvC].ptr, dev_[kHotKPe].ptr,
-              d_slots_sub, topk_width_, sinks_f32, sub_t, topk_width_, hot_capacity_, num_heads, kv_lora_rank_,
-              qk_rope_dim_, attn_scale, out_sub);
+        ? loom::runtime::call_desc(hy4_ops_->mla_absorbed_sparse_attn_mxfp8, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = qa_sub, .q_pe_bf16 = qp_sub, .q_pe_head_stride = q_pe_head_stride, .q_pe_token_stride = q_pe_token_stride, .kv_c_cache = dev_[kHotKvMxfp8].ptr, .slots_dev = d_slots_sub, .sinks_f32 = sinks_f32, .num_q_tokens = sub_t, .kv_len = topk_width_, .capacity = hot_capacity_, .slots_row_stride = topk_width_, .num_heads = num_heads, .kv_lora_rank = kv_lora_rank_, .qk_rope_dim = qk_rope_dim_, .attn_scale = attn_scale, .out_latent_bf16 = out_sub})
+        : loom::runtime::call_desc(hy4_ops_->mla_absorbed_sparse_attn_bf16, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = qa_sub, .q_pe_bf16 = qp_sub, .q_pe_head_stride = q_pe_head_stride, .q_pe_token_stride = q_pe_token_stride, .kv_c_cache = dev_[kHotKvC].ptr, .k_pe_cache = dev_[kHotKPe].ptr, .slots_dev = d_slots_sub, .sinks_f32 = sinks_f32, .num_q_tokens = sub_t, .kv_len = topk_width_, .capacity = hot_capacity_, .slots_row_stride = topk_width_, .num_heads = num_heads, .kv_lora_rank = kv_lora_rank_, .qk_rope_dim = qk_rope_dim_, .attn_scale = attn_scale, .out_latent_bf16 = out_sub});
     if (attn_rc != 0) return false;
     t_beg = t_end;
   }
@@ -919,12 +895,9 @@ uint32_t HiSparseKvPool::prefetch_topk_logical_async(void* copy_stream, void* do
   const int32_t n_patches =
       assign_victims_and_patches(actual, sub_miss_pos_.data(), 0, slots_h, patch_p, patch_s, dst_mx);
 
-  if (loom_cuda_memcpy_h2d(copy_stream, dev_[kPrefSlots].ptr, slots_h, static_cast<size_t>(actual) * sizeof(int32_t)) != 0 ||
+  if (!hy4_ops_ || loom_cuda_memcpy_h2d(copy_stream, dev_[kPrefSlots].ptr, slots_h, static_cast<size_t>(actual) * sizeof(int32_t)) != 0 ||
       loom_cuda_memcpy_h2d(copy_stream, dev_[kPrefKvMxfp8].ptr, dst_mx, static_cast<size_t>(actual) * row_bytes_mxfp8_) != 0 ||
-      loom_cuda_hisparse_scatter_kv_mxfp8(copy_stream, dev_[kPrefKvMxfp8].ptr,
-                                          static_cast<const int32_t*>(dev_[kPrefSlots].ptr),
-                                          actual, static_cast<int32_t>(row_bytes_mxfp8_),
-                                          dev_[kHotKvMxfp8].ptr) != 0) {
+      hy4_ops_->hisparse_scatter_kv_mxfp8(copy_stream, dev_[kPrefKvMxfp8].ptr, static_cast<const int32_t*>(dev_[kPrefSlots].ptr), actual, static_cast<int32_t>(row_bytes_mxfp8_), dev_[kHotKvMxfp8].ptr) != 0) {
     dev_map_dirty_ = true;
     return 0;
   }
@@ -1096,11 +1069,9 @@ int32_t HiSparseKvPool::assign_victims_and_patches(int32_t count, const int32_t*
 bool HiSparseKvPool::apply_slot_map_patches(void* stream, DevSpan& d_pos, DevSpan& d_slot,
                                             const int32_t* h_pos, const int32_t* h_slot, int32_t n_patches) {
   const size_t bytes = static_cast<size_t>(n_patches) * sizeof(int32_t);
-  if (loom_cuda_memcpy_h2d(stream, d_pos.ptr, h_pos, bytes) != 0 ||
+  if (!hy4_ops_ || loom_cuda_memcpy_h2d(stream, d_pos.ptr, h_pos, bytes) != 0 ||
       loom_cuda_memcpy_h2d(stream, d_slot.ptr, h_slot, bytes) != 0 ||
-      loom_cuda_hisparse_update_slot_map_gpu(stream, static_cast<int32_t*>(dev_[kLogicalToSlot].ptr),
-                                             static_cast<const int32_t*>(d_pos.ptr),
-                                             static_cast<const int32_t*>(d_slot.ptr), n_patches, host_cap_) != 0) {
+      hy4_ops_->hisparse_update_slot_map_gpu(stream, static_cast<int32_t*>(dev_[kLogicalToSlot].ptr), static_cast<const int32_t*>(d_pos.ptr), static_cast<const int32_t*>(d_slot.ptr), n_patches, host_cap_) != 0) {
     dev_map_dirty_ = true;
     return false;
   }
@@ -1166,6 +1137,7 @@ bool HiSparseKvPool::resolve_subbatch_on_host_and_upload_misses(void* stream) {
   if (select_coldest_victims(miss_count, /*skip_current_lru_step=*/true) < miss_count) return false;
 
   auto* miss_slots_h = reinterpret_cast<int32_t*>(host_[kHMissSlots].data());
+  if (!hy4_ops_) return false;
   if (lowbit_mxfp8_) {
     uint8_t* dst_mx = host_[kHMissKvMxfp8].data();
     const bool patch_dev = (dev_[kLogicalToSlot].ptr && !dev_map_dirty_ && host_[kHPatchPos].data() &&
@@ -1178,10 +1150,7 @@ bool HiSparseKvPool::resolve_subbatch_on_host_and_upload_misses(void* stream) {
                              static_cast<size_t>(miss_count) * sizeof(int32_t)) != 0 ||
         loom_cuda_memcpy_h2d(stream, dev_[kMissKvMxfp8].ptr, dst_mx,
                              static_cast<size_t>(miss_count) * row_bytes_mxfp8_) != 0 ||
-        loom_cuda_hisparse_scatter_kv_mxfp8(stream, dev_[kMissKvMxfp8].ptr,
-                                            static_cast<const int32_t*>(dev_[kMissSlots].ptr),
-                                            miss_count, static_cast<int32_t>(row_bytes_mxfp8_),
-                                            dev_[kHotKvMxfp8].ptr) != 0) {
+        hy4_ops_->hisparse_scatter_kv_mxfp8(stream, dev_[kMissKvMxfp8].ptr, static_cast<const int32_t*>(dev_[kMissSlots].ptr), miss_count, static_cast<int32_t>(row_bytes_mxfp8_), dev_[kHotKvMxfp8].ptr) != 0) {
       return false;
     }
     if (patch_dev && n_patches > 0) {
@@ -1206,10 +1175,7 @@ bool HiSparseKvPool::resolve_subbatch_on_host_and_upload_misses(void* stream) {
                               static_cast<size_t>(miss_count) * sizeof(int32_t)) == 0 &&
          loom_cuda_memcpy_h2d(stream, dev_[kMissKvC].ptr, dst_kvc, static_cast<size_t>(miss_count) * kvc_row) == 0 &&
          loom_cuda_memcpy_h2d(stream, dev_[kMissKPe].ptr, dst_kpe, static_cast<size_t>(miss_count) * kpe_row) == 0 &&
-         loom_cuda_hisparse_scatter_kv(stream, dev_[kMissKvC].ptr, dev_[kMissKPe].ptr,
-                                       static_cast<const int32_t*>(dev_[kMissSlots].ptr),
-                                       miss_count, kv_lora_rank_, qk_rope_dim_,
-                                       dev_[kHotKvC].ptr, dev_[kHotKPe].ptr) == 0;
+         hy4_ops_->hisparse_scatter_kv(stream, dev_[kMissKvC].ptr, dev_[kMissKPe].ptr, static_cast<const int32_t*>(dev_[kMissSlots].ptr), miss_count, kv_lora_rank_, qk_rope_dim_, dev_[kHotKvC].ptr, dev_[kHotKPe].ptr) == 0;
 }
 
 bool HiSparseKvPool::alloc_dev(DevSpan& span, size_t bytes) {
@@ -1265,6 +1231,7 @@ void HiSparseKvPool::free_host(HostBuf& b) {
 
 void HiSparseKvPool::move_from(HiSparseKvPool& o) noexcept {
   initialized_ = std::exchange(o.initialized_, false);
+  hy4_ops_ = std::exchange(o.hy4_ops_, nullptr);
   lowbit_mxfp8_ = std::exchange(o.lowbit_mxfp8_, false);
   row_bytes_mxfp8_ = std::exchange(o.row_bytes_mxfp8_, 0);
   entered_sparse_mode_ = o.entered_sparse_mode_;

@@ -1,7 +1,9 @@
 #ifndef LOOM_KV_PREFIX_CACHE_HPP
 #define LOOM_KV_PREFIX_CACHE_HPP
 
-#include "loom_cuda_ops.h"
+#include "loom.h"
+#include "loom_device_ops.h"
+#include "loom_ext_hy4.h"
 #include "memory/pal.hpp"
 #include "runtime/checksum.hpp"
 
@@ -35,7 +37,8 @@ namespace loom::blocks {
  */
 class KvPrefixCache {
  public:
-  static constexpr uint32_t kBlockTokens = 16u;
+  static constexpr uint32_t kBlockTokens = LOOM_PREFIX_BLOCK_TOKENS;
+  static_assert(kBlockTokens == 16u, "Radix KV cache block granularity must remain 16 tokens");
   static constexpr uint32_t kIdxDim = 128u;
   static constexpr uint64_t kHashInit = 0x9e3779b97f4a7c15ULL;
 

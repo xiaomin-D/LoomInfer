@@ -1,7 +1,7 @@
 #ifndef LOOM_RUNTIME_GPU_TYPES_HPP
 #define LOOM_RUNTIME_GPU_TYPES_HPP
 
-#include "loom_cuda_ops.h"
+#include "loom_device_ops.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -10,6 +10,12 @@
 #include <vector>
 
 namespace loom::runtime {
+
+/* Invoke a descriptor-driven kernel extension entrypoint safely (handles nullable fn pointers). */
+template <typename Fn, typename Desc>
+inline int32_t call_desc(Fn fn, void* stream, const Desc& desc) noexcept {
+  return fn ? fn(stream, &desc) : -1;
+}
 
 /* ============================================================================
  * Pure-C11 CUDA RAII Buffer & Weight Primitives (Zero <cuda_runtime.h> headers!)

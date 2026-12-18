@@ -46,7 +46,7 @@ if(NOT LOOM_CUTLASS_DIR)
 endif()
 
 # ==============================================================================
-# Library 1: libloom_cuda_ops.so (SM120 Blackwell CUDA / CUTLASS NVFP4 & FP8-TC)
+# Library 1: libloom_device_ops.{so,dylib} (CUDA SM120 / Apple Metal 4 / CPU Stub)
 # ==============================================================================
 if(LOOM_ENABLE_CUDA)
   include(CheckLanguage)
@@ -65,7 +65,7 @@ if(LOOM_ENABLE_CUDA AND CMAKE_CUDA_COMPILER)
   set(CMAKE_CUDA_STANDARD_REQUIRED ON)
   set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
 
-  add_library(loom_cuda_ops SHARED
+  add_library(loom_device_ops SHARED
     csrc/attention/mla_swa_bf16.cu
     csrc/attention/lowbit_kv_fp8tc.cu
     csrc/gemm/cutlass_nvfp4.cu
@@ -82,21 +82,22 @@ if(LOOM_ENABLE_CUDA AND CMAKE_CUDA_COMPILER)
     csrc/qwen4/qwen4_moe_linear.cu
     csrc/common/kernel_config.cpp
     csrc/common/op_dispatch.cpp
+    csrc/common/cuda_ext_tables.cpp
     csrc/dsv41/dsv41_quant_gemm.cu
     csrc/dsv41/dsv41_mhc_engram_gate.cu
     csrc/dsv41/dsv41_csa2_attn.cu
   )
   find_package(CUDAToolkit REQUIRED)
-  target_link_libraries(loom_cuda_ops PRIVATE CUDA::cuda_driver CUDA::cublas CUDA::cublasLt)
+  target_link_libraries(loom_device_ops PRIVATE CUDA::cuda_driver CUDA::cublas CUDA::cublasLt)
 
   if(LOOM_CUTLASS_DIR AND EXISTS "${LOOM_CUTLASS_DIR}/include/cutlass/cutlass.h")
     message(STATUS "[loom/kernels] Enabling CUTLASS 4.0 SM120 NVFP4 kernels from: ${LOOM_CUTLASS_DIR}")
-    target_include_directories(loom_cuda_ops PRIVATE
+    target_include_directories(loom_device_ops PRIVATE
       "${LOOM_CUTLASS_DIR}/include"
       "${LOOM_CUTLASS_DIR}/tools/util/include"
     )
-    target_compile_definitions(loom_cuda_ops PRIVATE LOOM_HAS_CUTLASS_SM120=1)
-    target_compile_options(loom_cuda_ops PRIVATE
+    target_compile_definitions(loom_device_ops PRIVATE LOOM_HAS_CUTLASS_SM120=1)
+    target_compile_options(loom_device_ops PRIVATE
       $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
     )
   else()
@@ -105,7 +106,7 @@ if(LOOM_ENABLE_CUDA AND CMAKE_CUDA_COMPILER)
 elseif(APPLE AND LOOM_ENABLE_METAL)
   enable_language(OBJCXX)
   set(LOOM_METAL_ENABLED TRUE)
-  message(STATUS "[loom/kernels] Enabling Apple Silicon Metal 4 backend for libloom_cuda_ops")
+  message(STATUS "[loom/kernels] Enabling Apple Silicon Metal 4 backend for libloom_device_ops")
   set(LOOM_METAL_SHADERS
     "${CMAKE_CURRENT_SOURCE_DIR}/csrc/metal/shaders/01_common.metal"
     "${CMAKE_CURRENT_SOURCE_DIR}/csrc/metal/shaders/02_elementwise_hc.metal"
@@ -125,44 +126,42 @@ elseif(APPLE AND LOOM_ENABLE_METAL)
     COMMENT "[loom/kernels] Embedding 5 standalone .metal shaders -> metal_shaders_embed.hpp"
     VERBATIM
   )
-  add_library(loom_cuda_ops SHARED
+  add_library(loom_device_ops SHARED
     csrc/common/kernel_config.cpp
     csrc/common/op_dispatch.cpp
     csrc/metal/metal_runtime.mm
     csrc/metal/metal_ops.mm
-    csrc/metal/metal_hy4_stubs.cpp
     "${LOOM_METAL_EMBED_HDR}"
   )
-  target_include_directories(loom_cuda_ops PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
-  target_compile_options(loom_cuda_ops PRIVATE
+  target_include_directories(loom_device_ops PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+  target_compile_options(loom_device_ops PRIVATE
     $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>
     -O3 -Wall -Wextra
   )
-  target_link_libraries(loom_cuda_ops PRIVATE "-framework Metal" "-framework Foundation")
+  target_link_libraries(loom_device_ops PRIVATE "-framework Metal" "-framework Foundation")
 else()
   set(LOOM_METAL_ENABLED FALSE)
-  message(STATUS "[loom/kernels] CUDA/Metal unavailable; building CPU-only stub for libloom_cuda_ops")
-  add_library(loom_cuda_ops SHARED
+  message(STATUS "[loom/kernels] CUDA/Metal unavailable; building CPU-only stub for libloom_device_ops")
+  add_library(loom_device_ops SHARED
     csrc/common/kernel_config.cpp
     csrc/common/op_dispatch.cpp
     csrc/cpu/cuda_ops_stub.cpp
   )
 endif()
 
-target_compile_definitions(loom_cuda_ops PRIVATE LOOM_CUDA_OPS_EXPORTS)
-target_include_directories(loom_cuda_ops PUBLIC
+target_include_directories(loom_device_ops PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
-set_target_properties(loom_cuda_ops PROPERTIES
-  EXPORT_NAME cuda_ops
+set_target_properties(loom_device_ops PROPERTIES
+  EXPORT_NAME device_ops
   C_VISIBILITY_PRESET hidden
   CXX_VISIBILITY_PRESET hidden
   OBJCXX_VISIBILITY_PRESET hidden
   CUDA_VISIBILITY_PRESET hidden
   VISIBILITY_INLINES_HIDDEN ON
 )
-add_library(LoomKernel::cuda_ops ALIAS loom_cuda_ops)
+add_library(LoomKernel::device_ops ALIAS loom_device_ops)
 
 # ==============================================================================
 # Library 2: libloom_cpu_ops.{so,dylib} (Runtime CPUID AVX-512-BF16 MoE & SpinPool)
@@ -216,12 +215,12 @@ add_library(LoomKernel::cpu_ops ALIAS loom_cpu_ops)
 
 if(UNIX AND NOT APPLE)
   if(LOOM_CUDA_ENABLED)
-    set_target_properties(loom_cuda_ops PROPERTIES
+    set_target_properties(loom_device_ops PROPERTIES
       BUILD_WITH_INSTALL_RPATH ON
       INSTALL_RPATH "$ORIGIN:/usr/local/cuda/lib64:/usr/local/cuda/targets/x86_64-linux/lib:/usr/local/cuda-12.9/lib64:/usr/local/cuda-12.8/lib64:/usr/lib/wsl/lib"
     )
   else()
-    set_target_properties(loom_cuda_ops PROPERTIES
+    set_target_properties(loom_device_ops PROPERTIES
       BUILD_WITH_INSTALL_RPATH ON
       INSTALL_RPATH "$ORIGIN"
     )
@@ -231,10 +230,10 @@ if(UNIX AND NOT APPLE)
     INSTALL_RPATH "$ORIGIN"
   )
   # Seal ELF dynsym strictly to the pure-C11 kernel ABI boundaries (strips libstdc++ weak exports).
-  set(_loom_cuda_ops_ver "${CMAKE_CURRENT_BINARY_DIR}/loom_cuda_ops.map")
-  file(WRITE "${_loom_cuda_ops_ver}" "{\n  global:\n    loom_*;\n  local:\n    *;\n};\n")
-  target_link_options(loom_cuda_ops PRIVATE "LINKER:--version-script=${_loom_cuda_ops_ver}")
-  set_property(TARGET loom_cuda_ops APPEND PROPERTY LINK_DEPENDS "${_loom_cuda_ops_ver}")
+  set(_loom_device_ops_ver "${CMAKE_CURRENT_BINARY_DIR}/loom_device_ops.map")
+  file(WRITE "${_loom_device_ops_ver}" "{\n  global:\n    loom_*;\n  local:\n    *;\n};\n")
+  target_link_options(loom_device_ops PRIVATE "LINKER:--version-script=${_loom_device_ops_ver}")
+  set_property(TARGET loom_device_ops APPEND PROPERTY LINK_DEPENDS "${_loom_device_ops_ver}")
 
   set(_loom_cpu_ops_ver "${CMAKE_CURRENT_BINARY_DIR}/loom_cpu_ops.map")
   file(WRITE "${_loom_cpu_ops_ver}" "{\n  global:\n    loom_cpu_*;\n  local:\n    *;\n};\n")
@@ -255,7 +254,7 @@ endif()
 # ==============================================================================
 # Standalone CMake Install & Package Export (`find_package(LoomKernel)`)
 # ==============================================================================
-install(TARGETS loom_cuda_ops loom_cpu_ops
+install(TARGETS loom_device_ops loom_cpu_ops
   EXPORT LoomKernelTargets
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
   ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}

@@ -37,17 +37,10 @@ struct MetalStream {
   bool concurrent_mode = false;
   bool need_barrier = false;
 
-  /* Mechanism #2: Bounded UMA atomic-spin gate for pre-submitted command buffers. */
-  id<MTLBuffer> gate_buf = nil;
-  std::atomic<uint32_t>* gate_ptr = nullptr;
-  uint32_t gate_gen = 0;
-  bool gate_armed = false;
-
   /* Lazy internal workspace (~417 KiB) for multi-TG split-histogram QSA radix select (T<=16, ng>=8192). */
   id<MTLBuffer> qsa_radix_ws = nil;
   size_t qsa_radix_ws_bytes = 0;
 
-  void init_sync_buffers(id<MTLDevice> dev);
   void release_sync_buffers();
   id<MTLBuffer> ensure_qsa_radix_ws(id<MTLDevice> dev, size_t bytes);
   void ensure_cmd_buf();

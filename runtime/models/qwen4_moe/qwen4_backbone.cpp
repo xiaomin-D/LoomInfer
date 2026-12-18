@@ -58,28 +58,16 @@ LoomStatus Qwen4FlashModel::run_v2_backbone_layers(int32_t num_seqs,
       void* gv_norm_dst = (save_verify_inputs && rollback_.ple_gv_norm_save.ptr)
                               ? rollback_.ple_gv_norm_save.ptr
                               : scratch_.ple_gv_norm.ptr;
-      if (loom_dev_ple_dequant_fp8_bf16(stream_, scratch_.ple_fp8.ptr, ple.weight_scale,
-                                        static_cast<int64_t>(T) * E_DIM, scratch_.ple_emb.ptr) != 0 ||
+      if (qwen4_ops_->ple_dequant_fp8_bf16(stream_, scratch_.ple_fp8.ptr, ple.weight_scale, static_cast<int64_t>(T) * E_DIM, scratch_.ple_emb.ptr) != 0 ||
           loom_cuda_gemm_bf16(stream_, scratch_.ple_emb.ptr, ple.key_proj.ptr, nullptr,
                               T, HCD, E_DIM, 1.0f, 0.0f, scratch_.ple_k.ptr) != 0 ||
-          loom_dev_rmsnorm_plus1_bf16(stream_, scratch_.ple_k.ptr, ple.norm_key.ptr,
-                                      T * HC, D, HC, cfg_.rms_norm_eps, scratch_.ple_k_norm.ptr) != 0 ||
+          qwen4_ops_->rmsnorm_plus1_bf16(stream_, scratch_.ple_k.ptr, ple.norm_key.ptr, T * HC, D, HC, cfg_.rms_norm_eps, scratch_.ple_k_norm.ptr) != 0 ||
           loom_cuda_gemm_bf16(stream_, scratch_.ple_emb.ptr, ple.value_proj.ptr, nullptr,
                               T, D, E_DIM, 1.0f, 0.0f, scratch_.ple_v.ptr) != 0 ||
-          loom_dev_rmsnorm_plus1_bf16(stream_, scratch_.h.ptr, ple.norm_query.ptr,
-                                      T * HC, D, HC, cfg_.rms_norm_eps, scratch_.ple_q_norm.ptr) != 0 ||
-          loom_dev_ple_gate_bf16(stream_, scratch_.ple_k_norm.ptr, scratch_.ple_q_norm.ptr,
-                                 scratch_.ple_v.ptr, T, HC, D, scratch_.ple_gv.ptr) != 0 ||
-          loom_dev_rmsnorm_plus1_bf16(stream_, scratch_.ple_gv.ptr, ple.norm_conv.ptr,
-                                      T * HC, D, HC, cfg_.rms_norm_eps, gv_norm_dst) != 0 ||
-          loom_dev_causal_conv1d_batched_bf16(stream_, gv_norm_dst, ple.conv1d_w.ptr,
-                                              rpool_.ple_conv_pool_ptr(),
-                                              graph_runner_.d_state_in_slots(),
-                                              graph_runner_.d_state_out_slots(),
-                                              graph_runner_.d_cu_tokens(), num_seqs, HCD,
-                                              static_cast<int32_t>(cfg_.ple_conv_kernel_size),
-                                              static_cast<int32_t>(cfg_.ple_conv_dilation()),
-                                              /*apply_silu=*/1, scratch_.ple_conv_out.ptr) != 0 ||
+          qwen4_ops_->rmsnorm_plus1_bf16(stream_, scratch_.h.ptr, ple.norm_query.ptr, T * HC, D, HC, cfg_.rms_norm_eps, scratch_.ple_q_norm.ptr) != 0 ||
+          qwen4_ops_->ple_gate_bf16(stream_, scratch_.ple_k_norm.ptr, scratch_.ple_q_norm.ptr, scratch_.ple_v.ptr, T, HC, D, scratch_.ple_gv.ptr) != 0 ||
+          qwen4_ops_->rmsnorm_plus1_bf16(stream_, scratch_.ple_gv.ptr, ple.norm_conv.ptr, T * HC, D, HC, cfg_.rms_norm_eps, gv_norm_dst) != 0 ||
+          qwen4_ops_->causal_conv1d_batched_bf16(stream_, gv_norm_dst, ple.conv1d_w.ptr, rpool_.ple_conv_pool_ptr(), graph_runner_.d_state_in_slots(), graph_runner_.d_state_out_slots(), graph_runner_.d_cu_tokens(), num_seqs, HCD, static_cast<int32_t>(cfg_.ple_conv_kernel_size), static_cast<int32_t>(cfg_.ple_conv_dilation()), /*apply_silu=*/1, scratch_.ple_conv_out.ptr) != 0 ||
           loom_cuda_add_bf16(stream_, scratch_.ple_gv.ptr, scratch_.ple_conv_out.ptr,
                              static_cast<int64_t>(T) * HCD, scratch_.ple_gv.ptr) != 0 ||
           loom_cuda_add_bf16(stream_, scratch_.h.ptr, scratch_.ple_gv.ptr,
@@ -129,14 +117,7 @@ LoomStatus Qwen4FlashModel::run_v2_backbone_layers(int32_t num_seqs,
         void* qkv_save = (save_verify_inputs && rollback_.ready) ? rollback_.verify_qkv_save[lin].ptr : nullptr;
         void* b_dst = (save_verify_inputs && rollback_.ready) ? rollback_.verify_b_save[lin].ptr : scratch_.gdn_b.ptr;
         void* a_dst = (save_verify_inputs && rollback_.ready) ? rollback_.verify_a_save[lin].ptr : scratch_.gdn_a.ptr;
-        if (loom_dev_split_gdn_conv1d_k4_pooled_bf16(stream_, scratch_.fused_proj.ptr, lg.conv1d_w.ptr,
-                                                     rpool_.conv_pool_ptr(lin),
-                                                     graph_runner_.d_state_in_slots(),
-                                                     graph_runner_.d_state_out_slots(),
-                                                     graph_runner_.d_cu_tokens(),
-                                                     T, CD, VD, Hv, /*apply_silu=*/1,
-                                                     qkv_save, scratch_.qkv_conv.ptr,
-                                                     scratch_.z_or_gate.ptr, b_dst, a_dst) != 0) {
+        if (loom::runtime::call_desc(qwen4_ops_->split_gdn_conv1d_k4_pooled_bf16, stream_, LoomSplitGdnConvDesc{.fused_bf16 = scratch_.fused_proj.ptr, .conv_weight_bf16 = lg.conv1d_w.ptr, .conv_state_bf16 = rpool_.conv_pool_ptr(lin), .state_in_slots = graph_runner_.d_state_in_slots(), .state_out_slots = graph_runner_.d_state_out_slots(), .cu_tokens = graph_runner_.d_cu_tokens(), .num_tokens = T, .conv_dim = CD, .val_dim = VD, .num_v_heads = Hv, .apply_silu = /*apply_silu=*/1, .qkv_save_opt = qkv_save, .qkv_conv_out_bf16 = scratch_.qkv_conv.ptr, .z_out_bf16 = scratch_.z_or_gate.ptr, .b_out_bf16 = b_dst, .a_out_bf16 = a_dst}) != 0) {
           return LOOM_ERR_CUDA;
         }
         z_ptr = scratch_.z_or_gate.ptr;
@@ -147,8 +128,7 @@ LoomStatus Qwen4FlashModel::run_v2_backbone_layers(int32_t num_seqs,
         void* qkv_dst = (save_verify_inputs && rollback_.ready) ? rollback_.verify_qkv_save[lin].ptr : scratch_.qkv.ptr;
         void* b_dst = (save_verify_inputs && rollback_.ready) ? rollback_.verify_b_save[lin].ptr : scratch_.gdn_b.ptr;
         void* a_dst = (save_verify_inputs && rollback_.ready) ? rollback_.verify_a_save[lin].ptr : scratch_.gdn_a.ptr;
-        if (loom_dev_split_gdn_in_bf16(stream_, scratch_.fused_proj.ptr, T, CD, VD, Hv,
-                                       qkv_dst, scratch_.z_or_gate.ptr, b_dst, a_dst) != 0) {
+        if (qwen4_ops_->split_gdn_in_bf16(stream_, scratch_.fused_proj.ptr, T, CD, VD, Hv, qkv_dst, scratch_.z_or_gate.ptr, b_dst, a_dst) != 0) {
           return LOOM_ERR_CUDA;
         }
         qkv_ptr = qkv_dst;
@@ -157,21 +137,8 @@ LoomStatus Qwen4FlashModel::run_v2_backbone_layers(int32_t num_seqs,
         a_ptr = a_dst;
       }
       if ((!conv1d_done &&
-           loom_dev_causal_conv1d_batched_bf16(stream_, qkv_ptr, lg.conv1d_w.ptr,
-                                               rpool_.conv_pool_ptr(lin),
-                                               graph_runner_.d_state_in_slots(),
-                                               graph_runner_.d_state_out_slots(),
-                                               graph_runner_.d_cu_tokens(), num_seqs,
-                                               CD, K, /*dilation=*/1, /*apply_silu=*/1,
-                                               scratch_.qkv_conv.ptr) != 0) ||
-          loom_dev_gated_delta_rule_batched_bf16(stream_, scratch_.qkv_conv.ptr, a_ptr, b_ptr,
-                                                 lg.a_log.ptr, lg.dt_bias.ptr,
-                                                 static_cast<float*>(rpool_.delta_pool_ptr(lin)),
-                                                 graph_runner_.d_state_in_slots(),
-                                                 graph_runner_.d_state_out_slots(),
-                                                 graph_runner_.d_cu_tokens(), num_seqs,
-                                                 Hk, Hv, Dk, Dv, cfg_.rms_norm_eps,
-                                                 scratch_.attn_out.ptr) != 0) {
+           qwen4_ops_->causal_conv1d_batched_bf16(stream_, qkv_ptr, lg.conv1d_w.ptr, rpool_.conv_pool_ptr(lin), graph_runner_.d_state_in_slots(), graph_runner_.d_state_out_slots(), graph_runner_.d_cu_tokens(), num_seqs, CD, K, /*dilation=*/1, /*apply_silu=*/1, scratch_.qkv_conv.ptr) != 0) ||
+          loom::runtime::call_desc(qwen4_ops_->gated_delta_rule_batched_bf16, stream_, LoomGatedDeltaRuleDesc{.mixed_qkv_bf16 = scratch_.qkv_conv.ptr, .a_bf16 = a_ptr, .b_bf16 = b_ptr, .a_log_bf16 = lg.a_log.ptr, .dt_bias_bf16 = lg.dt_bias.ptr, .state_f32 = static_cast<float*>(rpool_.delta_pool_ptr(lin)), .state_in_slots = graph_runner_.d_state_in_slots(), .state_out_slots = graph_runner_.d_state_out_slots(), .cu_tokens = graph_runner_.d_cu_tokens(), .num_tokens_or_seqs = num_seqs, .num_k_heads = Hk, .num_v_heads = Hv, .head_k_dim = Dk, .head_v_dim = Dv, .eps = cfg_.rms_norm_eps, .out_bf16 = scratch_.attn_out.ptr}) != 0) {
         return LOOM_ERR_CUDA;
       }
       st = run_gated_attn_out_proj(lg.out_proj, z_ptr, lg.gdn_norm.ptr, T, Hv, Dv, /*is_gdn=*/true);

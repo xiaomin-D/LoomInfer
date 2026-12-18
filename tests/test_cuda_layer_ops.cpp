@@ -3,7 +3,9 @@
 #include "memory/hisparse_kv.hpp"
 #include "loader/safetensors_loader.hpp"
 #include "loom_cpu_ops.h"
-#include "loom_cuda_ops.h"
+#include "loom_device_ops.h"
+#include "loom_ext_hy4.h"
+#include "runtime/gpu_types.hpp"
 #include "memory/pal.hpp"
 
 #include <algorithm>
@@ -197,12 +199,7 @@ void test_hisparse_resolve() {
     d_slots.alloc(static_cast<size_t>(k) * sizeof(int32_t));
     d_mpos.alloc(static_cast<size_t>(k) * sizeof(int32_t));
     d_mslot.alloc(static_cast<size_t>(k) * sizeof(int32_t));
-    EXPECT_EQ(loom_cuda_hisparse_resolve(
-                  nullptr, static_cast<const int32_t*>(d_topk.ptr), k,
-                  static_cast<int32_t*>(d_l2s.ptr), static_cast<uint64_t*>(d_lu.ptr),
-                  static_cast<int32_t*>(d_slp.ptr), kCap, step_id,
-                  static_cast<int32_t*>(d_slots.ptr), static_cast<int32_t*>(d_mpos.ptr),
-                  static_cast<int32_t*>(d_mslot.ptr), static_cast<int32_t*>(d_mcnt.ptr)),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->hisparse_resolve(nullptr, static_cast<const int32_t*>(d_topk.ptr), k, static_cast<int32_t*>(d_l2s.ptr), static_cast<uint64_t*>(d_lu.ptr), static_cast<int32_t*>(d_slp.ptr), kCap, step_id, static_cast<int32_t*>(d_slots.ptr), static_cast<int32_t*>(d_mpos.ptr), static_cast<int32_t*>(d_mslot.ptr), static_cast<int32_t*>(d_mcnt.ptr)),
               0);
     out_slots.resize(static_cast<size_t>(k));
     out_mpos.resize(static_cast<size_t>(k));
@@ -280,12 +277,7 @@ void test_hisparse_resolve() {
   db_topk.upload(b_topk);
 
   /* Cold fill step 1 */
-  EXPECT_EQ(loom_cuda_hisparse_resolve(
-                nullptr, static_cast<const int32_t*>(db_topk.ptr), kBenchK,
-                static_cast<int32_t*>(db_l2s.ptr), static_cast<uint64_t*>(db_lu.ptr),
-                static_cast<int32_t*>(db_slp.ptr), kBenchCap, 1,
-                static_cast<int32_t*>(db_slots.ptr), static_cast<int32_t*>(db_mpos.ptr),
-                static_cast<int32_t*>(db_mslot.ptr), static_cast<int32_t*>(db_mcnt.ptr)),
+  EXPECT_EQ(loom_dev_get_ext_hy4()->hisparse_resolve(nullptr, static_cast<const int32_t*>(db_topk.ptr), kBenchK, static_cast<int32_t*>(db_l2s.ptr), static_cast<uint64_t*>(db_lu.ptr), static_cast<int32_t*>(db_slp.ptr), kBenchCap, 1, static_cast<int32_t*>(db_slots.ptr), static_cast<int32_t*>(db_mpos.ptr), static_cast<int32_t*>(db_mslot.ptr), static_cast<int32_t*>(db_mcnt.ptr)),
             0);
   EXPECT_EQ(loom_cuda_device_sync(), 0);
 
@@ -299,12 +291,7 @@ void test_hisparse_resolve() {
   EXPECT_EQ(loom_cuda_device_sync(), 0);
   const uint64_t t0 = loom::pal::monotonic_ns();
   for (int st = 0; st < kSteps; ++st) {
-    EXPECT_EQ(loom_cuda_hisparse_resolve(
-                  nullptr, static_cast<const int32_t*>(step_queries[st].ptr), kBenchK,
-                  static_cast<int32_t*>(db_l2s.ptr), static_cast<uint64_t*>(db_lu.ptr),
-                  static_cast<int32_t*>(db_slp.ptr), kBenchCap, static_cast<uint64_t>(st + 2),
-                  static_cast<int32_t*>(db_slots.ptr), static_cast<int32_t*>(db_mpos.ptr),
-                  static_cast<int32_t*>(db_mslot.ptr), static_cast<int32_t*>(db_mcnt.ptr)),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->hisparse_resolve(nullptr, static_cast<const int32_t*>(step_queries[st].ptr), kBenchK, static_cast<int32_t*>(db_l2s.ptr), static_cast<uint64_t*>(db_lu.ptr), static_cast<int32_t*>(db_slp.ptr), kBenchCap, static_cast<uint64_t>(st + 2), static_cast<int32_t*>(db_slots.ptr), static_cast<int32_t*>(db_mpos.ptr), static_cast<int32_t*>(db_mslot.ptr), static_cast<int32_t*>(db_mcnt.ptr)),
               0);
   }
   EXPECT_EQ(loom_cuda_device_sync(), 0);
@@ -340,9 +327,7 @@ void test_engram_ops() {
   d_sc.upload(scales);
   d_lmask.upload(live_mask);
   d_gamma.upload(gamma);
-  EXPECT_EQ(loom_cuda_engram_lookup_norm(nullptr, d_fp8.ptr, d_sc.ptr,
-                                         static_cast<const uint8_t*>(d_lmask.ptr),
-                                         d_gamma.ptr, T, H, HD, d_out.ptr),
+  EXPECT_EQ(loom_dev_get_ext_hy4()->engram_lookup_norm(nullptr, d_fp8.ptr, d_sc.ptr, static_cast<const uint8_t*>(d_lmask.ptr), d_gamma.ptr, T, H, HD, d_out.ptr),
             0);
   std::vector<uint16_t> got_ln(static_cast<size_t>(T) * H * HD);
   d_out.download(got_ln);
@@ -390,10 +375,7 @@ void test_engram_ops() {
   d_qn.upload(qnorm);
   d_pg.upload(pgamma);
   d_hcs.upload(hcscales);
-  EXPECT_EQ(loom_cuda_engram_gated_update(nullptr, d_hid.ptr, d_proj.ptr,
-                                          static_cast<const uint8_t*>(d_tlive.ptr),
-                                          d_kn.ptr, d_qn.ptr, d_pg.ptr, d_hcs.ptr,
-                                          GT, HC, D, d_gout.ptr),
+  EXPECT_EQ(loom_dev_get_ext_hy4()->engram_gated_update(nullptr, d_hid.ptr, d_proj.ptr, static_cast<const uint8_t*>(d_tlive.ptr), d_kn.ptr, d_qn.ptr, d_pg.ptr, d_hcs.ptr, GT, HC, D, d_gout.ptr),
             0);
   std::vector<uint16_t> got_gu(hidden.size());
   d_gout.download(got_gu);
@@ -471,10 +453,7 @@ void test_ihc_ops() {
   d_base.upload(hc_base);
   d_sub.upload(sub_out);
 
-  EXPECT_EQ(loom_cuda_ihc_pre(nullptr, d_res.ptr, static_cast<const float*>(d_fn.ptr),
-                              static_cast<const float*>(d_sc.ptr), static_cast<const float*>(d_base.ptr),
-                              T, HC, D, kMag, kHcEps, kNormEps, d_red.ptr,
-                              static_cast<float*>(d_post.ptr)),
+  EXPECT_EQ(loom_dev_get_ext_hy4()->ihc_pre(nullptr, d_res.ptr, static_cast<const float*>(d_fn.ptr), static_cast<const float*>(d_sc.ptr), static_cast<const float*>(d_base.ptr), T, HC, D, kMag, kHcEps, kNormEps, d_red.ptr, static_cast<float*>(d_post.ptr)),
             0);
   std::vector<uint16_t> got_red(static_cast<size_t>(T) * D);
   std::vector<float> got_post(static_cast<size_t>(T) * HC);
@@ -520,7 +499,7 @@ void test_ihc_ops() {
   EXPECT_TRUE(rel_pg < 1e-5);
 
   /* Test ihc_post */
-  EXPECT_EQ(loom_cuda_ihc_post(nullptr, d_sub.ptr, static_cast<const float*>(d_post.ptr), T, HC, D, d_res.ptr), 0);
+  EXPECT_EQ(loom_dev_get_ext_hy4()->ihc_post(nullptr, d_sub.ptr, static_cast<const float*>(d_post.ptr), T, HC, D, d_res.ptr), 0);
   std::vector<uint16_t> got_res(res.size());
   d_res.download(got_res);
   std::vector<double> ref_res(res.size(), 0.0);
@@ -543,9 +522,7 @@ void test_ihc_ops() {
   d_hfn.upload(head_fn);
   d_hsc.upload(head_sc);
   d_hbase.upload(head_base);
-  EXPECT_EQ(loom_cuda_ihc_head(nullptr, d_res.ptr, static_cast<const float*>(d_hfn.ptr),
-                               static_cast<const float*>(d_hsc.ptr), static_cast<const float*>(d_hbase.ptr),
-                               T, HC, D, kHcEps, kNormEps, d_hout.ptr),
+  EXPECT_EQ(loom_dev_get_ext_hy4()->ihc_head(nullptr, d_res.ptr, static_cast<const float*>(d_hfn.ptr), static_cast<const float*>(d_hsc.ptr), static_cast<const float*>(d_hbase.ptr), T, HC, D, kHcEps, kNormEps, d_hout.ptr),
             0);
   std::vector<uint16_t> got_head(static_cast<size_t>(T) * D);
   d_hout.download(got_head);
@@ -592,7 +569,7 @@ void test_rmsnorm_and_rope() {
   DevBuf d_x, d_w, d_y(static_cast<size_t>(R) * D * 2);
   d_x.upload(x);
   d_w.upload(w);
-  EXPECT_EQ(loom_cuda_rmsnorm_strided_bf16(nullptr, d_x.ptr, STR, d_w.ptr, R, D, kEps, d_y.ptr, D), 0);
+  EXPECT_EQ(loom_dev_get_ext_hy4()->rmsnorm_strided_bf16(nullptr, d_x.ptr, STR, d_w.ptr, R, D, kEps, d_y.ptr, D), 0);
   std::vector<uint16_t> got_rms(static_cast<size_t>(R) * D);
   d_y.download(got_rms);
 
@@ -638,8 +615,7 @@ void test_rmsnorm_and_rope() {
     DevBuf d_q, d_pos;
     d_q.upload(q);
     d_pos.upload(pos);
-    EXPECT_EQ(loom_cuda_rope_interleaved_bf16(nullptr, d_q.ptr, static_cast<const int32_t*>(d_pos.ptr),
-                                              T, NH, HS, NH * HS, ROFF, RDIM, theta),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->rope_interleaved_bf16(nullptr, d_q.ptr, static_cast<const int32_t*>(d_pos.ptr), T, NH, HS, NH * HS, ROFF, RDIM, theta),
               0);
     std::vector<uint16_t> got_q(q.size());
     d_q.download(got_q);
@@ -703,32 +679,18 @@ void test_mla_absorbed_vs_expanded_mha() {
   DevBuf d_out(static_cast<size_t>(T_q) * NH * V_DIM * 2);
 
   /* Step A: q_absorbed[t, h, :] = q_nope[t, h, :] @ W_uk[h]  (trans_b = false) */
-  EXPECT_EQ(loom_cuda_gemm_strided_batched_bf16(
-                nullptr,
-                d_q.ptr, static_cast<int64_t>(NH) * QK, QK,
-                d_kvb.ptr, KV_RANK, static_cast<int64_t>(NOPE + V_DIM) * KV_RANK,
-                false, T_q, KV_RANK, NOPE, NH,
-                d_qabs.ptr, static_cast<int64_t>(NH) * KV_RANK, KV_RANK),
+  EXPECT_EQ(loom_dev_get_ext_hy4()->gemm_strided_batched_bf16(nullptr, d_q.ptr, static_cast<int64_t>(NH) * QK, QK, d_kvb.ptr, KV_RANK, static_cast<int64_t>(NOPE + V_DIM) * KV_RANK, false, T_q, KV_RANK, NOPE, NH, d_qabs.ptr, static_cast<int64_t>(NH) * KV_RANK, KV_RANK),
             0);
 
   for (int32_t swa : {0, 5}) {
     for (bool use_sink : {false, true}) {
       const void* q_pe_ptr = static_cast<const uint8_t*>(d_q.ptr) + static_cast<size_t>(NOPE) * 2;
-      EXPECT_EQ(loom_cuda_mla_absorbed_attn_bf16(
-                    nullptr, d_qabs.ptr, q_pe_ptr, QK, NH * QK,
-                    d_kvc.ptr, d_kpe.ptr, static_cast<const int32_t*>(d_qpos.ptr),
-                    use_sink ? static_cast<const float*>(d_sinks.ptr) : nullptr,
-                    T_q, T_kv, NH, KV_RANK, ROPE, swa, scale, d_olat.ptr),
+      EXPECT_EQ(loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_attn_bf16, nullptr, LoomMlaAttnDesc{.q_absorbed_bf16 = d_qabs.ptr, .q_pe_bf16 = q_pe_ptr, .q_pe_head_stride = QK, .q_pe_token_stride = NH * QK, .kv_c_cache = d_kvc.ptr, .k_pe_cache = d_kpe.ptr, .q_positions_dev = static_cast<const int32_t*>(d_qpos.ptr), .sinks_f32 = use_sink ? static_cast<const float*>(d_sinks.ptr) : nullptr, .num_q_tokens = T_q, .kv_len = T_kv, .num_heads = NH, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .sliding_window = swa, .attn_scale = scale, .out_latent_bf16 = d_olat.ptr}),
                 0);
 
       /* Step B: out[t, h, :] = out_latent[t, h, :] @ W_uv[h]^T  (trans_b = true) */
       const void* w_uv_ptr = static_cast<const uint8_t*>(d_kvb.ptr) + static_cast<size_t>(NOPE) * KV_RANK * 2;
-      EXPECT_EQ(loom_cuda_gemm_strided_batched_bf16(
-                    nullptr,
-                    d_olat.ptr, static_cast<int64_t>(NH) * KV_RANK, KV_RANK,
-                    w_uv_ptr, KV_RANK, static_cast<int64_t>(NOPE + V_DIM) * KV_RANK,
-                    true, T_q, V_DIM, KV_RANK, NH,
-                    d_out.ptr, static_cast<int64_t>(NH) * V_DIM, V_DIM),
+      EXPECT_EQ(loom_dev_get_ext_hy4()->gemm_strided_batched_bf16(nullptr, d_olat.ptr, static_cast<int64_t>(NH) * KV_RANK, KV_RANK, w_uv_ptr, KV_RANK, static_cast<int64_t>(NOPE + V_DIM) * KV_RANK, true, T_q, V_DIM, KV_RANK, NH, d_out.ptr, static_cast<int64_t>(NH) * V_DIM, V_DIM),
                 0);
 
       std::vector<uint16_t> got(static_cast<size_t>(T_q) * NH * V_DIM);
@@ -862,10 +824,7 @@ void test_elementwise_router_gemms() {
     DevBuf d_log, d_bias, d_ids(static_cast<size_t>(T) * K * 4), d_w(static_cast<size_t>(T) * K * 4);
     d_log.upload(logits);
     d_bias.upload(bias);
-    EXPECT_EQ(loom_cuda_moe_router_sigmoid_topk(
-                  nullptr, static_cast<const float*>(d_log.ptr), static_cast<const float*>(d_bias.ptr),
-                  T, E, K, true, kScale,
-                  static_cast<int32_t*>(d_ids.ptr), static_cast<float*>(d_w.ptr)),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->moe_router_sigmoid_topk(nullptr, static_cast<const float*>(d_log.ptr), static_cast<const float*>(d_bias.ptr), T, E, K, true, kScale, static_cast<int32_t*>(d_ids.ptr), static_cast<float*>(d_w.ptr)),
               0);
     std::vector<int32_t> got_ids(static_cast<size_t>(T) * K);
     std::vector<float> got_w(static_cast<size_t>(T) * K);
@@ -928,8 +887,7 @@ void test_elementwise_router_gemms() {
       for (int32_t n = 0; n < N; ++n) ref_b16[m * N + n] -= bf16_to_f32(bias[n]);
     EXPECT_TRUE(rel_l2_f32(got_f32, ref_b16) < 1e-5);
 
-    EXPECT_EQ(loom_cuda_gemm_bf16_f32w_f32out(nullptr, d_a.ptr, static_cast<const float*>(d_bf32.ptr),
-                                              M, N, K, static_cast<float*>(d_out_f32.ptr)),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->gemm_bf16_f32w_f32out(nullptr, d_a.ptr, static_cast<const float*>(d_bf32.ptr), M, N, K, static_cast<float*>(d_out_f32.ptr)),
               0);
     d_out_f32.download(got_f32);
     std::vector<double> ref_f32w(M * N, 0.0);
@@ -1000,8 +958,8 @@ void test_nvfp4_quant_and_cpu_gpu_crosscheck(const std::string& real_dir) {
     d_ws_lin.upload(ws);
     EXPECT_EQ(loom_cuda_swizzle_e4m3_scales(nullptr, d_ws_lin.ptr, d_ws_swiz.ptr, N, K), 0);
     const float in_scale = 1e-3f;
-    EXPECT_EQ(loom_cuda_quantize_bf16_to_nvfp4(nullptr, d_x.ptr, M, K, in_scale, d_q.ptr, d_sfa.ptr), 0);
-    EXPECT_EQ(loom_cuda_nvfp4_gemm(nullptr, d_q.ptr, d_sfa.ptr, d_w.ptr, d_ws_swiz.ptr, M, N, K, in_scale, d_out.ptr),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->quantize_bf16_to_nvfp4(nullptr, d_x.ptr, M, K, in_scale, d_q.ptr, d_sfa.ptr), 0);
+    EXPECT_EQ(loom_dev_get_ext_hy4()->nvfp4_gemm(nullptr, d_q.ptr, d_sfa.ptr, d_w.ptr, d_ws_swiz.ptr, M, N, K, in_scale, d_out.ptr),
               0);
     EXPECT_EQ(loom_cuda_device_sync(), 0);
     return;
@@ -1044,22 +1002,18 @@ void test_nvfp4_quant_and_cpu_gpu_crosscheck(const std::string& real_dir) {
   d_x.upload(x_bf16);
 
   /* GPU SM120 Full Expert Forward: gate -> up -> SwiGLU(limit=10) -> down */
-  EXPECT_EQ(loom_cuda_quantize_bf16_to_nvfp4(nullptr, d_x.ptr, M, H, exp0->gate_proj.input_scale, d_xq.ptr, d_xsf.ptr),
+  EXPECT_EQ(loom_dev_get_ext_hy4()->quantize_bf16_to_nvfp4(nullptr, d_x.ptr, M, H, exp0->gate_proj.input_scale, d_xq.ptr, d_xsf.ptr),
             0);
-  EXPECT_EQ(loom_cuda_nvfp4_gemm(nullptr, d_xq.ptr, d_xsf.ptr, dg_w.ptr, dg_sf.ptr, M, I, H,
-                                 exp0->gate_proj.input_scale * exp0->gate_proj.weight_scale_2, d_gate.ptr),
+  EXPECT_EQ(loom_dev_get_ext_hy4()->nvfp4_gemm(nullptr, d_xq.ptr, d_xsf.ptr, dg_w.ptr, dg_sf.ptr, M, I, H, exp0->gate_proj.input_scale * exp0->gate_proj.weight_scale_2, d_gate.ptr),
             0);
-  EXPECT_EQ(loom_cuda_quantize_bf16_to_nvfp4(nullptr, d_x.ptr, M, H, exp0->up_proj.input_scale, d_xq.ptr, d_xsf.ptr),
+  EXPECT_EQ(loom_dev_get_ext_hy4()->quantize_bf16_to_nvfp4(nullptr, d_x.ptr, M, H, exp0->up_proj.input_scale, d_xq.ptr, d_xsf.ptr),
             0);
-  EXPECT_EQ(loom_cuda_nvfp4_gemm(nullptr, d_xq.ptr, d_xsf.ptr, du_w.ptr, du_sf.ptr, M, I, H,
-                                 exp0->up_proj.input_scale * exp0->up_proj.weight_scale_2, d_up.ptr),
+  EXPECT_EQ(loom_dev_get_ext_hy4()->nvfp4_gemm(nullptr, d_xq.ptr, d_xsf.ptr, du_w.ptr, du_sf.ptr, M, I, H, exp0->up_proj.input_scale * exp0->up_proj.weight_scale_2, d_up.ptr),
             0);
   EXPECT_EQ(loom_cuda_swiglu_bf16(nullptr, d_gate.ptr, d_up.ptr, static_cast<int64_t>(M) * I, 10.0f, d_mid.ptr), 0);
-  EXPECT_EQ(loom_cuda_quantize_bf16_to_nvfp4(nullptr, d_mid.ptr, M, I, exp0->down_proj.input_scale, d_mq.ptr,
-                                             d_msf.ptr),
+  EXPECT_EQ(loom_dev_get_ext_hy4()->quantize_bf16_to_nvfp4(nullptr, d_mid.ptr, M, I, exp0->down_proj.input_scale, d_mq.ptr, d_msf.ptr),
             0);
-  EXPECT_EQ(loom_cuda_nvfp4_gemm(nullptr, d_mq.ptr, d_msf.ptr, dd_w.ptr, dd_sf.ptr, M, H, I,
-                                 exp0->down_proj.input_scale * exp0->down_proj.weight_scale_2, d_gpu_out.ptr),
+  EXPECT_EQ(loom_dev_get_ext_hy4()->nvfp4_gemm(nullptr, d_mq.ptr, d_msf.ptr, dd_w.ptr, dd_sf.ptr, M, H, I, exp0->down_proj.input_scale * exp0->down_proj.weight_scale_2, d_gpu_out.ptr),
             0);
 
   std::vector<uint16_t> gpu_gate(M * I), gpu_out(M * H);
@@ -1222,22 +1176,13 @@ void test_m5_fused_and_batch_invariance() {
     d_base.upload(hc_base);
     d_rmsw.upload(rms_w);
 
-    EXPECT_EQ(loom_cuda_ihc_pre(nullptr, d_res.ptr, static_cast<const float*>(d_fn.ptr),
-                                static_cast<const float*>(d_sc.ptr), static_cast<const float*>(d_base.ptr),
-                                T, HC, D, kMag, kHcEps, kNormEps, d_red_unfused.ptr,
-                                static_cast<float*>(d_post_unfused.ptr)),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->ihc_pre(nullptr, d_res.ptr, static_cast<const float*>(d_fn.ptr), static_cast<const float*>(d_sc.ptr), static_cast<const float*>(d_base.ptr), T, HC, D, kMag, kHcEps, kNormEps, d_red_unfused.ptr, static_cast<float*>(d_post_unfused.ptr)),
               0);
     EXPECT_EQ(loom_cuda_rmsnorm_bf16(nullptr, d_red_unfused.ptr, d_rmsw.ptr, T, D, kNormEps, d_norm_unfused.ptr), 0);
 
-    EXPECT_EQ(loom_cuda_ihc_pre_rmsnorm(nullptr, d_res.ptr, static_cast<const float*>(d_fn.ptr),
-                                        static_cast<const float*>(d_sc.ptr), static_cast<const float*>(d_base.ptr),
-                                        d_rmsw.ptr, T, HC, D, kMag, kHcEps, kNormEps,
-                                        d_red_fused.ptr, d_norm_fused.ptr, static_cast<float*>(d_post_fused.ptr)),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->ihc_pre_rmsnorm(nullptr, d_res.ptr, static_cast<const float*>(d_fn.ptr), static_cast<const float*>(d_sc.ptr), static_cast<const float*>(d_base.ptr), d_rmsw.ptr, T, HC, D, kMag, kHcEps, kNormEps, d_red_fused.ptr, d_norm_fused.ptr, static_cast<float*>(d_post_fused.ptr)),
               0);
-    EXPECT_EQ(loom_cuda_ihc_pre_rmsnorm(nullptr, d_res.ptr, static_cast<const float*>(d_fn.ptr),
-                                        static_cast<const float*>(d_sc.ptr), static_cast<const float*>(d_base.ptr),
-                                        d_rmsw.ptr, T, HC, D, kMag, kHcEps, kNormEps,
-                                        nullptr, d_norm_fused_nored.ptr, static_cast<float*>(d_post_fused.ptr)),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->ihc_pre_rmsnorm(nullptr, d_res.ptr, static_cast<const float*>(d_fn.ptr), static_cast<const float*>(d_sc.ptr), static_cast<const float*>(d_base.ptr), d_rmsw.ptr, T, HC, D, kMag, kHcEps, kNormEps, nullptr, d_norm_fused_nored.ptr, static_cast<float*>(d_post_fused.ptr)),
               0);
 
     std::vector<uint16_t> red_u(T * D), red_f(T * D), norm_u(T * D), norm_f(T * D), norm_fn(T * D);
@@ -1260,10 +1205,7 @@ void test_m5_fused_and_batch_invariance() {
 
     /* Batch invariance: M=1 on token 0 MUST be 100% bit-exact with token 0 of M=6! */
     DevBuf d_red1(D * 2), d_norm1(D * 2), d_post1(HC * 4);
-    EXPECT_EQ(loom_cuda_ihc_pre_rmsnorm(nullptr, d_res.ptr, static_cast<const float*>(d_fn.ptr),
-                                        static_cast<const float*>(d_sc.ptr), static_cast<const float*>(d_base.ptr),
-                                        d_rmsw.ptr, 1, HC, D, kMag, kHcEps, kNormEps,
-                                        d_red1.ptr, d_norm1.ptr, static_cast<float*>(d_post1.ptr)),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->ihc_pre_rmsnorm(nullptr, d_res.ptr, static_cast<const float*>(d_fn.ptr), static_cast<const float*>(d_sc.ptr), static_cast<const float*>(d_base.ptr), d_rmsw.ptr, 1, HC, D, kMag, kHcEps, kNormEps, d_red1.ptr, d_norm1.ptr, static_cast<float*>(d_post1.ptr)),
               0);
     std::vector<uint16_t> red1(D), norm1(D);
     std::vector<float> post1(HC);
@@ -1293,31 +1235,22 @@ void test_m5_fused_and_batch_invariance() {
     d_pos0.upload(pos0_vec);
 
     DevBuf d_kvc_u(T * KV_RANK * 2), d_kpe_u(T * ROPE * 2);
-    EXPECT_EQ(loom_cuda_rmsnorm_strided_bf16(nullptr, d_kva.ptr, KV_RANK + ROPE, d_kvw.ptr,
-                                             T, KV_RANK, kNormEps, d_kvc_u.ptr, KV_RANK),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->rmsnorm_strided_bf16(nullptr, d_kva.ptr, KV_RANK + ROPE, d_kvw.ptr, T, KV_RANK, kNormEps, d_kvc_u.ptr, KV_RANK),
               0);
     EXPECT_EQ(loom_cuda_copy_strided_bf16(nullptr, d_kva.ptr, KV_RANK + ROPE, KV_RANK,
                                           d_kpe_u.ptr, ROPE, 0, T, ROPE),
               0);
-    EXPECT_EQ(loom_cuda_rope_interleaved_bf16(nullptr, d_kpe_u.ptr, static_cast<const int32_t*>(d_pos.ptr),
-                                              T, 1, ROPE, ROPE, 0, ROPE, 10000000.0f),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->rope_interleaved_bf16(nullptr, d_kpe_u.ptr, static_cast<const int32_t*>(d_pos.ptr), T, 1, ROPE, ROPE, 0, ROPE, 10000000.0f),
               0);
 
     DevBuf d_kvc_f0(T * KV_RANK * 2), d_kpe_f0(T * ROPE * 2);
-    EXPECT_EQ(loom_cuda_kv_norm_rope_write_devpos(nullptr, d_kva.ptr, d_kvw.ptr,
-                                                  static_cast<const int32_t*>(d_pos.ptr), nullptr,
-                                                  T, KV_RANK, ROPE, kNormEps, 10000000.0f,
-                                                  d_kvc_f0.ptr, d_kpe_f0.ptr),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->kv_norm_rope_write_devpos(nullptr, d_kva.ptr, d_kvw.ptr, static_cast<const int32_t*>(d_pos.ptr), nullptr, T, KV_RANK, ROPE, kNormEps, 10000000.0f, d_kvc_f0.ptr, d_kpe_f0.ptr),
               0);
 
     DevBuf d_kvc_cache(CACHE_CAP * KV_RANK * 2), d_kpe_cache(CACHE_CAP * ROPE * 2);
     EXPECT_EQ(loom_cuda_memset(nullptr, d_kvc_cache.ptr, 0, d_kvc_cache.bytes), 0);
     EXPECT_EQ(loom_cuda_memset(nullptr, d_kpe_cache.ptr, 0, d_kpe_cache.bytes), 0);
-    EXPECT_EQ(loom_cuda_kv_norm_rope_write_devpos(nullptr, d_kva.ptr, d_kvw.ptr,
-                                                  static_cast<const int32_t*>(d_pos.ptr),
-                                                  static_cast<const int32_t*>(d_pos0.ptr),
-                                                  T, KV_RANK, ROPE, kNormEps, 10000000.0f,
-                                                  d_kvc_cache.ptr, d_kpe_cache.ptr),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->kv_norm_rope_write_devpos(nullptr, d_kva.ptr, d_kvw.ptr, static_cast<const int32_t*>(d_pos.ptr), static_cast<const int32_t*>(d_pos0.ptr), T, KV_RANK, ROPE, kNormEps, 10000000.0f, d_kvc_cache.ptr, d_kpe_cache.ptr),
               0);
 
     std::vector<uint16_t> kvc_u(T * KV_RANK), kpe_u(T * ROPE), kvc_f0(T * KV_RANK), kpe_f0(T * ROPE);
@@ -1365,21 +1298,11 @@ void test_m5_fused_and_batch_invariance() {
     DevBuf d_out6_dev(static_cast<size_t>(T) * H * KV_RANK * 2);
     DevBuf d_out1(static_cast<size_t>(H) * KV_RANK * 2);
 
-    EXPECT_EQ(loom_cuda_mla_absorbed_attn_bf16(nullptr, d_qa.ptr, d_qp.ptr, ROPE, H * ROPE,
-                                               d_kvc.ptr, d_kpe.ptr, static_cast<const int32_t*>(d_qpos.ptr),
-                                               static_cast<const float*>(d_sinks.ptr),
-                                               T, KV_LEN, H, KV_RANK, ROPE, 64, scale, d_out6.ptr),
+    EXPECT_EQ(loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_attn_bf16, nullptr, LoomMlaAttnDesc{.q_absorbed_bf16 = d_qa.ptr, .q_pe_bf16 = d_qp.ptr, .q_pe_head_stride = ROPE, .q_pe_token_stride = H * ROPE, .kv_c_cache = d_kvc.ptr, .k_pe_cache = d_kpe.ptr, .q_positions_dev = static_cast<const int32_t*>(d_qpos.ptr), .sinks_f32 = static_cast<const float*>(d_sinks.ptr), .num_q_tokens = T, .kv_len = KV_LEN, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .sliding_window = 64, .attn_scale = scale, .out_latent_bf16 = d_out6.ptr}),
               0);
-    EXPECT_EQ(loom_cuda_mla_absorbed_attn_bf16_devlen(nullptr, d_qa.ptr, d_qp.ptr, ROPE, H * ROPE,
-                                                      d_kvc.ptr, d_kpe.ptr, static_cast<const int32_t*>(d_qpos.ptr),
-                                                      static_cast<const float*>(d_sinks.ptr),
-                                                      T, static_cast<const int32_t*>(d_kvlen.ptr), H, KV_RANK, ROPE, 64,
-                                                      scale, d_out6_dev.ptr),
+    EXPECT_EQ(loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_attn_bf16_devlen, nullptr, LoomMlaAttnDesc{.q_absorbed_bf16 = d_qa.ptr, .q_pe_bf16 = d_qp.ptr, .q_pe_head_stride = ROPE, .q_pe_token_stride = H * ROPE, .kv_c_cache = d_kvc.ptr, .k_pe_cache = d_kpe.ptr, .q_positions_dev = static_cast<const int32_t*>(d_qpos.ptr), .kv_len_dev = static_cast<const int32_t*>(d_kvlen.ptr), .sinks_f32 = static_cast<const float*>(d_sinks.ptr), .num_q_tokens = T, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .sliding_window = 64, .attn_scale = scale, .out_latent_bf16 = d_out6_dev.ptr}),
               0);
-    EXPECT_EQ(loom_cuda_mla_absorbed_attn_bf16(nullptr, d_qa.ptr, d_qp.ptr, ROPE, H * ROPE,
-                                               d_kvc.ptr, d_kpe.ptr, static_cast<const int32_t*>(d_qpos.ptr),
-                                               static_cast<const float*>(d_sinks.ptr),
-                                               1, KV_LEN, H, KV_RANK, ROPE, 64, scale, d_out1.ptr),
+    EXPECT_EQ(loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_attn_bf16, nullptr, LoomMlaAttnDesc{.q_absorbed_bf16 = d_qa.ptr, .q_pe_bf16 = d_qp.ptr, .q_pe_head_stride = ROPE, .q_pe_token_stride = H * ROPE, .kv_c_cache = d_kvc.ptr, .k_pe_cache = d_kpe.ptr, .q_positions_dev = static_cast<const int32_t*>(d_qpos.ptr), .sinks_f32 = static_cast<const float*>(d_sinks.ptr), .num_q_tokens = 1, .kv_len = KV_LEN, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .sliding_window = 64, .attn_scale = scale, .out_latent_bf16 = d_out1.ptr}),
               0);
     std::vector<uint16_t> out6(T * H * KV_RANK), out6_dev(T * H * KV_RANK), out1(H * KV_RANK);
     d_out6.download(out6);
@@ -1389,21 +1312,11 @@ void test_m5_fused_and_batch_invariance() {
     for (int32_t i = 0; i < H * KV_RANK; ++i) EXPECT_EQ(out1[i], out6[i]);
 
     /* DFly2 devlen & non-devlen + sparse attention at 512/64 */
-    EXPECT_EQ(loom_cuda_mla_absorbed_dfly_attn_bf16(nullptr, d_qa.ptr, d_qp.ptr, ROPE, H * ROPE,
-                                                    d_kvc.ptr, d_kpe.ptr, nullptr, KV_LEN, KV_LEN,
-                                                    d_dkvc.ptr, d_dkpe.ptr, static_cast<const float*>(d_sinks.ptr),
-                                                    T, H, KV_RANK, ROPE, true, scale, d_out6.ptr),
+    EXPECT_EQ(loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_dfly_attn_bf16, nullptr, LoomMlaAttnDesc{.q_absorbed_bf16 = d_qa.ptr, .q_pe_bf16 = d_qp.ptr, .q_pe_head_stride = ROPE, .q_pe_token_stride = H * ROPE, .kv_c_cache = d_kvc.ptr, .k_pe_cache = d_kpe.ptr, .draft_kv_c = d_dkvc.ptr, .draft_k_pe = d_dkpe.ptr, .slots_dev = nullptr, .sinks_f32 = static_cast<const float*>(d_sinks.ptr), .num_q_tokens = T, .kv_len = KV_LEN, .capacity = KV_LEN, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .attn_scale = scale, .causal_draft = true, .out_latent_bf16 = d_out6.ptr}),
               0);
-    EXPECT_EQ(loom_cuda_mla_absorbed_dfly_attn_bf16_devlen(nullptr, d_qa.ptr, d_qp.ptr, ROPE, H * ROPE,
-                                                           d_kvc.ptr, d_kpe.ptr, nullptr,
-                                                           static_cast<const int32_t*>(d_kvlen.ptr), KV_LEN,
-                                                           d_dkvc.ptr, d_dkpe.ptr, static_cast<const float*>(d_sinks.ptr),
-                                                           T, H, KV_RANK, ROPE, true, scale, d_out6_dev.ptr),
+    EXPECT_EQ(loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_dfly_attn_bf16_devlen, nullptr, LoomMlaAttnDesc{.q_absorbed_bf16 = d_qa.ptr, .q_pe_bf16 = d_qp.ptr, .q_pe_head_stride = ROPE, .q_pe_token_stride = H * ROPE, .kv_c_cache = d_kvc.ptr, .k_pe_cache = d_kpe.ptr, .draft_kv_c = d_dkvc.ptr, .draft_k_pe = d_dkpe.ptr, .slots_dev = nullptr, .kv_len_dev = static_cast<const int32_t*>(d_kvlen.ptr), .sinks_f32 = static_cast<const float*>(d_sinks.ptr), .num_q_tokens = T, .capacity = KV_LEN, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .attn_scale = scale, .causal_draft = true, .out_latent_bf16 = d_out6_dev.ptr}),
               0);
-    EXPECT_EQ(loom_cuda_mla_absorbed_dfly_attn_bf16(nullptr, d_qa.ptr, d_qp.ptr, ROPE, H * ROPE,
-                                                    d_kvc.ptr, d_kpe.ptr, nullptr, KV_LEN, KV_LEN,
-                                                    d_dkvc.ptr, d_dkpe.ptr, static_cast<const float*>(d_sinks.ptr),
-                                                    1, H, KV_RANK, ROPE, true, scale, d_out1.ptr),
+    EXPECT_EQ(loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_dfly_attn_bf16, nullptr, LoomMlaAttnDesc{.q_absorbed_bf16 = d_qa.ptr, .q_pe_bf16 = d_qp.ptr, .q_pe_head_stride = ROPE, .q_pe_token_stride = H * ROPE, .kv_c_cache = d_kvc.ptr, .k_pe_cache = d_kpe.ptr, .draft_kv_c = d_dkvc.ptr, .draft_k_pe = d_dkpe.ptr, .slots_dev = nullptr, .sinks_f32 = static_cast<const float*>(d_sinks.ptr), .num_q_tokens = 1, .kv_len = KV_LEN, .capacity = KV_LEN, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .attn_scale = scale, .causal_draft = true, .out_latent_bf16 = d_out1.ptr}),
               0);
     d_out6.download(out6);
     d_out6_dev.download(out6_dev);
@@ -1419,10 +1332,7 @@ void test_m5_fused_and_batch_invariance() {
     }
     DevBuf d_slots;
     d_slots.upload(slots);
-    EXPECT_EQ(loom_cuda_mla_absorbed_sparse_attn_bf16(nullptr, d_qa.ptr, d_qp.ptr, ROPE, H * ROPE,
-                                                      d_kvc.ptr, d_kpe.ptr, static_cast<const int32_t*>(d_slots.ptr), 20,
-                                                      static_cast<const float*>(d_sinks.ptr),
-                                                      T, 20, KV_LEN, H, KV_RANK, ROPE, scale, d_out6.ptr),
+    EXPECT_EQ(loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_sparse_attn_bf16, nullptr, LoomMlaAttnDesc{.q_absorbed_bf16 = d_qa.ptr, .q_pe_bf16 = d_qp.ptr, .q_pe_head_stride = ROPE, .q_pe_token_stride = H * ROPE, .kv_c_cache = d_kvc.ptr, .k_pe_cache = d_kpe.ptr, .slots_dev = static_cast<const int32_t*>(d_slots.ptr), .sinks_f32 = static_cast<const float*>(d_sinks.ptr), .num_q_tokens = T, .kv_len = 20, .capacity = KV_LEN, .slots_row_stride = 20, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .attn_scale = scale, .out_latent_bf16 = d_out6.ptr}),
               0);
     d_out6.download(out6);
     /* Verify token 0, head 0 against FP64 reference */
@@ -1469,15 +1379,9 @@ void test_m5_fused_and_batch_invariance() {
     DevBuf d_log, d_bias, d_ids(T * K * 4), d_w(T * K * 4), d_ids1(K * 4), d_w1(K * 4);
     d_log.upload(logits);
     d_bias.upload(bias);
-    EXPECT_EQ(loom_cuda_moe_router_sigmoid_topk(nullptr, static_cast<const float*>(d_log.ptr),
-                                                static_cast<const float*>(d_bias.ptr),
-                                                T, E, K, true, 3.998f,
-                                                static_cast<int32_t*>(d_ids.ptr), static_cast<float*>(d_w.ptr)),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->moe_router_sigmoid_topk(nullptr, static_cast<const float*>(d_log.ptr), static_cast<const float*>(d_bias.ptr), T, E, K, true, 3.998f, static_cast<int32_t*>(d_ids.ptr), static_cast<float*>(d_w.ptr)),
               0);
-    EXPECT_EQ(loom_cuda_moe_router_sigmoid_topk(nullptr, static_cast<const float*>(d_log.ptr),
-                                                static_cast<const float*>(d_bias.ptr),
-                                                1, E, K, true, 3.998f,
-                                                static_cast<int32_t*>(d_ids1.ptr), static_cast<float*>(d_w1.ptr)),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->moe_router_sigmoid_topk(nullptr, static_cast<const float*>(d_log.ptr), static_cast<const float*>(d_bias.ptr), 1, E, K, true, 3.998f, static_cast<int32_t*>(d_ids1.ptr), static_cast<float*>(d_w1.ptr)),
               0);
     std::vector<int32_t> got_ids(T * K), got_ids1(K);
     std::vector<float> got_w(T * K), got_w1(K);
@@ -1536,17 +1440,9 @@ void run_dfly2_drafter_graph_test_and_bench(int32_t nl, int32_t d_dim, int32_t i
     const float scale = 1.0f / std::sqrt(static_cast<float>(NOPE + ROPE));
     void* gexec = nullptr;
     EXPECT_EQ(loom_cuda_graph_begin_capture(stream), 0);
-    EXPECT_EQ(loom_cuda_kv_norm_rope_write_devpos(stream, d_kva.ptr, d_kvw.ptr,
-                                                  static_cast<const int32_t*>(d_pos.ptr),
-                                                  static_cast<const int32_t*>(d_pos0.ptr),
-                                                  T, KV_RANK, ROPE, kEps, kTheta, d_kvc.ptr, d_kpe.ptr),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->kv_norm_rope_write_devpos(stream, d_kva.ptr, d_kvw.ptr, static_cast<const int32_t*>(d_pos.ptr), static_cast<const int32_t*>(d_pos0.ptr), T, KV_RANK, ROPE, kEps, kTheta, d_kvc.ptr, d_kpe.ptr),
               0);
-    EXPECT_EQ(loom_cuda_mla_absorbed_attn_bf16_devlen(stream, d_qa.ptr, d_qp.ptr, ROPE, H * ROPE,
-                                                      d_kvc.ptr, d_kpe.ptr,
-                                                      static_cast<const int32_t*>(d_pos.ptr),
-                                                      static_cast<const float*>(d_sinks.ptr),
-                                                      T, static_cast<const int32_t*>(d_kvlen.ptr),
-                                                      H, KV_RANK, ROPE, 0, scale, d_out_graph.ptr),
+    EXPECT_EQ(loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_attn_bf16_devlen, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = d_qa.ptr, .q_pe_bf16 = d_qp.ptr, .q_pe_head_stride = ROPE, .q_pe_token_stride = H * ROPE, .kv_c_cache = d_kvc.ptr, .k_pe_cache = d_kpe.ptr, .q_positions_dev = static_cast<const int32_t*>(d_pos.ptr), .kv_len_dev = static_cast<const int32_t*>(d_kvlen.ptr), .sinks_f32 = static_cast<const float*>(d_sinks.ptr), .num_q_tokens = T, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .sliding_window = 0, .attn_scale = scale, .out_latent_bf16 = d_out_graph.ptr}),
               0);
     EXPECT_EQ(loom_cuda_graph_end_capture(stream, &gexec), 0);
     EXPECT_TRUE(gexec != nullptr);
@@ -1562,11 +1458,7 @@ void run_dfly2_drafter_graph_test_and_bench(int32_t nl, int32_t d_dim, int32_t i
       EXPECT_EQ(loom_cuda_stream_sync(stream), 0);
 
       /* Compare against eager at the exact same position! */
-      EXPECT_EQ(loom_cuda_mla_absorbed_attn_bf16(stream, d_qa.ptr, d_qp.ptr, ROPE, H * ROPE,
-                                                 d_kvc.ptr, d_kpe.ptr,
-                                                 static_cast<const int32_t*>(d_pos.ptr),
-                                                 static_cast<const float*>(d_sinks.ptr),
-                                                 T, kvlen, H, KV_RANK, ROPE, 0, scale, d_out_eager.ptr),
+      EXPECT_EQ(loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_attn_bf16, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = d_qa.ptr, .q_pe_bf16 = d_qp.ptr, .q_pe_head_stride = ROPE, .q_pe_token_stride = H * ROPE, .kv_c_cache = d_kvc.ptr, .k_pe_cache = d_kpe.ptr, .q_positions_dev = static_cast<const int32_t*>(d_pos.ptr), .sinks_f32 = static_cast<const float*>(d_sinks.ptr), .num_q_tokens = T, .kv_len = kvlen, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .sliding_window = 0, .attn_scale = scale, .out_latent_bf16 = d_out_eager.ptr}),
                 0);
       EXPECT_EQ(loom_cuda_stream_sync(stream), 0);
       std::vector<uint16_t> got_g(T * H * KV_RANK), got_e(T * H * KV_RANK);
@@ -1767,8 +1659,7 @@ void run_dfly2_drafter_graph_test_and_bench(int32_t nl, int32_t d_dim, int32_t i
     std::printf("  DFly2Drafter %d-layer (KV=512/64): Eager == CUDA Graph (pos 40->106, 0 recaptures) == BF16 lm_head!\n", nl);
   } else {
     DevBuf d_lm_fp8(static_cast<size_t>(vocab) * d_dim), d_lm_scales(static_cast<size_t>(vocab) * sizeof(float));
-    EXPECT_EQ(loom_cuda_quantize_bf16_to_fp8_rowwise(stream, d_lm_bf16.ptr, vocab, d_dim,
-                                                    d_lm_fp8.ptr, static_cast<float*>(d_lm_scales.ptr)),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->quantize_bf16_to_fp8_rowwise(stream, d_lm_bf16.ptr, vocab, d_dim, d_lm_fp8.ptr, static_cast<float*>(d_lm_scales.ptr)),
               0);
     EXPECT_EQ(loom_cuda_stream_sync(stream), 0);
 
@@ -1875,8 +1766,8 @@ void test_m6_fp8_w8a16_and_broadcast() {
 
     DevBuf d_w, d_fp8(static_cast<size_t>(N) * K), d_sc(static_cast<size_t>(N) * 4), d_dq(static_cast<size_t>(N) * K * 2);
     d_w.upload(w_bf16);
-    EXPECT_EQ(loom_cuda_quantize_bf16_to_fp8_rowwise(stream, d_w.ptr, N, K, d_fp8.ptr, static_cast<float*>(d_sc.ptr)), 0);
-    EXPECT_EQ(loom_cuda_dequant_fp8_rowwise_to_bf16(stream, d_fp8.ptr, static_cast<const float*>(d_sc.ptr), N, K, d_dq.ptr), 0);
+    EXPECT_EQ(loom_dev_get_ext_hy4()->quantize_bf16_to_fp8_rowwise(stream, d_w.ptr, N, K, d_fp8.ptr, static_cast<float*>(d_sc.ptr)), 0);
+    EXPECT_EQ(loom_dev_get_ext_hy4()->dequant_fp8_rowwise_to_bf16(stream, d_fp8.ptr, static_cast<const float*>(d_sc.ptr), N, K, d_dq.ptr), 0);
     EXPECT_EQ(loom_cuda_stream_sync(stream), 0);
 
     std::vector<uint8_t> got_fp8(static_cast<size_t>(N) * K);
@@ -1927,7 +1818,7 @@ void test_m6_fp8_w8a16_and_broadcast() {
     d_a.upload(a_bf16);
     d_w.upload(w_bf16);
     d_bias.upload(bias_bf16);
-    EXPECT_EQ(loom_cuda_quantize_bf16_to_fp8_rowwise(stream, d_w.ptr, N, K, d_fp8.ptr, static_cast<float*>(d_sc.ptr)), 0);
+    EXPECT_EQ(loom_dev_get_ext_hy4()->quantize_bf16_to_fp8_rowwise(stream, d_w.ptr, N, K, d_fp8.ptr, static_cast<float*>(d_sc.ptr)), 0);
     EXPECT_EQ(loom_cuda_stream_sync(stream), 0);
 
     /* FP64 reference against BOTH original BF16 weights AND exact dequantized FP8*scale weights */
@@ -1955,17 +1846,13 @@ void test_m6_fp8_w8a16_and_broadcast() {
 
     /* (i) BF16 output: plain alpha=1, beta=0, bias=NULL */
     DevBuf d_out1(N * 2), d_out6(M_DEC * N * 2), d_out32_sc(M_BIG * N * 2), d_out32_fb(M_BIG * N * 2);
-    EXPECT_EQ(loom_cuda_gemm_fp8_w8a16_bf16(stream, d_a.ptr, d_fp8.ptr, static_cast<const float*>(d_sc.ptr),
-                                            nullptr, 1, N, K, 1.0f, 0.0f, d_out1.ptr, nullptr),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->gemm_fp8_w8a16_bf16(stream, d_a.ptr, d_fp8.ptr, static_cast<const float*>(d_sc.ptr), nullptr, 1, N, K, 1.0f, 0.0f, d_out1.ptr, nullptr),
               0);
-    EXPECT_EQ(loom_cuda_gemm_fp8_w8a16_bf16(stream, d_a.ptr, d_fp8.ptr, static_cast<const float*>(d_sc.ptr),
-                                            nullptr, M_DEC, N, K, 1.0f, 0.0f, d_out6.ptr, nullptr),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->gemm_fp8_w8a16_bf16(stream, d_a.ptr, d_fp8.ptr, static_cast<const float*>(d_sc.ptr), nullptr, M_DEC, N, K, 1.0f, 0.0f, d_out6.ptr, nullptr),
               0);
-    EXPECT_EQ(loom_cuda_gemm_fp8_w8a16_bf16(stream, d_a.ptr, d_fp8.ptr, static_cast<const float*>(d_sc.ptr),
-                                            nullptr, M_BIG, N, K, 1.0f, 0.0f, d_out32_sc.ptr, d_scratch.ptr),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->gemm_fp8_w8a16_bf16(stream, d_a.ptr, d_fp8.ptr, static_cast<const float*>(d_sc.ptr), nullptr, M_BIG, N, K, 1.0f, 0.0f, d_out32_sc.ptr, d_scratch.ptr),
               0);
-    EXPECT_EQ(loom_cuda_gemm_fp8_w8a16_bf16(stream, d_a.ptr, d_fp8.ptr, static_cast<const float*>(d_sc.ptr),
-                                            nullptr, M_BIG, N, K, 1.0f, 0.0f, d_out32_fb.ptr, nullptr),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->gemm_fp8_w8a16_bf16(stream, d_a.ptr, d_fp8.ptr, static_cast<const float*>(d_sc.ptr), nullptr, M_BIG, N, K, 1.0f, 0.0f, d_out32_fb.ptr, nullptr),
               0);
     EXPECT_EQ(loom_cuda_stream_sync(stream), 0);
 
@@ -2008,17 +1895,13 @@ void test_m6_fp8_w8a16_and_broadcast() {
     d_bb6.upload(std::vector<uint16_t>(d0_bf16.begin(), d0_bf16.begin() + M_DEC * N));
     d_bb32_sc.upload(d0_bf16);
     d_bb32_fb.upload(d0_bf16);
-    EXPECT_EQ(loom_cuda_gemm_fp8_w8a16_bf16(stream, d_a.ptr, d_fp8.ptr, static_cast<const float*>(d_sc.ptr),
-                                            d_bias.ptr, 1, N, K, alpha, beta, d_bb1.ptr, nullptr),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->gemm_fp8_w8a16_bf16(stream, d_a.ptr, d_fp8.ptr, static_cast<const float*>(d_sc.ptr), d_bias.ptr, 1, N, K, alpha, beta, d_bb1.ptr, nullptr),
               0);
-    EXPECT_EQ(loom_cuda_gemm_fp8_w8a16_bf16(stream, d_a.ptr, d_fp8.ptr, static_cast<const float*>(d_sc.ptr),
-                                            d_bias.ptr, M_DEC, N, K, alpha, beta, d_bb6.ptr, nullptr),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->gemm_fp8_w8a16_bf16(stream, d_a.ptr, d_fp8.ptr, static_cast<const float*>(d_sc.ptr), d_bias.ptr, M_DEC, N, K, alpha, beta, d_bb6.ptr, nullptr),
               0);
-    EXPECT_EQ(loom_cuda_gemm_fp8_w8a16_bf16(stream, d_a.ptr, d_fp8.ptr, static_cast<const float*>(d_sc.ptr),
-                                            d_bias.ptr, M_BIG, N, K, alpha, beta, d_bb32_sc.ptr, d_scratch.ptr),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->gemm_fp8_w8a16_bf16(stream, d_a.ptr, d_fp8.ptr, static_cast<const float*>(d_sc.ptr), d_bias.ptr, M_BIG, N, K, alpha, beta, d_bb32_sc.ptr, d_scratch.ptr),
               0);
-    EXPECT_EQ(loom_cuda_gemm_fp8_w8a16_bf16(stream, d_a.ptr, d_fp8.ptr, static_cast<const float*>(d_sc.ptr),
-                                            d_bias.ptr, M_BIG, N, K, alpha, beta, d_bb32_fb.ptr, nullptr),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->gemm_fp8_w8a16_bf16(stream, d_a.ptr, d_fp8.ptr, static_cast<const float*>(d_sc.ptr), d_bias.ptr, M_BIG, N, K, alpha, beta, d_bb32_fb.ptr, nullptr),
               0);
     EXPECT_EQ(loom_cuda_stream_sync(stream), 0);
 
@@ -2046,17 +1929,13 @@ void test_m6_fp8_w8a16_and_broadcast() {
     d_f6.upload(std::vector<float>(d0_f32.begin(), d0_f32.begin() + M_DEC * N));
     d_f32_sc.upload(d0_f32);
     d_f32_fb.upload(d0_f32);
-    EXPECT_EQ(loom_cuda_gemm_fp8_w8a16_f32out(stream, d_a.ptr, d_fp8.ptr, static_cast<const float*>(d_sc.ptr),
-                                              1, N, K, alpha, beta, static_cast<float*>(d_f1.ptr), nullptr),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->gemm_fp8_w8a16_f32out(stream, d_a.ptr, d_fp8.ptr, static_cast<const float*>(d_sc.ptr), 1, N, K, alpha, beta, static_cast<float*>(d_f1.ptr), nullptr),
               0);
-    EXPECT_EQ(loom_cuda_gemm_fp8_w8a16_f32out(stream, d_a.ptr, d_fp8.ptr, static_cast<const float*>(d_sc.ptr),
-                                              M_DEC, N, K, alpha, beta, static_cast<float*>(d_f6.ptr), nullptr),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->gemm_fp8_w8a16_f32out(stream, d_a.ptr, d_fp8.ptr, static_cast<const float*>(d_sc.ptr), M_DEC, N, K, alpha, beta, static_cast<float*>(d_f6.ptr), nullptr),
               0);
-    EXPECT_EQ(loom_cuda_gemm_fp8_w8a16_f32out(stream, d_a.ptr, d_fp8.ptr, static_cast<const float*>(d_sc.ptr),
-                                              M_BIG, N, K, alpha, beta, static_cast<float*>(d_f32_sc.ptr), d_scratch.ptr),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->gemm_fp8_w8a16_f32out(stream, d_a.ptr, d_fp8.ptr, static_cast<const float*>(d_sc.ptr), M_BIG, N, K, alpha, beta, static_cast<float*>(d_f32_sc.ptr), d_scratch.ptr),
               0);
-    EXPECT_EQ(loom_cuda_gemm_fp8_w8a16_f32out(stream, d_a.ptr, d_fp8.ptr, static_cast<const float*>(d_sc.ptr),
-                                              M_BIG, N, K, alpha, beta, static_cast<float*>(d_f32_fb.ptr), nullptr),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->gemm_fp8_w8a16_f32out(stream, d_a.ptr, d_fp8.ptr, static_cast<const float*>(d_sc.ptr), M_BIG, N, K, alpha, beta, static_cast<float*>(d_f32_fb.ptr), nullptr),
               0);
     EXPECT_EQ(loom_cuda_stream_sync(stream), 0);
 
@@ -2103,8 +1982,8 @@ void test_m6_fp8_w8a16_and_broadcast() {
     d_a.upload(a_bf16); d_b1_bf16.upload(b1_bf16); d_b2_bf16.upload(b2_bf16); d_bias1.upload(bias1_bf16);
     DevBuf d_b1_fp8(static_cast<size_t>(N1) * K), d_b1_sc(static_cast<size_t>(N1) * 4);
     DevBuf d_b2_fp8(static_cast<size_t>(N2) * K), d_b2_sc(static_cast<size_t>(N2) * 4);
-    EXPECT_EQ(loom_cuda_quantize_bf16_to_fp8_rowwise(stream, d_b1_bf16.ptr, N1, K, d_b1_fp8.ptr, static_cast<float*>(d_b1_sc.ptr)), 0);
-    EXPECT_EQ(loom_cuda_quantize_bf16_to_fp8_rowwise(stream, d_b2_bf16.ptr, N2, K, d_b2_fp8.ptr, static_cast<float*>(d_b2_sc.ptr)), 0);
+    EXPECT_EQ(loom_dev_get_ext_hy4()->quantize_bf16_to_fp8_rowwise(stream, d_b1_bf16.ptr, N1, K, d_b1_fp8.ptr, static_cast<float*>(d_b1_sc.ptr)), 0);
+    EXPECT_EQ(loom_dev_get_ext_hy4()->quantize_bf16_to_fp8_rowwise(stream, d_b2_bf16.ptr, N2, K, d_b2_fp8.ptr, static_cast<float*>(d_b2_sc.ptr)), 0);
 
     DevBuf d_af(static_cast<size_t>(M_MAX) * K), d_au(static_cast<size_t>(M_MAX) * (K / 32));
     DevBuf d_o8(static_cast<size_t>(M_MAX) * N1 * 2), d_o1(static_cast<size_t>(N1) * 2);
@@ -2113,14 +1992,9 @@ void test_m6_fp8_w8a16_and_broadcast() {
     d_o8.upload(d0_bf16);
 
     const float alpha = 1.15f, beta = 0.25f;
-    EXPECT_EQ(loom_cuda_quantize_bf16_to_mxfp8(stream, d_a.ptr, M_MAX, K, d_af.ptr, d_au.ptr), 0);
-    EXPECT_EQ(loom_cuda_gemm_mxfp8_decode_bf16(stream, d_af.ptr, d_au.ptr, d_b1_fp8.ptr,
-                                               static_cast<const float*>(d_b1_sc.ptr), d_bias1.ptr,
-                                               M_MAX, N1, K, alpha, beta, d_o8.ptr), 0);
-    EXPECT_EQ(loom_cuda_gemm_mxfp8_decode_dual_bf16(stream, d_af.ptr, d_au.ptr,
-                                                    d_b1_fp8.ptr, static_cast<const float*>(d_b1_sc.ptr), N1, d_du1_8.ptr,
-                                                    d_b2_fp8.ptr, static_cast<const float*>(d_b2_sc.ptr), N2, d_du2_8.ptr,
-                                                    M_MAX, K), 0);
+    EXPECT_EQ(loom_dev_get_ext_hy4()->quantize_bf16_to_mxfp8(stream, d_a.ptr, M_MAX, K, d_af.ptr, d_au.ptr), 0);
+    EXPECT_EQ(loom_dev_get_ext_hy4()->gemm_mxfp8_decode_bf16(stream, d_af.ptr, d_au.ptr, d_b1_fp8.ptr, static_cast<const float*>(d_b1_sc.ptr), d_bias1.ptr, M_MAX, N1, K, alpha, beta, d_o8.ptr), 0);
+    EXPECT_EQ(loom_dev_get_ext_hy4()->gemm_mxfp8_decode_dual_bf16(stream, d_af.ptr, d_au.ptr, d_b1_fp8.ptr, static_cast<const float*>(d_b1_sc.ptr), N1, d_du1_8.ptr, d_b2_fp8.ptr, static_cast<const float*>(d_b2_sc.ptr), N2, d_du2_8.ptr, M_MAX, K), 0);
     EXPECT_EQ(loom_cuda_stream_sync(stream), 0);
     std::vector<uint16_t> h_o8(static_cast<size_t>(M_MAX) * N1), h_du1_8(static_cast<size_t>(M_MAX) * N1), h_du2_8(static_cast<size_t>(M_MAX) * N2);
     d_o8.download(h_o8); d_du1_8.download(h_du1_8); d_du2_8.download(h_du2_8);
@@ -2130,14 +2004,9 @@ void test_m6_fp8_w8a16_and_broadcast() {
       d_o1.upload(std::vector<uint16_t>(d0_bf16.begin() + static_cast<size_t>(t) * N1,
                                         d0_bf16.begin() + static_cast<size_t>(t + 1) * N1));
       const void* a_row = static_cast<const uint8_t*>(d_a.ptr) + static_cast<size_t>(t) * K * 2;
-      EXPECT_EQ(loom_cuda_quantize_bf16_to_mxfp8(stream, a_row, 1, K, d_af.ptr, d_au.ptr), 0);
-      EXPECT_EQ(loom_cuda_gemm_mxfp8_decode_bf16(stream, d_af.ptr, d_au.ptr, d_b1_fp8.ptr,
-                                                 static_cast<const float*>(d_b1_sc.ptr), d_bias1.ptr,
-                                                 1, N1, K, alpha, beta, d_o1.ptr), 0);
-      EXPECT_EQ(loom_cuda_gemm_mxfp8_decode_dual_bf16(stream, d_af.ptr, d_au.ptr,
-                                                      d_b1_fp8.ptr, static_cast<const float*>(d_b1_sc.ptr), N1, d_du1_1.ptr,
-                                                      d_b2_fp8.ptr, static_cast<const float*>(d_b2_sc.ptr), N2, d_du2_1.ptr,
-                                                      1, K), 0);
+      EXPECT_EQ(loom_dev_get_ext_hy4()->quantize_bf16_to_mxfp8(stream, a_row, 1, K, d_af.ptr, d_au.ptr), 0);
+      EXPECT_EQ(loom_dev_get_ext_hy4()->gemm_mxfp8_decode_bf16(stream, d_af.ptr, d_au.ptr, d_b1_fp8.ptr, static_cast<const float*>(d_b1_sc.ptr), d_bias1.ptr, 1, N1, K, alpha, beta, d_o1.ptr), 0);
+      EXPECT_EQ(loom_dev_get_ext_hy4()->gemm_mxfp8_decode_dual_bf16(stream, d_af.ptr, d_au.ptr, d_b1_fp8.ptr, static_cast<const float*>(d_b1_sc.ptr), N1, d_du1_1.ptr, d_b2_fp8.ptr, static_cast<const float*>(d_b2_sc.ptr), N2, d_du2_1.ptr, 1, K), 0);
       EXPECT_EQ(loom_cuda_stream_sync(stream), 0);
       std::vector<uint16_t> h_o1(N1), h_du1_1(N1), h_du2_1(N2);
       d_o1.download(h_o1); d_du1_1.download(h_du1_1); d_du2_1.download(h_du2_1);
@@ -2169,19 +2038,15 @@ void test_m6_fp8_w8a16_and_broadcast() {
     /* Also verify M17 fused sigmoid_gate_mul_mxfp8 -> gemm_mxfp8_decode (M=1 == M=8 0-ULP!) */
     auto g_bf16 = rand_bf16(static_cast<size_t>(M_MAX) * K, 1719u);
     DevBuf d_g; d_g.upload(g_bf16);
-    EXPECT_EQ(loom_cuda_sigmoid_gate_mul_mxfp8(stream, d_a.ptr, d_g.ptr, M_MAX, K, d_af.ptr, d_au.ptr), 0);
-    EXPECT_EQ(loom_cuda_gemm_mxfp8_decode_bf16(stream, d_af.ptr, d_au.ptr, d_b1_fp8.ptr,
-                                               static_cast<const float*>(d_b1_sc.ptr), nullptr,
-                                               M_MAX, N1, K, 1.0f, 0.0f, d_o8.ptr), 0);
+    EXPECT_EQ(loom_dev_get_ext_hy4()->sigmoid_gate_mul_mxfp8(stream, d_a.ptr, d_g.ptr, M_MAX, K, d_af.ptr, d_au.ptr), 0);
+    EXPECT_EQ(loom_dev_get_ext_hy4()->gemm_mxfp8_decode_bf16(stream, d_af.ptr, d_au.ptr, d_b1_fp8.ptr, static_cast<const float*>(d_b1_sc.ptr), nullptr, M_MAX, N1, K, 1.0f, 0.0f, d_o8.ptr), 0);
     EXPECT_EQ(loom_cuda_stream_sync(stream), 0);
     d_o8.download(h_o8);
     for (int32_t t = 0; t < M_MAX; ++t) {
       const void* a_row = static_cast<const uint8_t*>(d_a.ptr) + static_cast<size_t>(t) * K * 2;
       const void* g_row = static_cast<const uint8_t*>(d_g.ptr) + static_cast<size_t>(t) * K * 2;
-      EXPECT_EQ(loom_cuda_sigmoid_gate_mul_mxfp8(stream, a_row, g_row, 1, K, d_af.ptr, d_au.ptr), 0);
-      EXPECT_EQ(loom_cuda_gemm_mxfp8_decode_bf16(stream, d_af.ptr, d_au.ptr, d_b1_fp8.ptr,
-                                                 static_cast<const float*>(d_b1_sc.ptr), nullptr,
-                                                 1, N1, K, 1.0f, 0.0f, d_o1.ptr), 0);
+      EXPECT_EQ(loom_dev_get_ext_hy4()->sigmoid_gate_mul_mxfp8(stream, a_row, g_row, 1, K, d_af.ptr, d_au.ptr), 0);
+      EXPECT_EQ(loom_dev_get_ext_hy4()->gemm_mxfp8_decode_bf16(stream, d_af.ptr, d_au.ptr, d_b1_fp8.ptr, static_cast<const float*>(d_b1_sc.ptr), nullptr, 1, N1, K, 1.0f, 0.0f, d_o1.ptr), 0);
       EXPECT_EQ(loom_cuda_stream_sync(stream), 0);
       std::vector<uint16_t> h_o1(N1);
       d_o1.download(h_o1);
@@ -2349,8 +2214,7 @@ void test_m6_fp8_w8a16_and_broadcast() {
     d_embed.upload(embed);
     d_lm_bf16.upload(lm_bf16);
     d_th.upload(target_h);
-    EXPECT_EQ(loom_cuda_quantize_bf16_to_fp8_rowwise(stream, d_lm_bf16.ptr, VOCAB, D,
-                                                    d_lm_fp8.ptr, static_cast<float*>(d_lm_sc.ptr)),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->quantize_bf16_to_fp8_rowwise(stream, d_lm_bf16.ptr, VOCAB, D, d_lm_fp8.ptr, static_cast<float*>(d_lm_sc.ptr)),
               0);
 
     std::vector<loom::blocks::HiSparseKvPool> hpools(static_cast<size_t>(NL));
@@ -2443,15 +2307,10 @@ void bench_m5_gpu_kernels() {
     d_base.upload(rand_f32(2 * HC, 13));
     d_rmsw.upload(rand_bf16(D, 14, 0.5f, 1.5f));
     time_op("ihc_pre (T=6, HC=4, D=3072)", 200, [&]() {
-      loom_cuda_ihc_pre(stream, d_res.ptr, static_cast<const float*>(d_fn.ptr),
-                        static_cast<const float*>(d_sc.ptr), static_cast<const float*>(d_base.ptr),
-                        T, HC, D, 2.0f, 1e-6f, 1e-5f, d_red.ptr, static_cast<float*>(d_post.ptr));
+      loom_dev_get_ext_hy4()->ihc_pre(stream, d_res.ptr, static_cast<const float*>(d_fn.ptr), static_cast<const float*>(d_sc.ptr), static_cast<const float*>(d_base.ptr), T, HC, D, 2.0f, 1e-6f, 1e-5f, d_red.ptr, static_cast<float*>(d_post.ptr));
     });
     time_op("ihc_pre_rmsnorm fused (T=6, HC=4, D=3072)", 200, [&]() {
-      loom_cuda_ihc_pre_rmsnorm(stream, d_res.ptr, static_cast<const float*>(d_fn.ptr),
-                                static_cast<const float*>(d_sc.ptr), static_cast<const float*>(d_base.ptr),
-                                d_rmsw.ptr, T, HC, D, 2.0f, 1e-6f, 1e-5f,
-                                nullptr, d_norm.ptr, static_cast<float*>(d_post.ptr));
+      loom_dev_get_ext_hy4()->ihc_pre_rmsnorm(stream, d_res.ptr, static_cast<const float*>(d_fn.ptr), static_cast<const float*>(d_sc.ptr), static_cast<const float*>(d_base.ptr), d_rmsw.ptr, T, HC, D, 2.0f, 1e-6f, 1e-5f, nullptr, d_norm.ptr, static_cast<float*>(d_post.ptr));
     });
   }
 
@@ -2464,10 +2323,7 @@ void bench_m5_gpu_kernels() {
     d_pos.upload(std::vector<int32_t>{100, 101, 102, 103, 104, 105});
     d_pos0.upload(std::vector<int32_t>{100});
     time_op("kv_norm_rope_write_devpos (T=6, 512+64)", 200, [&]() {
-      loom_cuda_kv_norm_rope_write_devpos(stream, d_kva.ptr, d_kvw.ptr,
-                                          static_cast<const int32_t*>(d_pos.ptr),
-                                          static_cast<const int32_t*>(d_pos0.ptr),
-                                          T, KV, ROPE, 1e-5f, 10000000.0f, d_kvc.ptr, d_kpe.ptr);
+      loom_dev_get_ext_hy4()->kv_norm_rope_write_devpos(stream, d_kva.ptr, d_kvw.ptr, static_cast<const int32_t*>(d_pos.ptr), static_cast<const int32_t*>(d_pos0.ptr), T, KV, ROPE, 1e-5f, 10000000.0f, d_kvc.ptr, d_kpe.ptr);
     });
   }
 
@@ -2492,19 +2348,13 @@ void bench_m5_gpu_kernels() {
         char buf[96];
         std::snprintf(buf, sizeof(buf), "mla_absorbed_attn (T=6, H=%d, KV=%d)", h, kv_len);
         time_op(buf, 200, [&]() {
-          loom_cuda_mla_absorbed_attn_bf16(stream, d_qa.ptr, d_qp.ptr, ROPE, h * ROPE,
-                                           d_kvc.ptr, d_kpe.ptr, static_cast<const int32_t*>(d_qpos.ptr),
-                                           static_cast<const float*>(d_sinks.ptr),
-                                           T, kv_len, h, KV_RANK, ROPE, 0, scale, d_out.ptr);
+          loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_attn_bf16, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = d_qa.ptr, .q_pe_bf16 = d_qp.ptr, .q_pe_head_stride = ROPE, .q_pe_token_stride = h * ROPE, .kv_c_cache = d_kvc.ptr, .k_pe_cache = d_kpe.ptr, .q_positions_dev = static_cast<const int32_t*>(d_qpos.ptr), .sinks_f32 = static_cast<const float*>(d_sinks.ptr), .num_q_tokens = T, .kv_len = kv_len, .num_heads = h, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .sliding_window = 0, .attn_scale = scale, .out_latent_bf16 = d_out.ptr});
         });
       }
       char dbuf[96];
       std::snprintf(dbuf, sizeof(dbuf), "mla_dfly_attn (Q=6, H=32, KV=%d)", kv_len);
       time_op(dbuf, 200, [&]() {
-        loom_cuda_mla_absorbed_dfly_attn_bf16(stream, d_qa.ptr, d_qp.ptr, ROPE, 32 * ROPE,
-                                              d_kvc.ptr, d_kpe.ptr, nullptr, kv_len, KV_MAX,
-                                              d_dkvc.ptr, d_dkpe.ptr, static_cast<const float*>(d_sinks.ptr),
-                                              T, 32, KV_RANK, ROPE, true, scale, d_out.ptr);
+        loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_dfly_attn_bf16, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = d_qa.ptr, .q_pe_bf16 = d_qp.ptr, .q_pe_head_stride = ROPE, .q_pe_token_stride = 32 * ROPE, .kv_c_cache = d_kvc.ptr, .k_pe_cache = d_kpe.ptr, .draft_kv_c = d_dkvc.ptr, .draft_k_pe = d_dkpe.ptr, .slots_dev = nullptr, .sinks_f32 = static_cast<const float*>(d_sinks.ptr), .num_q_tokens = T, .kv_len = kv_len, .capacity = KV_MAX, .num_heads = 32, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .attn_scale = scale, .causal_draft = true, .out_latent_bf16 = d_out.ptr});
       });
     }
 
@@ -2513,10 +2363,7 @@ void bench_m5_gpu_kernels() {
     DevBuf d_slots;
     d_slots.upload(slots);
     time_op("mla_sparse_attn (T=6, H=32, K=2048)", 100, [&]() {
-      loom_cuda_mla_absorbed_sparse_attn_bf16(stream, d_qa.ptr, d_qp.ptr, ROPE, 32 * ROPE,
-                                              d_kvc.ptr, d_kpe.ptr, static_cast<const int32_t*>(d_slots.ptr), 2048,
-                                              static_cast<const float*>(d_sinks.ptr),
-                                              T, 2048, KV_MAX, 32, KV_RANK, ROPE, scale, d_out.ptr);
+      loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_sparse_attn_bf16, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = d_qa.ptr, .q_pe_bf16 = d_qp.ptr, .q_pe_head_stride = ROPE, .q_pe_token_stride = 32 * ROPE, .kv_c_cache = d_kvc.ptr, .k_pe_cache = d_kpe.ptr, .slots_dev = static_cast<const int32_t*>(d_slots.ptr), .sinks_f32 = static_cast<const float*>(d_sinks.ptr), .num_q_tokens = T, .kv_len = 2048, .capacity = KV_MAX, .slots_row_stride = 2048, .num_heads = 32, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .attn_scale = scale, .out_latent_bf16 = d_out.ptr});
     });
   }
 
@@ -2527,10 +2374,7 @@ void bench_m5_gpu_kernels() {
     d_log.upload(rand_f32(T * E, 41));
     d_bias.upload(rand_f32(E, 42));
     time_op("moe_router_sigmoid_topk (T=6, E=512, K=16)", 300, [&]() {
-      loom_cuda_moe_router_sigmoid_topk(stream, static_cast<const float*>(d_log.ptr),
-                                        static_cast<const float*>(d_bias.ptr),
-                                        T, E, K, true, 3.998f,
-                                        static_cast<int32_t*>(d_ids.ptr), static_cast<float*>(d_w.ptr));
+      loom_dev_get_ext_hy4()->moe_router_sigmoid_topk(stream, static_cast<const float*>(d_log.ptr), static_cast<const float*>(d_bias.ptr), T, E, K, true, 3.998f, static_cast<int32_t*>(d_ids.ptr), static_cast<float*>(d_w.ptr));
     });
   }
 
@@ -2584,12 +2428,7 @@ void bench_m5_gpu_kernels() {
       EXPECT_EQ(loom_cuda_memset(stream, d_a.ptr, 0x3C, d_a.bytes), 0);
       EXPECT_EQ(loom_cuda_memset(stream, d_w_bf16.ptr, 0x3C, d_w_bf16.bytes), 0);
       for (int32_t r = 0; r < ring; ++r) {
-        EXPECT_EQ(loom_cuda_quantize_bf16_to_fp8_rowwise(
-                      stream,
-                      static_cast<const uint8_t*>(d_w_bf16.ptr) + static_cast<size_t>(r) * w_elems * 2,
-                      N, K,
-                      static_cast<uint8_t*>(d_w_fp8.ptr) + static_cast<size_t>(r) * w_elems,
-                      static_cast<float*>(d_sc.ptr)),
+        EXPECT_EQ(loom_dev_get_ext_hy4()->quantize_bf16_to_fp8_rowwise(stream, static_cast<const uint8_t*>(d_w_bf16.ptr) + static_cast<size_t>(r) * w_elems * 2, N, K, static_cast<uint8_t*>(d_w_fp8.ptr) + static_cast<size_t>(r) * w_elems, static_cast<float*>(d_sc.ptr)),
                   0);
       }
       EXPECT_EQ(loom_cuda_stream_sync(stream), 0);
@@ -2630,11 +2469,9 @@ void bench_m5_gpu_kernels() {
         const double us_fp8 = time_ring([&](int32_t r) {
           const void* wp = static_cast<const uint8_t*>(d_w_fp8.ptr) + static_cast<size_t>(r) * w_elems;
           if (is_lm) {
-            loom_cuda_gemm_fp8_w8a16_f32out(stream, d_a.ptr, wp, static_cast<const float*>(d_sc.ptr),
-                                            M, N, K, 1.0f, 0.0f, static_cast<float*>(d_out.ptr), nullptr);
+            loom_dev_get_ext_hy4()->gemm_fp8_w8a16_f32out(stream, d_a.ptr, wp, static_cast<const float*>(d_sc.ptr), M, N, K, 1.0f, 0.0f, static_cast<float*>(d_out.ptr), nullptr);
           } else {
-            loom_cuda_gemm_fp8_w8a16_bf16(stream, d_a.ptr, wp, static_cast<const float*>(d_sc.ptr),
-                                          nullptr, M, N, K, 1.0f, 0.0f, d_out.ptr, nullptr);
+            loom_dev_get_ext_hy4()->gemm_fp8_w8a16_bf16(stream, d_a.ptr, wp, static_cast<const float*>(d_sc.ptr), nullptr, M, N, K, 1.0f, 0.0f, d_out.ptr, nullptr);
           }
         });
         const double bytes_bf16 = static_cast<double>(w_elems) * 2.0 + static_cast<double>(M) * (K * 2.0 + N * (is_lm ? 4.0 : 2.0));
@@ -2647,8 +2484,7 @@ void bench_m5_gpu_kernels() {
 
       if (N == 18432 && K == 3072) {
         const double us_dq = time_gpu_only(15, [&]() {
-          loom_cuda_dequant_fp8_rowwise_to_bf16(stream, d_w_fp8.ptr, static_cast<const float*>(d_sc.ptr),
-                                                N, K, d_w_bf16.ptr);
+          loom_dev_get_ext_hy4()->dequant_fp8_rowwise_to_bf16(stream, d_w_fp8.ptr, static_cast<const float*>(d_sc.ptr), N, K, d_w_bf16.ptr);
         });
         const double dq_bw = (static_cast<double>(w_elems) * 3.0 + static_cast<double>(N) * 4.0) / (us_dq * 1e3);
         std::printf("  dequant_fp8_to_bf16 (18432x3072): %6.2f us (%7.1f GB/s)\n", us_dq, dq_bw);
@@ -2664,17 +2500,11 @@ void bench_m5_gpu_kernels() {
       EXPECT_EQ(loom_cuda_memset(stream, d_kvb.ptr, 0x3C, d_kvb.bytes), 0);
       EXPECT_EQ(loom_cuda_memset(stream, d_olat.ptr, 0x3C, d_olat.bytes), 0);
       const double us_wuk = time_gpu_only(25, [&]() {
-        loom_cuda_gemm_strided_batched_bf16(
-            stream, d_q.ptr, static_cast<int64_t>(H) * QK, QK,
-            d_kvb.ptr, KV_RANK, static_cast<int64_t>(NOPE + VDIM) * KV_RANK,
-            false, M, KV_RANK, NOPE, H, d_qabs.ptr, static_cast<int64_t>(H) * KV_RANK, KV_RANK);
+        loom_dev_get_ext_hy4()->gemm_strided_batched_bf16(stream, d_q.ptr, static_cast<int64_t>(H) * QK, QK, d_kvb.ptr, KV_RANK, static_cast<int64_t>(NOPE + VDIM) * KV_RANK, false, M, KV_RANK, NOPE, H, d_qabs.ptr, static_cast<int64_t>(H) * KV_RANK, KV_RANK);
       });
       const void* w_uv_ptr = static_cast<const uint8_t*>(d_kvb.ptr) + static_cast<size_t>(NOPE) * KV_RANK * 2;
       const double us_wuv = time_gpu_only(25, [&]() {
-        loom_cuda_gemm_strided_batched_bf16(
-            stream, d_olat.ptr, static_cast<int64_t>(H) * KV_RANK, KV_RANK,
-            w_uv_ptr, KV_RANK, static_cast<int64_t>(NOPE + VDIM) * KV_RANK,
-            true, M, VDIM, KV_RANK, H, d_aout.ptr, static_cast<int64_t>(H) * VDIM, VDIM);
+        loom_dev_get_ext_hy4()->gemm_strided_batched_bf16(stream, d_olat.ptr, static_cast<int64_t>(H) * KV_RANK, KV_RANK, w_uv_ptr, KV_RANK, static_cast<int64_t>(NOPE + VDIM) * KV_RANK, true, M, VDIM, KV_RANK, H, d_aout.ptr, static_cast<int64_t>(H) * VDIM, VDIM);
       });
       std::printf("  strided_batched (H=%2d, M=6) | W_uk (notransb 512x192): %5.2f us | W_uv (transb 256x512): %5.2f us\n",
                   H, us_wuk, us_wuv);
@@ -2719,10 +2549,7 @@ void test_m9_lowbit_kv_and_fp8_tc_mla() {
   /* Reference BF16 KV cache */
   DevBuf d_bf16_kvc(static_cast<size_t>(T_KV) * KV_RANK * 2);
   DevBuf d_bf16_kpe(static_cast<size_t>(T_KV) * ROPE * 2);
-  EXPECT_EQ(loom_cuda_kv_norm_rope_write_devpos(stream, d_kva.ptr, d_kvnw.ptr,
-                                                static_cast<const int32_t*>(d_allpos.ptr), nullptr,
-                                                T_KV, KV_RANK, ROPE, kEps, kTheta,
-                                                d_bf16_kvc.ptr, d_bf16_kpe.ptr),
+  EXPECT_EQ(loom_dev_get_ext_hy4()->kv_norm_rope_write_devpos(stream, d_kva.ptr, d_kvnw.ptr, static_cast<const int32_t*>(d_allpos.ptr), nullptr, T_KV, KV_RANK, ROPE, kEps, kTheta, d_bf16_kvc.ptr, d_bf16_kpe.ptr),
             0);
 
   /* 12a. OCP MXFP8 SWA Ring Buffer (ring_cap=1024, sliding_window=1024, H=32) + FP8-TC Attention */
@@ -2731,20 +2558,12 @@ void test_m9_lowbit_kv_and_fp8_tc_mla() {
     const float scale = 1.0f / std::sqrt(static_cast<float>(192 + ROPE));
     DevBuf d_mxfp8(static_cast<size_t>(RING) * LOOM_SWA_MXFP8_ROW_BYTES);
     /* Write in 2 chunks (0..1023, then 1024..1279 wrapping into 0..255!) */
-    EXPECT_EQ(loom_cuda_kv_norm_rope_write_mxfp8_devpos(stream, d_kva.ptr, d_kvnw.ptr,
-                                                        static_cast<const int32_t*>(d_allpos.ptr), nullptr,
-                                                        1024, KV_RANK, ROPE, RING, kEps, kTheta, d_mxfp8.ptr),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->kv_norm_rope_write_mxfp8_devpos(stream, d_kva.ptr, d_kvnw.ptr, static_cast<const int32_t*>(d_allpos.ptr), nullptr, 1024, KV_RANK, ROPE, RING, kEps, kTheta, d_mxfp8.ptr),
               0);
     std::vector<int32_t> pos0_v = {1024};
     DevBuf d_pos0;
     d_pos0.upload(pos0_v);
-    EXPECT_EQ(loom_cuda_kv_norm_rope_write_mxfp8_devpos(
-                  stream,
-                  static_cast<const uint8_t*>(d_kva.ptr) + static_cast<size_t>(1024) * (KV_RANK + ROPE) * 2,
-                  d_kvnw.ptr,
-                  static_cast<const int32_t*>(d_allpos.ptr) + 1024,
-                  static_cast<const int32_t*>(d_pos0.ptr),
-                  T_KV - 1024, KV_RANK, ROPE, RING, kEps, kTheta, d_mxfp8.ptr),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->kv_norm_rope_write_mxfp8_devpos(stream, static_cast<const uint8_t*>(d_kva.ptr) + static_cast<size_t>(1024) * (KV_RANK + ROPE) * 2, d_kvnw.ptr, static_cast<const int32_t*>(d_allpos.ptr) + 1024, static_cast<const int32_t*>(d_pos0.ptr), T_KV - 1024, KV_RANK, ROPE, RING, kEps, kTheta, d_mxfp8.ptr),
               0);
 
     auto q_abs = rand_bf16(static_cast<size_t>(T_Q) * H * KV_RANK, 9110, -0.35f, 0.35f);
@@ -2762,26 +2581,12 @@ void test_m9_lowbit_kv_and_fp8_tc_mla() {
     DevBuf d_got(static_cast<size_t>(T_Q) * H * KV_RANK * 2);
     DevBuf d_got1(static_cast<size_t>(H) * KV_RANK * 2);
 
-    EXPECT_EQ(loom_cuda_mla_absorbed_attn_bf16(stream, d_qa.ptr, d_qp.ptr, ROPE, H * ROPE,
-                                               d_bf16_kvc.ptr, d_bf16_kpe.ptr,
-                                               static_cast<const int32_t*>(d_qpos.ptr),
-                                               static_cast<const float*>(d_sinks.ptr),
-                                               T_Q, T_KV, H, KV_RANK, ROPE, RING, scale, d_ref.ptr),
+    EXPECT_EQ(loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_attn_bf16, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = d_qa.ptr, .q_pe_bf16 = d_qp.ptr, .q_pe_head_stride = ROPE, .q_pe_token_stride = H * ROPE, .kv_c_cache = d_bf16_kvc.ptr, .k_pe_cache = d_bf16_kpe.ptr, .q_positions_dev = static_cast<const int32_t*>(d_qpos.ptr), .sinks_f32 = static_cast<const float*>(d_sinks.ptr), .num_q_tokens = T_Q, .kv_len = T_KV, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .sliding_window = RING, .attn_scale = scale, .out_latent_bf16 = d_ref.ptr}),
               0);
-    EXPECT_EQ(loom_cuda_mla_absorbed_attn_mxfp8_devlen(stream, d_qa.ptr, d_qp.ptr, ROPE, H * ROPE,
-                                                       d_mxfp8.ptr, static_cast<const int32_t*>(d_qpos.ptr),
-                                                       static_cast<const float*>(d_sinks.ptr),
-                                                       T_Q, nullptr, T_KV, RING, H, KV_RANK, ROPE, RING,
-                                                       scale, d_got.ptr),
+    EXPECT_EQ(loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_attn_mxfp8_devlen, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = d_qa.ptr, .q_pe_bf16 = d_qp.ptr, .q_pe_head_stride = ROPE, .q_pe_token_stride = H * ROPE, .kv_c_cache = d_mxfp8.ptr, .q_positions_dev = static_cast<const int32_t*>(d_qpos.ptr), .kv_len_dev = nullptr, .sinks_f32 = static_cast<const float*>(d_sinks.ptr), .num_q_tokens = T_Q, .kv_len = T_KV, .capacity = RING, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .sliding_window = RING, .attn_scale = scale, .out_latent_bf16 = d_got.ptr}),
               0);
     /* Bit-invariance check: T=1 at row 3 vs T=6 row 3! */
-    EXPECT_EQ(loom_cuda_mla_absorbed_attn_mxfp8_devlen(
-                  stream,
-                  static_cast<const uint8_t*>(d_qa.ptr) + static_cast<size_t>(3) * H * KV_RANK * 2,
-                  static_cast<const uint8_t*>(d_qp.ptr) + static_cast<size_t>(3) * H * ROPE * 2,
-                  ROPE, H * ROPE, d_mxfp8.ptr, static_cast<const int32_t*>(d_qpos.ptr) + 3,
-                  static_cast<const float*>(d_sinks.ptr), 1, nullptr, T_KV, RING, H, KV_RANK, ROPE, RING,
-                  scale, d_got1.ptr),
+    EXPECT_EQ(loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_attn_mxfp8_devlen, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = static_cast<const uint8_t*>(d_qa.ptr) + static_cast<size_t>(3) * H * KV_RANK * 2, .q_pe_bf16 = static_cast<const uint8_t*>(d_qp.ptr) + static_cast<size_t>(3) * H * ROPE * 2, .q_pe_head_stride = ROPE, .q_pe_token_stride = H * ROPE, .kv_c_cache = d_mxfp8.ptr, .q_positions_dev = static_cast<const int32_t*>(d_qpos.ptr) + 3, .kv_len_dev = nullptr, .sinks_f32 = static_cast<const float*>(d_sinks.ptr), .num_q_tokens = 1, .kv_len = T_KV, .capacity = RING, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .sliding_window = RING, .attn_scale = scale, .out_latent_bf16 = d_got1.ptr}),
               0);
     EXPECT_EQ(loom_cuda_stream_sync(stream), 0);
 
@@ -2816,18 +2621,10 @@ void test_m9_lowbit_kv_and_fp8_tc_mla() {
       return static_cast<double>(loom::pal::monotonic_ns() - t0) / (1e3 * iters);
     };
     const double us_bf16 = bench_us(50, [&]() {
-      loom_cuda_mla_absorbed_attn_bf16(stream, d_qa.ptr, d_qp.ptr, ROPE, H * ROPE,
-                                       d_bf16_kvc.ptr, d_bf16_kpe.ptr,
-                                       static_cast<const int32_t*>(d_qpos.ptr),
-                                       static_cast<const float*>(d_sinks.ptr),
-                                       T_Q, T_KV, H, KV_RANK, ROPE, RING, scale, d_ref.ptr);
+      loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_attn_bf16, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = d_qa.ptr, .q_pe_bf16 = d_qp.ptr, .q_pe_head_stride = ROPE, .q_pe_token_stride = H * ROPE, .kv_c_cache = d_bf16_kvc.ptr, .k_pe_cache = d_bf16_kpe.ptr, .q_positions_dev = static_cast<const int32_t*>(d_qpos.ptr), .sinks_f32 = static_cast<const float*>(d_sinks.ptr), .num_q_tokens = T_Q, .kv_len = T_KV, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .sliding_window = RING, .attn_scale = scale, .out_latent_bf16 = d_ref.ptr});
     });
     const double us_mxfp8 = bench_us(50, [&]() {
-      loom_cuda_mla_absorbed_attn_mxfp8_devlen(stream, d_qa.ptr, d_qp.ptr, ROPE, H * ROPE,
-                                               d_mxfp8.ptr, static_cast<const int32_t*>(d_qpos.ptr),
-                                               static_cast<const float*>(d_sinks.ptr),
-                                               T_Q, nullptr, T_KV, RING, H, KV_RANK, ROPE, RING,
-                                               scale, d_got.ptr);
+      loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_attn_mxfp8_devlen, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = d_qa.ptr, .q_pe_bf16 = d_qp.ptr, .q_pe_head_stride = ROPE, .q_pe_token_stride = H * ROPE, .kv_c_cache = d_mxfp8.ptr, .q_positions_dev = static_cast<const int32_t*>(d_qpos.ptr), .kv_len_dev = nullptr, .sinks_f32 = static_cast<const float*>(d_sinks.ptr), .num_q_tokens = T_Q, .kv_len = T_KV, .capacity = RING, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .sliding_window = RING, .attn_scale = scale, .out_latent_bf16 = d_got.ptr});
     });
     std::printf("  [Bench SWA T=6 H=32 KV=1024] BF16=%.2f us vs MXFP8+FP8-TC=%.2f us (%.2fx)\n",
                 us_bf16, us_mxfp8, us_bf16 / us_mxfp8);
@@ -2842,18 +2639,10 @@ void test_m9_lowbit_kv_and_fp8_tc_mla() {
         d_gotpf(static_cast<size_t>(T_PF) * H * KV_RANK * 2);
     d_qapf.upload(qa_pf); d_qppf.upload(qp_pf); d_pospf.upload(pos_pf);
     const double us_bf16_pf = bench_us(30, [&]() {
-      loom_cuda_mla_absorbed_attn_bf16(stream, d_qapf.ptr, d_qppf.ptr, ROPE, H * ROPE,
-                                       d_bf16_kvc.ptr, d_bf16_kpe.ptr,
-                                       static_cast<const int32_t*>(d_pospf.ptr),
-                                       static_cast<const float*>(d_sinks.ptr),
-                                       T_PF, T_KV, H, KV_RANK, ROPE, RING, scale, d_refpf.ptr);
+      loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_attn_bf16, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = d_qapf.ptr, .q_pe_bf16 = d_qppf.ptr, .q_pe_head_stride = ROPE, .q_pe_token_stride = H * ROPE, .kv_c_cache = d_bf16_kvc.ptr, .k_pe_cache = d_bf16_kpe.ptr, .q_positions_dev = static_cast<const int32_t*>(d_pospf.ptr), .sinks_f32 = static_cast<const float*>(d_sinks.ptr), .num_q_tokens = T_PF, .kv_len = T_KV, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .sliding_window = RING, .attn_scale = scale, .out_latent_bf16 = d_refpf.ptr});
     });
     const double us_mxfp8_pf = bench_us(30, [&]() {
-      loom_cuda_mla_absorbed_attn_mxfp8_devlen(stream, d_qapf.ptr, d_qppf.ptr, ROPE, H * ROPE,
-                                               d_mxfp8.ptr, static_cast<const int32_t*>(d_pospf.ptr),
-                                               static_cast<const float*>(d_sinks.ptr),
-                                               T_PF, nullptr, T_KV, RING, H, KV_RANK, ROPE, RING,
-                                               scale, d_gotpf.ptr);
+      loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_attn_mxfp8_devlen, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = d_qapf.ptr, .q_pe_bf16 = d_qppf.ptr, .q_pe_head_stride = ROPE, .q_pe_token_stride = H * ROPE, .kv_c_cache = d_mxfp8.ptr, .q_positions_dev = static_cast<const int32_t*>(d_pospf.ptr), .kv_len_dev = nullptr, .sinks_f32 = static_cast<const float*>(d_sinks.ptr), .num_q_tokens = T_PF, .kv_len = T_KV, .capacity = RING, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .sliding_window = RING, .attn_scale = scale, .out_latent_bf16 = d_gotpf.ptr});
     });
     std::printf("  [Bench SWA T=128 H=32 KV=1024] BF16=%.2f us vs MXFP8+FP8-TC=%.2f us (%.2fx)\n",
                 us_bf16_pf, us_mxfp8_pf, us_bf16_pf / us_mxfp8_pf);
@@ -2865,9 +2654,7 @@ void test_m9_lowbit_kv_and_fp8_tc_mla() {
     constexpr int32_t T_DSA = 512;
     const float scale = 1.0f / std::sqrt(static_cast<float>(192 + ROPE));
     DevBuf d_mxfp8(static_cast<size_t>(T_DSA) * LOOM_DSA_MXFP8_ROW_BYTES);
-    EXPECT_EQ(loom_cuda_kv_norm_rope_write_mxfp8_devpos(stream, d_kva.ptr, d_kvnw.ptr,
-                                                        static_cast<const int32_t*>(d_allpos.ptr), nullptr,
-                                                        T_DSA, KV_RANK, ROPE, /*ring_cap=*/0, kEps, kTheta, d_mxfp8.ptr),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->kv_norm_rope_write_mxfp8_devpos(stream, d_kva.ptr, d_kvnw.ptr, static_cast<const int32_t*>(d_allpos.ptr), nullptr, T_DSA, KV_RANK, ROPE, /*ring_cap=*/0, kEps, kTheta, d_mxfp8.ptr),
               0);
 
     auto q_abs = rand_bf16(static_cast<size_t>(T_Q) * H * KV_RANK, 9120, -0.35f, 0.35f);
@@ -2883,17 +2670,9 @@ void test_m9_lowbit_kv_and_fp8_tc_mla() {
 
     DevBuf d_ref(static_cast<size_t>(T_Q) * H * KV_RANK * 2);
     DevBuf d_got(static_cast<size_t>(T_Q) * H * KV_RANK * 2);
-    EXPECT_EQ(loom_cuda_mla_absorbed_attn_bf16(stream, d_qa.ptr, d_qp.ptr, ROPE, H * ROPE,
-                                               d_bf16_kvc.ptr, d_bf16_kpe.ptr,
-                                               static_cast<const int32_t*>(d_qpos.ptr),
-                                               static_cast<const float*>(d_sinks.ptr),
-                                               T_Q, T_DSA, H, KV_RANK, ROPE, 0, scale, d_ref.ptr),
+    EXPECT_EQ(loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_attn_bf16, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = d_qa.ptr, .q_pe_bf16 = d_qp.ptr, .q_pe_head_stride = ROPE, .q_pe_token_stride = H * ROPE, .kv_c_cache = d_bf16_kvc.ptr, .k_pe_cache = d_bf16_kpe.ptr, .q_positions_dev = static_cast<const int32_t*>(d_qpos.ptr), .sinks_f32 = static_cast<const float*>(d_sinks.ptr), .num_q_tokens = T_Q, .kv_len = T_DSA, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .sliding_window = 0, .attn_scale = scale, .out_latent_bf16 = d_ref.ptr}),
               0);
-    EXPECT_EQ(loom_cuda_mla_absorbed_attn_mxfp8_devlen(stream, d_qa.ptr, d_qp.ptr, ROPE, H * ROPE,
-                                                       d_mxfp8.ptr, static_cast<const int32_t*>(d_qpos.ptr),
-                                                       static_cast<const float*>(d_sinks.ptr),
-                                                       T_Q, nullptr, T_DSA, /*ring_cap=*/0, H, KV_RANK, ROPE, 0,
-                                                       scale, d_got.ptr),
+    EXPECT_EQ(loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_attn_mxfp8_devlen, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = d_qa.ptr, .q_pe_bf16 = d_qp.ptr, .q_pe_head_stride = ROPE, .q_pe_token_stride = H * ROPE, .kv_c_cache = d_mxfp8.ptr, .q_positions_dev = static_cast<const int32_t*>(d_qpos.ptr), .kv_len_dev = nullptr, .sinks_f32 = static_cast<const float*>(d_sinks.ptr), .num_q_tokens = T_Q, .kv_len = T_DSA, .capacity = /*ring_cap=*/0, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .sliding_window = 0, .attn_scale = scale, .out_latent_bf16 = d_got.ptr}),
               0);
 
     /* Sparse MXFP8 scatter + sparse attention check */
@@ -2905,16 +2684,9 @@ void test_m9_lowbit_kv_and_fp8_tc_mla() {
     DevBuf d_sp_slots, d_sp_ref(static_cast<size_t>(T_Q) * H * KV_RANK * 2),
         d_sp_got(static_cast<size_t>(T_Q) * H * KV_RANK * 2);
     d_sp_slots.upload(sp_slots);
-    EXPECT_EQ(loom_cuda_mla_absorbed_sparse_attn_bf16(stream, d_qa.ptr, d_qp.ptr, ROPE, H * ROPE,
-                                                      d_bf16_kvc.ptr, d_bf16_kpe.ptr,
-                                                      static_cast<const int32_t*>(d_sp_slots.ptr), K_SP,
-                                                      static_cast<const float*>(d_sinks.ptr),
-                                                      T_Q, K_SP, T_DSA, H, KV_RANK, ROPE, scale, d_sp_ref.ptr),
+    EXPECT_EQ(loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_sparse_attn_bf16, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = d_qa.ptr, .q_pe_bf16 = d_qp.ptr, .q_pe_head_stride = ROPE, .q_pe_token_stride = H * ROPE, .kv_c_cache = d_bf16_kvc.ptr, .k_pe_cache = d_bf16_kpe.ptr, .slots_dev = static_cast<const int32_t*>(d_sp_slots.ptr), .sinks_f32 = static_cast<const float*>(d_sinks.ptr), .num_q_tokens = T_Q, .kv_len = K_SP, .capacity = T_DSA, .slots_row_stride = K_SP, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .attn_scale = scale, .out_latent_bf16 = d_sp_ref.ptr}),
               0);
-    EXPECT_EQ(loom_cuda_mla_absorbed_sparse_attn_mxfp8(stream, d_qa.ptr, d_qp.ptr, ROPE, H * ROPE,
-                                                       d_mxfp8.ptr, static_cast<const int32_t*>(d_sp_slots.ptr), K_SP,
-                                                       static_cast<const float*>(d_sinks.ptr),
-                                                       T_Q, K_SP, T_DSA, H, KV_RANK, ROPE, scale, d_sp_got.ptr),
+    EXPECT_EQ(loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_sparse_attn_mxfp8, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = d_qa.ptr, .q_pe_bf16 = d_qp.ptr, .q_pe_head_stride = ROPE, .q_pe_token_stride = H * ROPE, .kv_c_cache = d_mxfp8.ptr, .slots_dev = static_cast<const int32_t*>(d_sp_slots.ptr), .sinks_f32 = static_cast<const float*>(d_sinks.ptr), .num_q_tokens = T_Q, .kv_len = K_SP, .capacity = T_DSA, .slots_row_stride = K_SP, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .attn_scale = scale, .out_latent_bf16 = d_sp_got.ptr}),
               0);
     EXPECT_EQ(loom_cuda_stream_sync(stream), 0);
 
@@ -2945,18 +2717,10 @@ void test_m9_lowbit_kv_and_fp8_tc_mla() {
       return static_cast<double>(loom::pal::monotonic_ns() - t0) / (1e3 * iters);
     };
     const double us_dsa_bf16 = bench_us(50, [&]() {
-      loom_cuda_mla_absorbed_attn_bf16(stream, d_qa.ptr, d_qp.ptr, ROPE, H * ROPE,
-                                       d_bf16_kvc.ptr, d_bf16_kpe.ptr,
-                                       static_cast<const int32_t*>(d_qpos.ptr),
-                                       static_cast<const float*>(d_sinks.ptr),
-                                       T_Q, T_DSA, H, KV_RANK, ROPE, 0, scale, d_ref.ptr);
+      loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_attn_bf16, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = d_qa.ptr, .q_pe_bf16 = d_qp.ptr, .q_pe_head_stride = ROPE, .q_pe_token_stride = H * ROPE, .kv_c_cache = d_bf16_kvc.ptr, .k_pe_cache = d_bf16_kpe.ptr, .q_positions_dev = static_cast<const int32_t*>(d_qpos.ptr), .sinks_f32 = static_cast<const float*>(d_sinks.ptr), .num_q_tokens = T_Q, .kv_len = T_DSA, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .sliding_window = 0, .attn_scale = scale, .out_latent_bf16 = d_ref.ptr});
     });
     const double us_dsa_mxfp8 = bench_us(50, [&]() {
-      loom_cuda_mla_absorbed_attn_mxfp8_devlen(stream, d_qa.ptr, d_qp.ptr, ROPE, H * ROPE,
-                                               d_mxfp8.ptr, static_cast<const int32_t*>(d_qpos.ptr),
-                                               static_cast<const float*>(d_sinks.ptr),
-                                               T_Q, nullptr, T_DSA, /*ring_cap=*/0, H, KV_RANK, ROPE, 0,
-                                               scale, d_got.ptr);
+      loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_attn_mxfp8_devlen, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = d_qa.ptr, .q_pe_bf16 = d_qp.ptr, .q_pe_head_stride = ROPE, .q_pe_token_stride = H * ROPE, .kv_c_cache = d_mxfp8.ptr, .q_positions_dev = static_cast<const int32_t*>(d_qpos.ptr), .kv_len_dev = nullptr, .sinks_f32 = static_cast<const float*>(d_sinks.ptr), .num_q_tokens = T_Q, .kv_len = T_DSA, .capacity = /*ring_cap=*/0, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .sliding_window = 0, .attn_scale = scale, .out_latent_bf16 = d_got.ptr});
     });
     std::printf("  [Bench DSA T=6 H=64 KV=512] BF16=%.2f us vs MXFP8+FP8-TC=%.2f us (%.2fx)\n",
                 us_dsa_bf16, us_dsa_mxfp8, us_dsa_bf16 / us_dsa_mxfp8);
@@ -2992,30 +2756,13 @@ void test_m9_lowbit_kv_and_fp8_tc_mla() {
     DevBuf d_tk_bf16(static_cast<size_t>(T_Q) * (BUDGET + 1) * R * 4),
         d_tk_mx(static_cast<size_t>(T_Q) * (BUDGET + 1) * R * 4);
 
-    EXPECT_EQ(loom_cuda_indexer_pool_groups_bf16(stream, d_rtk.ptr, static_cast<const float*>(d_kvw.ptr),
-                                                 static_cast<const float*>(d_kgw.ptr),
-                                                 static_cast<const float*>(d_ape.ptr),
-                                                 d_kn.ptr, static_cast<const int32_t*>(d_gpos.ptr),
-                                                 N_G, R, kEps, kTheta, d_gk_bf16.ptr),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->indexer_pool_groups_bf16(stream, d_rtk.ptr, static_cast<const float*>(d_kvw.ptr), static_cast<const float*>(d_kgw.ptr), static_cast<const float*>(d_ape.ptr), d_kn.ptr, static_cast<const int32_t*>(d_gpos.ptr), N_G, R, kEps, kTheta, d_gk_bf16.ptr),
               0);
-    EXPECT_EQ(loom_cuda_indexer_pool_groups_mxfp4(stream, d_rtk.ptr, static_cast<const float*>(d_kvw.ptr),
-                                                  static_cast<const float*>(d_kgw.ptr),
-                                                  static_cast<const float*>(d_ape.ptr),
-                                                  d_kn.ptr, static_cast<const int32_t*>(d_gpos.ptr),
-                                                  N_G, R, kEps, kTheta, d_gk_fp4.ptr, d_gk_ue.ptr),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->indexer_pool_groups_mxfp4(stream, d_rtk.ptr, static_cast<const float*>(d_kvw.ptr), static_cast<const float*>(d_kgw.ptr), static_cast<const float*>(d_ape.ptr), d_kn.ptr, static_cast<const int32_t*>(d_gpos.ptr), N_G, R, kEps, kTheta, d_gk_fp4.ptr, d_gk_ue.ptr),
               0);
-    EXPECT_EQ(loom_cuda_indexer_score_topk(stream, d_iq.ptr, static_cast<const float*>(d_ihw.ptr),
-                                           d_gk_bf16.ptr, static_cast<const int32_t*>(d_qpos.ptr),
-                                           T_Q, H_IDX, N_G, R, BUDGET,
-                                           static_cast<float*>(d_sc_bf16.ptr),
-                                           static_cast<int32_t*>(d_tk_bf16.ptr)),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->indexer_score_topk(stream, d_iq.ptr, static_cast<const float*>(d_ihw.ptr), d_gk_bf16.ptr, static_cast<const int32_t*>(d_qpos.ptr), T_Q, H_IDX, N_G, R, BUDGET, static_cast<float*>(d_sc_bf16.ptr), static_cast<int32_t*>(d_tk_bf16.ptr)),
               0);
-    EXPECT_EQ(loom_cuda_indexer_score_topk_mxfp4(stream, d_iq.ptr, static_cast<const float*>(d_ihw.ptr),
-                                                 d_gk_fp4.ptr, d_gk_ue.ptr,
-                                                 static_cast<const int32_t*>(d_qpos.ptr),
-                                                 T_Q, H_IDX, N_G, R, BUDGET,
-                                                 static_cast<float*>(d_sc_mx.ptr),
-                                                 static_cast<int32_t*>(d_tk_mx.ptr)),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->indexer_score_topk_mxfp4(stream, d_iq.ptr, static_cast<const float*>(d_ihw.ptr), d_gk_fp4.ptr, d_gk_ue.ptr, static_cast<const int32_t*>(d_qpos.ptr), T_Q, H_IDX, N_G, R, BUDGET, static_cast<float*>(d_sc_mx.ptr), static_cast<int32_t*>(d_tk_mx.ptr)),
               0);
     EXPECT_EQ(loom_cuda_stream_sync(stream), 0);
 
@@ -3061,19 +2808,10 @@ void test_m9_lowbit_kv_and_fp8_tc_mla() {
       return static_cast<double>(loom::pal::monotonic_ns() - t0) / (1e3 * iters);
     };
     const double us_idx_bf16 = bench_us(50, [&]() {
-      loom_cuda_indexer_score_topk(stream, d_iq.ptr, static_cast<const float*>(d_ihw.ptr),
-                                   d_gk_bf16.ptr, static_cast<const int32_t*>(d_qpos.ptr),
-                                   T_Q, H_IDX, N_G, R, BUDGET,
-                                   static_cast<float*>(d_sc_bf16.ptr),
-                                   static_cast<int32_t*>(d_tk_bf16.ptr));
+      loom_dev_get_ext_hy4()->indexer_score_topk(stream, d_iq.ptr, static_cast<const float*>(d_ihw.ptr), d_gk_bf16.ptr, static_cast<const int32_t*>(d_qpos.ptr), T_Q, H_IDX, N_G, R, BUDGET, static_cast<float*>(d_sc_bf16.ptr), static_cast<int32_t*>(d_tk_bf16.ptr));
     });
     const double us_idx_mx = bench_us(50, [&]() {
-      loom_cuda_indexer_score_topk_mxfp4(stream, d_iq.ptr, static_cast<const float*>(d_ihw.ptr),
-                                         d_gk_fp4.ptr, d_gk_ue.ptr,
-                                         static_cast<const int32_t*>(d_qpos.ptr),
-                                         T_Q, H_IDX, N_G, R, BUDGET,
-                                         static_cast<float*>(d_sc_mx.ptr),
-                                         static_cast<int32_t*>(d_tk_mx.ptr));
+      loom_dev_get_ext_hy4()->indexer_score_topk_mxfp4(stream, d_iq.ptr, static_cast<const float*>(d_ihw.ptr), d_gk_fp4.ptr, d_gk_ue.ptr, static_cast<const int32_t*>(d_qpos.ptr), T_Q, H_IDX, N_G, R, BUDGET, static_cast<float*>(d_sc_mx.ptr), static_cast<int32_t*>(d_tk_mx.ptr));
     });
     std::printf("  [Bench Indexer T=6 H=32 G=256] BF16=%.2f us vs MXFP4+FP8-TC=%.2f us (%.2fx)\n",
                 us_idx_bf16, us_idx_mx, us_idx_bf16 / us_idx_mx);
@@ -3150,12 +2888,12 @@ void test_m10_decode_moe_and_kvb_fp8() {
     DevBuf d_a, d_w, d_w_fp8(static_cast<size_t>(H) * N * K), d_w_sc(static_cast<size_t>(H) * N * 4);
     d_a.upload(a);
     d_w.upload(w);
-    EXPECT_EQ(loom_cuda_quantize_bf16_to_fp8_rowwise(stream, d_w.ptr, H * N, K, d_w_fp8.ptr, static_cast<float*>(d_w_sc.ptr)), 0);
+    EXPECT_EQ(loom_dev_get_ext_hy4()->quantize_bf16_to_fp8_rowwise(stream, d_w.ptr, H * N, K, d_w_fp8.ptr, static_cast<float*>(d_w_sc.ptr)), 0);
 
     DevBuf d_ref(static_cast<size_t>(M6) * H * N * 2), d_fp8_m6(static_cast<size_t>(M6) * H * N * 2), d_fp8_m1(static_cast<size_t>(H) * N * 2);
-    EXPECT_EQ(loom_cuda_gemm_strided_batched_bf16(stream, d_a.ptr, H * 256, 256, d_w.ptr, K, N * K, true, M6, N, K, H, d_ref.ptr, H * N, N), 0);
-    EXPECT_EQ(loom_cuda_gemm_strided_batched_fp8_w8a16_bf16(stream, d_a.ptr, H * 256, 256, d_w_fp8.ptr, static_cast<const float*>(d_w_sc.ptr), M6, N, K, H, d_fp8_m6.ptr, H * N, N, nullptr), 0);
-    EXPECT_EQ(loom_cuda_gemm_strided_batched_fp8_w8a16_bf16(stream, d_a.ptr, H * 256, 256, d_w_fp8.ptr, static_cast<const float*>(d_w_sc.ptr), 1, N, K, H, d_fp8_m1.ptr, H * N, N, nullptr), 0);
+    EXPECT_EQ(loom_dev_get_ext_hy4()->gemm_strided_batched_bf16(stream, d_a.ptr, H * 256, 256, d_w.ptr, K, N * K, true, M6, N, K, H, d_ref.ptr, H * N, N), 0);
+    EXPECT_EQ(loom_dev_get_ext_hy4()->gemm_strided_batched_fp8_w8a16_bf16(stream, d_a.ptr, H * 256, 256, d_w_fp8.ptr, static_cast<const float*>(d_w_sc.ptr), M6, N, K, H, d_fp8_m6.ptr, H * N, N, nullptr), 0);
+    EXPECT_EQ(loom_dev_get_ext_hy4()->gemm_strided_batched_fp8_w8a16_bf16(stream, d_a.ptr, H * 256, 256, d_w_fp8.ptr, static_cast<const float*>(d_w_sc.ptr), 1, N, K, H, d_fp8_m1.ptr, H * N, N, nullptr), 0);
     EXPECT_EQ(loom_cuda_stream_sync(stream), 0);
 
     std::vector<uint16_t> ref_h(static_cast<size_t>(M6) * H * N), m6_h(static_cast<size_t>(M6) * H * N), m1_h(static_cast<size_t>(H) * N);
@@ -3200,7 +2938,7 @@ void test_m10_decode_moe_and_kvb_fp8() {
         d_wf.upload(wf);
         out_w.alloc(static_cast<size_t>(rows) * (cols / 2));
         out_sf.alloc(loom_cuda_nvfp4_sf_bytes(rows, cols));
-        EXPECT_EQ(loom_cuda_quantize_bf16_to_nvfp4(stream, d_wf.ptr, rows, cols, 0.5f, out_w.ptr, out_sf.ptr), 0);
+        EXPECT_EQ(loom_dev_get_ext_hy4()->quantize_bf16_to_nvfp4(stream, d_wf.ptr, rows, cols, 0.5f, out_w.ptr, out_sf.ptr), 0);
       };
       make_w(I, L, 1100 + e * 3 + 0, gw[e], gsf[e]);
       make_w(I, L, 1100 + e * 3 + 1, uw[e], usf[e]);
@@ -3226,29 +2964,21 @@ void test_m10_decode_moe_and_kvb_fp8() {
     EXPECT_EQ(loom_cuda_memset(stream, d_acc6.ptr, 0, d_acc6.bytes), 0);
     EXPECT_EQ(loom_cuda_memset(stream, d_acc1.ptr, 0, d_acc1.bytes), 0);
 
-    EXPECT_EQ(loom_cuda_nvfp4_decode_moe_f64(stream, d_x.ptr, descs6.data(), G, r2t6.data(), rw6.data(), tot6,
-                                             L, I, limit, d_xq.ptr, d_xqu.ptr, d_mid.ptr, d_down.ptr,
-                                             static_cast<double*>(d_acc6.ptr)), 0);
-    EXPECT_EQ(loom_cuda_nvfp4_decode_moe_f64(stream, d_x.ptr, descs1.data(), G, r2t1.data(), rw1.data(), G,
-                                             L, I, limit, d_xq.ptr, d_xqu.ptr, d_mid.ptr, d_down.ptr,
-                                             static_cast<double*>(d_acc1.ptr)), 0);
+    EXPECT_EQ(loom::runtime::call_desc(loom_dev_get_ext_hy4()->nvfp4_decode_moe_f64, stream, LoomNvfp4DecodeMoeDesc{.x_lat_bf16 = d_x.ptr, .h_experts = descs6.data(), .num_experts = G, .h_row_to_tok = r2t6.data(), .h_row_weights = rw6.data(), .total_rows = tot6, .hidden_dim = L, .inter_dim = I, .swiglu_limit = limit, .scratch_x_q_bf16 = d_xq.ptr, .scratch_x_q_up_bf16 = d_xqu.ptr, .scratch_mid_bf16 = d_mid.ptr, .scratch_down_bf16 = d_down.ptr, .out_acc_f64 = static_cast<double*>(d_acc6.ptr)}), 0);
+    EXPECT_EQ(loom::runtime::call_desc(loom_dev_get_ext_hy4()->nvfp4_decode_moe_f64, stream, LoomNvfp4DecodeMoeDesc{.x_lat_bf16 = d_x.ptr, .h_experts = descs1.data(), .num_experts = G, .h_row_to_tok = r2t1.data(), .h_row_weights = rw1.data(), .total_rows = G, .hidden_dim = L, .inter_dim = I, .swiglu_limit = limit, .scratch_x_q_bf16 = d_xq.ptr, .scratch_x_q_up_bf16 = d_xqu.ptr, .scratch_mid_bf16 = d_mid.ptr, .scratch_down_bf16 = d_down.ptr, .out_acc_f64 = static_cast<double*>(d_acc1.ptr)}), 0);
 
     /* Compare single-expert native MLP small-M vs CUTLASS SingleGemm! */
     DevBuf d_mlp_out_fast(static_cast<size_t>(T6) * L * 2), d_mlp_out_cut(static_cast<size_t>(T6) * L * 2);
-    EXPECT_EQ(loom_cuda_nvfp4_mlp_small_m(stream, d_x.ptr, T6, L, I,
-                                          gw[0].ptr, gsf[0].ptr, 0.5f, 0.25f,
-                                          uw[0].ptr, usf[0].ptr, 0.5f, 0.25f,
-                                          dw[0].ptr, dsf[0].ptr, 0.5f, 0.25f,
-                                          limit, d_xq.ptr, d_xqu.ptr, d_mid.ptr, d_mlp_out_fast.ptr), 0);
+    EXPECT_EQ(loom::runtime::call_desc(loom_dev_get_ext_hy4()->nvfp4_mlp_small_m, stream, LoomNvfp4MlpSmallMDesc{.x_bf16 = d_x.ptr, .m = T6, .hidden_dim = L, .inter_dim = I, .gate_w = gw[0].ptr, .gate_sf = gsf[0].ptr, .gate_input_scale = 0.5f, .gate_alpha = 0.25f, .up_w = uw[0].ptr, .up_sf = usf[0].ptr, .up_input_scale = 0.5f, .up_alpha = 0.25f, .down_w = dw[0].ptr, .down_sf = dsf[0].ptr, .down_input_scale = 0.5f, .down_alpha = 0.25f, .swiglu_limit = limit, .scratch_x_q_bf16 = d_xq.ptr, .scratch_x_q_up_bf16 = d_xqu.ptr, .scratch_mid_bf16 = d_mid.ptr, .out_bf16 = d_mlp_out_fast.ptr}), 0);
     DevBuf d_q(static_cast<size_t>(T6) * L / 2), d_sf(loom_cuda_nvfp4_sf_bytes(T6, L)),
         d_cg(static_cast<size_t>(T6) * I * 2), d_cu(static_cast<size_t>(T6) * I * 2),
         d_cmid(static_cast<size_t>(T6) * I * 2);
-    EXPECT_EQ(loom_cuda_quantize_bf16_to_nvfp4(stream, d_x.ptr, T6, L, 0.5f, d_q.ptr, d_sf.ptr), 0);
-    EXPECT_EQ(loom_cuda_nvfp4_gemm(stream, d_q.ptr, d_sf.ptr, gw[0].ptr, gsf[0].ptr, T6, I, L, 0.25f, d_cg.ptr), 0);
-    EXPECT_EQ(loom_cuda_nvfp4_gemm(stream, d_q.ptr, d_sf.ptr, uw[0].ptr, usf[0].ptr, T6, I, L, 0.25f, d_cu.ptr), 0);
+    EXPECT_EQ(loom_dev_get_ext_hy4()->quantize_bf16_to_nvfp4(stream, d_x.ptr, T6, L, 0.5f, d_q.ptr, d_sf.ptr), 0);
+    EXPECT_EQ(loom_dev_get_ext_hy4()->nvfp4_gemm(stream, d_q.ptr, d_sf.ptr, gw[0].ptr, gsf[0].ptr, T6, I, L, 0.25f, d_cg.ptr), 0);
+    EXPECT_EQ(loom_dev_get_ext_hy4()->nvfp4_gemm(stream, d_q.ptr, d_sf.ptr, uw[0].ptr, usf[0].ptr, T6, I, L, 0.25f, d_cu.ptr), 0);
     EXPECT_EQ(loom_cuda_swiglu_bf16(stream, d_cg.ptr, d_cu.ptr, static_cast<int64_t>(T6) * I, limit, d_cmid.ptr), 0);
-    EXPECT_EQ(loom_cuda_quantize_bf16_to_nvfp4(stream, d_cmid.ptr, T6, I, 0.5f, d_q.ptr, d_sf.ptr), 0);
-    EXPECT_EQ(loom_cuda_nvfp4_gemm(stream, d_q.ptr, d_sf.ptr, dw[0].ptr, dsf[0].ptr, T6, L, I, 0.25f, d_mlp_out_cut.ptr), 0);
+    EXPECT_EQ(loom_dev_get_ext_hy4()->quantize_bf16_to_nvfp4(stream, d_cmid.ptr, T6, I, 0.5f, d_q.ptr, d_sf.ptr), 0);
+    EXPECT_EQ(loom_dev_get_ext_hy4()->nvfp4_gemm(stream, d_q.ptr, d_sf.ptr, dw[0].ptr, dsf[0].ptr, T6, L, I, 0.25f, d_mlp_out_cut.ptr), 0);
     EXPECT_EQ(loom_cuda_stream_sync(stream), 0);
 
     /* 1. Exact 0-ULP M=1 == M=6 bit-invariance on Grouped Decode MoE! */
@@ -3318,10 +3048,7 @@ void test_hy4_1m_hisparse_indexer_and_kv() {
   DevBuf d_scores(static_cast<size_t>(kNumQ) * kTotalGroups * sizeof(float));
   DevBuf d_out(static_cast<size_t>(kNumQ) * kOutW * sizeof(int32_t));
 
-  EXPECT_EQ(loom_cuda_indexer_score_topk_mxfp4(
-                stream, d_q.ptr, static_cast<const float*>(d_w.ptr), d_fp4.ptr, d_ue.ptr,
-                static_cast<const int32_t*>(d_pos.ptr), kNumQ, kHeads, kTotalGroups, kRatio,
-                kGroupBudget, static_cast<float*>(d_scores.ptr), static_cast<int32_t*>(d_out.ptr)),
+  EXPECT_EQ(loom_dev_get_ext_hy4()->indexer_score_topk_mxfp4(stream, d_q.ptr, static_cast<const float*>(d_w.ptr), d_fp4.ptr, d_ue.ptr, static_cast<const int32_t*>(d_pos.ptr), kNumQ, kHeads, kTotalGroups, kRatio, kGroupBudget, static_cast<float*>(d_scores.ptr), static_cast<int32_t*>(d_out.ptr)),
             0);
   EXPECT_EQ(loom_cuda_stream_sync(stream), 0);
 
@@ -3389,7 +3116,7 @@ int main(int argc, char** argv) {
     std::printf("[SKIP] test_cuda_layer_ops: No CUDA GPU available; skipping CUDA layer ops tests.\n");
     return 0;
   }
-  std::printf("Testing libloom_cuda_ops on %s (SM %d.%d, %.2f GiB)\n",
+  std::printf("Testing libloom_device_ops on %s (SM %d.%d, %.2f GiB)\n",
               info.name, info.sm_major, info.sm_minor,
               static_cast<double>(info.total_vram_bytes) / (1024.0 * 1024.0 * 1024.0));
 

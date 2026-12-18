@@ -6,8 +6,9 @@
  *   - Zen 5 AVX-512 (and portable scalar) CPU MXFP4 Routed MoE exact parity with GPU SM120.
  */
 #include "loom_cpu_ops.h"
-#include "loom_cuda_ops.h"
 #include "loom_device_ops.h"
+#include "loom_ext_dsv41.h"
+#include "runtime/gpu_types.hpp"
 #include "engram/engram_token_map.hpp"
 #include "execution/moe_executor.hpp"
 #include "memory/cache_paths.hpp"
@@ -924,11 +925,7 @@ void test_strict_cross_tier_0ulp_cancellation_matrix(void* stream) {
             eids[static_cast<size_t>(a)] = g;
           }
         }
-        EXPECT_TRUE(loom_dsv41_mxfp4_moe_assigns_bf16_ex(
-                        stream, d_xf, d_xs, eps.data(), ng,
-                        toks.data(), slots.data(), eids.data(), wts.data(), na,
-                        H, I, 10.0f, LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP,
-                        d_mbf, d_mf8, d_msc, d_out) == 0);
+        EXPECT_TRUE(loom::runtime::call_desc(loom_dev_get_ext_dsv41()->mxfp4_moe_assigns_bf16, stream, LoomRoutedMoeDesc{.weight_dtype = LOOM_DTYPE_MXFP4_E2M1, .scale_layout = LOOM_SCALE_BLOCK32_UE8M0, .act_kind = LOOM_ACT_CLAMPED_SWIGLU, .flags = LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP, .act_ptr = d_xf, .act_scale_ptr = d_xs, .expert_ptrs = eps.data(), .num_experts = ng, .assign_toks = toks.data(), .assign_slots = slots.data(), .assign_eids = eids.data(), .assign_weights = wts.data(), .num_assigns = na, .hidden_dim = H, .inter_dim = I, .swiglu_limit = 10.0f, .mid_bf16 = d_mbf, .mid_q = d_mf8, .mid_scale = d_msc, .out_slots_bf16 = d_out}) == 0);
         std::vector<uint16_t> ho(static_cast<size_t>(na) * H, 0xFFFFu);
         EXPECT_TRUE(loom_cuda_memcpy_d2h(stream, ho.data(), d_out, ho.size() * 2) == 0);
         loom_cuda_stream_sync(stream);
@@ -990,11 +987,7 @@ void test_strict_cross_tier_0ulp_cancellation_matrix(void* stream) {
             eids[static_cast<size_t>(a)] = g;
           }
         }
-        EXPECT_TRUE(loom_dsv41_mxfp4_moe_assigns_bf16_ex(
-                        stream, d_xf, d_xs, eps.data(), ng,
-                        toks.data(), slots.data(), eids.data(), wts.data(), na,
-                        H, I, 10.0f, LOOM_MOE_FLAG_NONE,
-                        d_mbf, d_mf8, d_msc, d_out) == 0);
+        EXPECT_TRUE(loom::runtime::call_desc(loom_dev_get_ext_dsv41()->mxfp4_moe_assigns_bf16, stream, LoomRoutedMoeDesc{.weight_dtype = LOOM_DTYPE_MXFP4_E2M1, .scale_layout = LOOM_SCALE_BLOCK32_UE8M0, .act_kind = LOOM_ACT_CLAMPED_SWIGLU, .flags = LOOM_MOE_FLAG_NONE, .act_ptr = d_xf, .act_scale_ptr = d_xs, .expert_ptrs = eps.data(), .num_experts = ng, .assign_toks = toks.data(), .assign_slots = slots.data(), .assign_eids = eids.data(), .assign_weights = wts.data(), .num_assigns = na, .hidden_dim = H, .inter_dim = I, .swiglu_limit = 10.0f, .mid_bf16 = d_mbf, .mid_q = d_mf8, .mid_scale = d_msc, .out_slots_bf16 = d_out}) == 0);
       }
       loom_cuda_stream_sync(stream);
     }
@@ -1006,11 +999,7 @@ void test_strict_cross_tier_0ulp_cancellation_matrix(void* stream) {
       std::vector<int32_t> toks49(kNg49, 0), slots49(kNg49), eids49(kNg49);
       std::vector<float> wts49(kNg49, 1.0f);
       for (int g = 0; g < kNg49; ++g) { slots49[static_cast<size_t>(g)] = g; eids49[static_cast<size_t>(g)] = g; }
-      EXPECT_TRUE(loom_dsv41_mxfp4_moe_assigns_bf16_ex(
-                      stream, d_xf, d_xs, eps49.data(), kNg49,
-                      toks49.data(), slots49.data(), eids49.data(), wts49.data(), kNg49,
-                      H, I, 10.0f, LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP,
-                      d_mbf, d_mf8, d_msc, d_out) == 0);
+      EXPECT_TRUE(loom::runtime::call_desc(loom_dev_get_ext_dsv41()->mxfp4_moe_assigns_bf16, stream, LoomRoutedMoeDesc{.weight_dtype = LOOM_DTYPE_MXFP4_E2M1, .scale_layout = LOOM_SCALE_BLOCK32_UE8M0, .act_kind = LOOM_ACT_CLAMPED_SWIGLU, .flags = LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP, .act_ptr = d_xf, .act_scale_ptr = d_xs, .expert_ptrs = eps49.data(), .num_experts = kNg49, .assign_toks = toks49.data(), .assign_slots = slots49.data(), .assign_eids = eids49.data(), .assign_weights = wts49.data(), .num_assigns = kNg49, .hidden_dim = H, .inter_dim = I, .swiglu_limit = 10.0f, .mid_bf16 = d_mbf, .mid_q = d_mf8, .mid_scale = d_msc, .out_slots_bf16 = d_out}) == 0);
       std::vector<uint16_t> ho49(static_cast<size_t>(kNg49) * H, 0xFFFFu);
       EXPECT_TRUE(loom_cuda_memcpy_d2h(stream, ho49.data(), d_out, ho49.size() * 2) == 0);
       loom_cuda_stream_sync(stream);
@@ -1097,11 +1086,7 @@ void test_strict_cross_tier_0ulp_cancellation_matrix(void* stream) {
             eids[static_cast<size_t>(a)] = g;
           }
         }
-        EXPECT_TRUE(loom_dsv41_mxfp4_moe_assigns_bf16_ex(
-                        stream, d_xf, d_xs, eps.data(), ng,
-                        toks.data(), slots.data(), eids.data(), wts.data(), na,
-                        H, I, 10.0f, LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP,
-                        d_mbf, d_mf8, d_msc, d_out) == 0);
+        EXPECT_TRUE(loom::runtime::call_desc(loom_dev_get_ext_dsv41()->mxfp4_moe_assigns_bf16, stream, LoomRoutedMoeDesc{.weight_dtype = LOOM_DTYPE_MXFP4_E2M1, .scale_layout = LOOM_SCALE_BLOCK32_UE8M0, .act_kind = LOOM_ACT_CLAMPED_SWIGLU, .flags = LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP, .act_ptr = d_xf, .act_scale_ptr = d_xs, .expert_ptrs = eps.data(), .num_experts = ng, .assign_toks = toks.data(), .assign_slots = slots.data(), .assign_eids = eids.data(), .assign_weights = wts.data(), .num_assigns = na, .hidden_dim = H, .inter_dim = I, .swiglu_limit = 10.0f, .mid_bf16 = d_mbf, .mid_q = d_mf8, .mid_scale = d_msc, .out_slots_bf16 = d_out}) == 0);
         std::vector<uint16_t> ho(static_cast<size_t>(na) * H, 0xFFFFu);
         EXPECT_TRUE(loom_cuda_memcpy_d2h(stream, ho.data(), d_out, ho.size() * 2) == 0);
         loom_cuda_stream_sync(stream);
@@ -1124,11 +1109,7 @@ void test_strict_cross_tier_0ulp_cancellation_matrix(void* stream) {
         std::vector<int32_t> toks(static_cast<size_t>(na), 0), slots(static_cast<size_t>(na)), eids(static_cast<size_t>(na));
         std::vector<float> wts(static_cast<size_t>(na), 1.0f);
         for (int g = 0; g < ng; ++g) { slots[static_cast<size_t>(g)] = g; eids[static_cast<size_t>(g)] = g; }
-        EXPECT_TRUE(loom_dsv41_mxfp4_moe_assigns_bf16_ex(
-                        stream, d_xf, d_xs, eps.data(), ng,
-                        toks.data(), slots.data(), eids.data(), wts.data(), na,
-                        H, I, 10.0f, LOOM_MOE_FLAG_NONE,
-                        d_mbf, d_mf8, d_msc, d_out) == 0);
+        EXPECT_TRUE(loom::runtime::call_desc(loom_dev_get_ext_dsv41()->mxfp4_moe_assigns_bf16, stream, LoomRoutedMoeDesc{.weight_dtype = LOOM_DTYPE_MXFP4_E2M1, .scale_layout = LOOM_SCALE_BLOCK32_UE8M0, .act_kind = LOOM_ACT_CLAMPED_SWIGLU, .flags = LOOM_MOE_FLAG_NONE, .act_ptr = d_xf, .act_scale_ptr = d_xs, .expert_ptrs = eps.data(), .num_experts = ng, .assign_toks = toks.data(), .assign_slots = slots.data(), .assign_eids = eids.data(), .assign_weights = wts.data(), .num_assigns = na, .hidden_dim = H, .inter_dim = I, .swiglu_limit = 10.0f, .mid_bf16 = d_mbf, .mid_q = d_mf8, .mid_scale = d_msc, .out_slots_bf16 = d_out}) == 0);
       }
       loom_cuda_stream_sync(stream);
     }
@@ -1206,11 +1187,7 @@ void test_strict_cross_tier_0ulp_cancellation_matrix(void* stream) {
             eids[static_cast<size_t>(a)] = g;
           }
         }
-        EXPECT_TRUE(loom_dsv41_mxfp4_moe_assigns_bf16_ex(
-                        stream, d_xf, d_xs, eps.data(), ng,
-                        toks.data(), slots.data(), eids.data(), wts.data(), na,
-                        Hs, Is, 10.0f, LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP,
-                        d_mbf, d_mf8, d_msc, d_out) == 0);
+        EXPECT_TRUE(loom::runtime::call_desc(loom_dev_get_ext_dsv41()->mxfp4_moe_assigns_bf16, stream, LoomRoutedMoeDesc{.weight_dtype = LOOM_DTYPE_MXFP4_E2M1, .scale_layout = LOOM_SCALE_BLOCK32_UE8M0, .act_kind = LOOM_ACT_CLAMPED_SWIGLU, .flags = LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP, .act_ptr = d_xf, .act_scale_ptr = d_xs, .expert_ptrs = eps.data(), .num_experts = ng, .assign_toks = toks.data(), .assign_slots = slots.data(), .assign_eids = eids.data(), .assign_weights = wts.data(), .num_assigns = na, .hidden_dim = Hs, .inter_dim = Is, .swiglu_limit = 10.0f, .mid_bf16 = d_mbf, .mid_q = d_mf8, .mid_scale = d_msc, .out_slots_bf16 = d_out}) == 0);
         std::vector<uint16_t> ho(static_cast<size_t>(na) * Hs, 0xFFFFu);
         EXPECT_TRUE(loom_cuda_memcpy_d2h(stream, ho.data(), d_out, ho.size() * 2) == 0);
         loom_cuda_stream_sync(stream);
@@ -1228,10 +1205,7 @@ void test_strict_cross_tier_0ulp_cancellation_matrix(void* stream) {
     {
       const int32_t toks2[2] = {0, 1}, slots2[2] = {0, 1}, eids2[2] = {0, 0};
       const float wts2[2] = {1.0f, 1.0f};
-      EXPECT_TRUE(loom_dsv41_mxfp4_moe_assigns_bf16_ex(
-                      stream, d_xf, d_xs, &ep, 1, toks2, slots2, eids2, wts2, 2,
-                      Hs, Is, 10.0f, LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP,
-                      d_mbf, d_mf8, d_msc, d_out) == 0);
+      EXPECT_TRUE(loom::runtime::call_desc(loom_dev_get_ext_dsv41()->mxfp4_moe_assigns_bf16, stream, LoomRoutedMoeDesc{.weight_dtype = LOOM_DTYPE_MXFP4_E2M1, .scale_layout = LOOM_SCALE_BLOCK32_UE8M0, .act_kind = LOOM_ACT_CLAMPED_SWIGLU, .flags = LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP, .act_ptr = d_xf, .act_scale_ptr = d_xs, .expert_ptrs = &ep, .num_experts = 1, .assign_toks = toks2, .assign_slots = slots2, .assign_eids = eids2, .assign_weights = wts2, .num_assigns = 2, .hidden_dim = Hs, .inter_dim = Is, .swiglu_limit = 10.0f, .mid_bf16 = d_mbf, .mid_q = d_mf8, .mid_scale = d_msc, .out_slots_bf16 = d_out}) == 0);
       std::vector<uint16_t> ho2(2u * Hs, 0xFFFFu);
       EXPECT_TRUE(loom_cuda_memcpy_d2h(stream, ho2.data(), d_out, ho2.size() * 2) == 0);
       loom_cuda_stream_sync(stream);
@@ -1275,10 +1249,7 @@ void test_strict_cross_tier_0ulp_cancellation_matrix(void* stream) {
     d_msc = alloc_h2d_zero(nullptr, static_cast<size_t>(is_blks));
     d_out = alloc_h2d_zero(nullptr, static_cast<size_t>(Hs) * 2);
     const int32_t tok0 = 0, slot0 = 0, eid0 = 0;
-    EXPECT_TRUE(loom_dsv41_mxfp4_moe_assigns_bf16_ex(
-                    stream, d_xf, d_xs, &ep2, 1, &tok0, &slot0, &eid0, &rw1, 1,
-                    Hs, Is, 10.0f, LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP,
-                    d_mbf, d_mf8, d_msc, d_out) == 0);
+    EXPECT_TRUE(loom::runtime::call_desc(loom_dev_get_ext_dsv41()->mxfp4_moe_assigns_bf16, stream, LoomRoutedMoeDesc{.weight_dtype = LOOM_DTYPE_MXFP4_E2M1, .scale_layout = LOOM_SCALE_BLOCK32_UE8M0, .act_kind = LOOM_ACT_CLAMPED_SWIGLU, .flags = LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP, .act_ptr = d_xf, .act_scale_ptr = d_xs, .expert_ptrs = &ep2, .num_experts = 1, .assign_toks = &tok0, .assign_slots = &slot0, .assign_eids = &eid0, .assign_weights = &rw1, .num_assigns = 1, .hidden_dim = Hs, .inter_dim = Is, .swiglu_limit = 10.0f, .mid_bf16 = d_mbf, .mid_q = d_mf8, .mid_scale = d_msc, .out_slots_bf16 = d_out}) == 0);
     std::vector<uint16_t> ho_ord(Hs, 0xFFFFu);
     EXPECT_TRUE(loom_cuda_memcpy_d2h(stream, ho_ord.data(), d_out, ho_ord.size() * 2) == 0);
     loom_cuda_stream_sync(stream);
@@ -1352,11 +1323,7 @@ void test_strict_cross_tier_0ulp_cancellation_matrix(void* stream) {
             eids[static_cast<size_t>(a)] = g;
           }
         }
-        EXPECT_TRUE(loom_dsv41_mxfp4_moe_assigns_bf16_ex(
-                        stream, d_xf, d_xs, eps.data(), ng,
-                        toks.data(), slots.data(), eids.data(), wts.data(), na,
-                        Hd, Id, 10.0f, LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP,
-                        d_mbf, d_mf8, d_msc, d_out) == 0);
+        EXPECT_TRUE(loom::runtime::call_desc(loom_dev_get_ext_dsv41()->mxfp4_moe_assigns_bf16, stream, LoomRoutedMoeDesc{.weight_dtype = LOOM_DTYPE_MXFP4_E2M1, .scale_layout = LOOM_SCALE_BLOCK32_UE8M0, .act_kind = LOOM_ACT_CLAMPED_SWIGLU, .flags = LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP, .act_ptr = d_xf, .act_scale_ptr = d_xs, .expert_ptrs = eps.data(), .num_experts = ng, .assign_toks = toks.data(), .assign_slots = slots.data(), .assign_eids = eids.data(), .assign_weights = wts.data(), .num_assigns = na, .hidden_dim = Hd, .inter_dim = Id, .swiglu_limit = 10.0f, .mid_bf16 = d_mbf, .mid_q = d_mf8, .mid_scale = d_msc, .out_slots_bf16 = d_out}) == 0);
         std::vector<uint16_t> ho(static_cast<size_t>(na) * Hd, 0xFFFFu);
         EXPECT_TRUE(loom_cuda_memcpy_d2h(stream, ho.data(), d_out, ho.size() * 2) == 0);
         loom_cuda_stream_sync(stream);
@@ -1414,10 +1381,7 @@ void test_strict_cross_tier_0ulp_cancellation_matrix(void* stream) {
     d_msc = alloc_h2d_zero(nullptr, static_cast<size_t>(id_blks));
     d_out = alloc_h2d_zero(nullptr, static_cast<size_t>(Hd) * 2);
     const int32_t tok0 = 0, slot0 = 0, eid0 = 0;
-    EXPECT_TRUE(loom_dsv41_mxfp4_moe_assigns_bf16_ex(
-                    stream, d_xf, d_xs, &ep3, 1, &tok0, &slot0, &eid0, &rw1, 1,
-                    Hd, Id, 10.0f, LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP,
-                    d_mbf, d_mf8, d_msc, d_out) == 0);
+    EXPECT_TRUE(loom::runtime::call_desc(loom_dev_get_ext_dsv41()->mxfp4_moe_assigns_bf16, stream, LoomRoutedMoeDesc{.weight_dtype = LOOM_DTYPE_MXFP4_E2M1, .scale_layout = LOOM_SCALE_BLOCK32_UE8M0, .act_kind = LOOM_ACT_CLAMPED_SWIGLU, .flags = LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP, .act_ptr = d_xf, .act_scale_ptr = d_xs, .expert_ptrs = &ep3, .num_experts = 1, .assign_toks = &tok0, .assign_slots = &slot0, .assign_eids = &eid0, .assign_weights = &rw1, .num_assigns = 1, .hidden_dim = Hd, .inter_dim = Id, .swiglu_limit = 10.0f, .mid_bf16 = d_mbf, .mid_q = d_mf8, .mid_scale = d_msc, .out_slots_bf16 = d_out}) == 0);
     std::vector<uint16_t> ho_tail(Hd, 0xFFFFu);
     EXPECT_TRUE(loom_cuda_memcpy_d2h(stream, ho_tail.data(), d_out, ho_tail.size() * 2) == 0);
     loom_cuda_stream_sync(stream);
@@ -1498,11 +1462,7 @@ void test_strict_cross_tier_0ulp_cancellation_matrix(void* stream) {
             toks[static_cast<size_t>(a)] = t; slots[static_cast<size_t>(a)] = a; eids[static_cast<size_t>(a)] = g;
           }
         }
-        EXPECT_TRUE(loom_dsv41_mxfp4_moe_assigns_bf16_ex(
-                        stream, d_xf, d_xs, eps.data(), ng,
-                        toks.data(), slots.data(), eids.data(), wts.data(), na,
-                        H, I, 10.0f, LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP,
-                        d_mbf, d_mf8, d_msc, d_out) == 0);
+        EXPECT_TRUE(loom::runtime::call_desc(loom_dev_get_ext_dsv41()->mxfp4_moe_assigns_bf16, stream, LoomRoutedMoeDesc{.weight_dtype = LOOM_DTYPE_MXFP4_E2M1, .scale_layout = LOOM_SCALE_BLOCK32_UE8M0, .act_kind = LOOM_ACT_CLAMPED_SWIGLU, .flags = LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP, .act_ptr = d_xf, .act_scale_ptr = d_xs, .expert_ptrs = eps.data(), .num_experts = ng, .assign_toks = toks.data(), .assign_slots = slots.data(), .assign_eids = eids.data(), .assign_weights = wts.data(), .num_assigns = na, .hidden_dim = H, .inter_dim = I, .swiglu_limit = 10.0f, .mid_bf16 = d_mbf, .mid_q = d_mf8, .mid_scale = d_msc, .out_slots_bf16 = d_out}) == 0);
         std::vector<uint16_t> ho(static_cast<size_t>(na) * H, 0xFFFFu);
         EXPECT_TRUE(loom_cuda_memcpy_d2h(stream, ho.data(), d_out, ho.size() * 2) == 0);
         loom_cuda_stream_sync(stream);
@@ -1593,11 +1553,7 @@ void test_strict_cross_tier_0ulp_cancellation_matrix(void* stream) {
             toks[static_cast<size_t>(a)] = t; slots[static_cast<size_t>(a)] = a; eids[static_cast<size_t>(a)] = g;
           }
         }
-        EXPECT_TRUE(loom_dsv41_mxfp4_moe_assigns_bf16_ex(
-                        stream, d_xf, d_xs, eps.data(), ng,
-                        toks.data(), slots.data(), eids.data(), wts.data(), na,
-                        H, I, 10.0f, LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP,
-                        d_mbf, d_mf8, d_msc, d_out) == 0);
+        EXPECT_TRUE(loom::runtime::call_desc(loom_dev_get_ext_dsv41()->mxfp4_moe_assigns_bf16, stream, LoomRoutedMoeDesc{.weight_dtype = LOOM_DTYPE_MXFP4_E2M1, .scale_layout = LOOM_SCALE_BLOCK32_UE8M0, .act_kind = LOOM_ACT_CLAMPED_SWIGLU, .flags = LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP, .act_ptr = d_xf, .act_scale_ptr = d_xs, .expert_ptrs = eps.data(), .num_experts = ng, .assign_toks = toks.data(), .assign_slots = slots.data(), .assign_eids = eids.data(), .assign_weights = wts.data(), .num_assigns = na, .hidden_dim = H, .inter_dim = I, .swiglu_limit = 10.0f, .mid_bf16 = d_mbf, .mid_q = d_mf8, .mid_scale = d_msc, .out_slots_bf16 = d_out}) == 0);
         std::vector<uint16_t> ho(static_cast<size_t>(na) * H, 0xFFFFu);
         EXPECT_TRUE(loom_cuda_memcpy_d2h(stream, ho.data(), d_out, ho.size() * 2) == 0);
         loom_cuda_stream_sync(stream);
@@ -1688,11 +1644,7 @@ void test_strict_cross_tier_0ulp_cancellation_matrix(void* stream) {
               toks[static_cast<size_t>(a)] = t; slots[static_cast<size_t>(a)] = a; eids[static_cast<size_t>(a)] = g;
             }
           }
-          EXPECT_TRUE(loom_dsv41_mxfp4_moe_assigns_bf16_ex(
-                          stream, d_xf, d_xs, eps.data(), ng,
-                          toks.data(), slots.data(), eids.data(), wts.data(), na,
-                          H, I, 10.0f, LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP,
-                          d_mbf, d_mf8, d_msc, d_out) == 0);
+          EXPECT_TRUE(loom::runtime::call_desc(loom_dev_get_ext_dsv41()->mxfp4_moe_assigns_bf16, stream, LoomRoutedMoeDesc{.weight_dtype = LOOM_DTYPE_MXFP4_E2M1, .scale_layout = LOOM_SCALE_BLOCK32_UE8M0, .act_kind = LOOM_ACT_CLAMPED_SWIGLU, .flags = LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP, .act_ptr = d_xf, .act_scale_ptr = d_xs, .expert_ptrs = eps.data(), .num_experts = ng, .assign_toks = toks.data(), .assign_slots = slots.data(), .assign_eids = eids.data(), .assign_weights = wts.data(), .num_assigns = na, .hidden_dim = H, .inter_dim = I, .swiglu_limit = 10.0f, .mid_bf16 = d_mbf, .mid_q = d_mf8, .mid_scale = d_msc, .out_slots_bf16 = d_out}) == 0);
           std::vector<uint16_t> ho(static_cast<size_t>(na) * H, 0xFFFFu);
           EXPECT_TRUE(loom_cuda_memcpy_d2h(stream, ho.data(), d_out, ho.size() * 2) == 0);
           loom_cuda_stream_sync(stream);
@@ -1731,7 +1683,7 @@ void test_strict_cross_tier_0ulp_cancellation_matrix(void* stream) {
       void* d_bf = alloc_h2d_zero(bf.data(), 65536 * 2);
       void* d_fp8 = alloc_h2d_zero(nullptr, 65536);
       void* d_sc = alloc_h2d_zero(nullptr, 2048);
-      EXPECT_TRUE(loom_dsv41_act_quant_mxfp8(stream, d_bf, 2048, 32, d_fp8, d_sc) == 0);
+      EXPECT_TRUE(loom_dev_get_ext_dsv41()->act_quant_mxfp8(stream, d_bf, 2048, 32, d_fp8, d_sc) == 0);
       EXPECT_TRUE(loom_cuda_memcpy_d2h(stream, g_fp8.data(), d_fp8, 65536) == 0);
       EXPECT_TRUE(loom_cuda_memcpy_d2h(stream, g_sc.data(), d_sc, 2048) == 0);
       loom_cuda_stream_sync(stream);
@@ -1817,11 +1769,7 @@ void test_strict_cross_tier_0ulp_cancellation_matrix(void* stream) {
       void* d_mf8 = alloc_h2d_zero(nullptr, static_cast<size_t>(na) * Ie);
       void* d_msc = alloc_h2d_zero(nullptr, static_cast<size_t>(na) * ibe);
       void* d_out = alloc_h2d_zero(nullptr, static_cast<size_t>(na) * He * 2);
-      EXPECT_TRUE(loom_dsv41_mxfp4_moe_assigns_bf16_ex(
-                      stream, d_xf, d_xs, eps.data(), nge,
-                      toks.data(), slots.data(), eids.data(), wts.data(), na,
-                      He, Ie, lim, LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP,
-                      d_mbf, d_mf8, d_msc, d_out) == 0);
+      EXPECT_TRUE(loom::runtime::call_desc(loom_dev_get_ext_dsv41()->mxfp4_moe_assigns_bf16, stream, LoomRoutedMoeDesc{.weight_dtype = LOOM_DTYPE_MXFP4_E2M1, .scale_layout = LOOM_SCALE_BLOCK32_UE8M0, .act_kind = LOOM_ACT_CLAMPED_SWIGLU, .flags = LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP, .act_ptr = d_xf, .act_scale_ptr = d_xs, .expert_ptrs = eps.data(), .num_experts = nge, .assign_toks = toks.data(), .assign_slots = slots.data(), .assign_eids = eids.data(), .assign_weights = wts.data(), .num_assigns = na, .hidden_dim = He, .inter_dim = Ie, .swiglu_limit = lim, .mid_bf16 = d_mbf, .mid_q = d_mf8, .mid_scale = d_msc, .out_slots_bf16 = d_out}) == 0);
       std::vector<uint16_t> ho(static_cast<size_t>(na) * He, 0xFFFFu);
       EXPECT_TRUE(loom_cuda_memcpy_d2h(stream, ho.data(), d_out, ho.size() * 2) == 0);
       loom_cuda_stream_sync(stream);
@@ -1899,7 +1847,7 @@ void test_cuda_dsv41_suite() {
     void* d_a_bf16 = alloc_h2d(a_bf16.data(), a_bf16.size() * 2);
     void* d_a_fp8 = alloc_h2d(nullptr, M * K);
     void* d_a_sc = alloc_h2d(nullptr, M * (K / 32));
-    EXPECT_TRUE(loom_dsv41_act_quant_mxfp8(stream, d_a_bf16, M, K, d_a_fp8, d_a_sc) == 0);
+    EXPECT_TRUE(loom_dev_get_ext_dsv41()->act_quant_mxfp8(stream, d_a_bf16, M, K, d_a_fp8, d_a_sc) == 0);
     loom_cuda_stream_sync(stream);
 
     std::vector<uint8_t> gpu_fp8(M * K), gpu_sc(M * (K / 32));
@@ -1928,9 +1876,9 @@ void test_cuda_dsv41_suite() {
     void* d_out_6 = alloc_h2d(nullptr, 6 * N * 2);
     void* d_out_1 = alloc_h2d(nullptr, 1 * N * 2);
 
-    EXPECT_TRUE(loom_dsv41_fp8_b32_gemm_bf16(stream, d_a_fp8, d_a_sc, d_b_fp8, d_b_sc, M, N, K, 0.0f, d_out_17) == 0);
-    EXPECT_TRUE(loom_dsv41_fp8_b32_gemm_bf16(stream, d_a_fp8, d_a_sc, d_b_fp8, d_b_sc, 6, N, K, 0.0f, d_out_6) == 0);
-    EXPECT_TRUE(loom_dsv41_fp8_b32_gemm_bf16(stream, d_a_fp8, d_a_sc, d_b_fp8, d_b_sc, 1, N, K, 0.0f, d_out_1) == 0);
+    EXPECT_TRUE(loom_dev_get_ext_dsv41()->fp8_b32_gemm_bf16(stream, d_a_fp8, d_a_sc, d_b_fp8, d_b_sc, M, N, K, 0.0f, d_out_17) == 0);
+    EXPECT_TRUE(loom_dev_get_ext_dsv41()->fp8_b32_gemm_bf16(stream, d_a_fp8, d_a_sc, d_b_fp8, d_b_sc, 6, N, K, 0.0f, d_out_6) == 0);
+    EXPECT_TRUE(loom_dev_get_ext_dsv41()->fp8_b32_gemm_bf16(stream, d_a_fp8, d_a_sc, d_b_fp8, d_b_sc, 1, N, K, 0.0f, d_out_1) == 0);
     loom_cuda_stream_sync(stream);
 
     std::vector<uint16_t> out17(M * N), out6(6 * N), out1(N);
@@ -1979,9 +1927,9 @@ void test_cuda_dsv41_suite() {
       void *da8 = alloc_h2d(af8.data(), af8.size()), *das8 = alloc_h2d(asc8.data(), asc8.size());
       void *db8 = alloc_h2d(bf8.data(), bf8.size()), *dbs8 = alloc_h2d(bsc8.data(), bsc8.size());
       void *do17 = alloc_h2d(nullptr, M8 * N8 * 2), *do6 = alloc_h2d(nullptr, 6 * N8 * 2), *do1 = alloc_h2d(nullptr, N8 * 2);
-      EXPECT_TRUE(loom_dsv41_fp8_b32_gemm_bf16(stream, da8, das8, db8, dbs8, M8, N8, K8, 0.0f, do17) == 0);
-      EXPECT_TRUE(loom_dsv41_fp8_b32_gemm_bf16(stream, da8, das8, db8, dbs8, 6, N8, K8, 0.0f, do6) == 0);
-      EXPECT_TRUE(loom_dsv41_fp8_b32_gemm_bf16(stream, da8, das8, db8, dbs8, 1, N8, K8, 0.0f, do1) == 0);
+      EXPECT_TRUE(loom_dev_get_ext_dsv41()->fp8_b32_gemm_bf16(stream, da8, das8, db8, dbs8, M8, N8, K8, 0.0f, do17) == 0);
+      EXPECT_TRUE(loom_dev_get_ext_dsv41()->fp8_b32_gemm_bf16(stream, da8, das8, db8, dbs8, 6, N8, K8, 0.0f, do6) == 0);
+      EXPECT_TRUE(loom_dev_get_ext_dsv41()->fp8_b32_gemm_bf16(stream, da8, das8, db8, dbs8, 1, N8, K8, 0.0f, do1) == 0);
       std::vector<uint16_t> h17(M8 * N8), h6(6 * N8), h1(N8);
       EXPECT_TRUE(loom_cuda_memcpy_d2h(stream, h17.data(), do17, h17.size() * 2) == 0);
       EXPECT_TRUE(loom_cuda_memcpy_d2h(stream, h6.data(), do6, h6.size() * 2) == 0);
@@ -2035,9 +1983,7 @@ void test_cuda_dsv41_suite() {
     int32_t atok[4] = {0, 1, 2, 3};
     int32_t aslot[4] = {0, 2, 4, 6};
     int32_t aeid[4] = {0, 0, 0, 0};
-    EXPECT_TRUE(loom_dsv41_mxfp4_moe_assigns_bf16(
-                    stream, d_xf, d_xs, &ep, 1, atok, aslot, aeid, rw.data(), 4,
-                    H, I, 10.0f, d_mid_bf, d_mid_f8, d_mid_sc, d_slots) == 0);
+    EXPECT_TRUE(loom::runtime::call_desc(loom_dev_get_ext_dsv41()->mxfp4_moe_assigns_bf16, stream, LoomRoutedMoeDesc{.weight_dtype = LOOM_DTYPE_MXFP4_E2M1, .scale_layout = LOOM_SCALE_BLOCK32_UE8M0, .act_kind = LOOM_ACT_CLAMPED_SWIGLU, .act_ptr = d_xf, .act_scale_ptr = d_xs, .expert_ptrs = &ep, .num_experts = 1, .assign_toks = atok, .assign_slots = aslot, .assign_eids = aeid, .assign_weights = rw.data(), .num_assigns = 4, .hidden_dim = H, .inter_dim = I, .swiglu_limit = 10.0f, .mid_bf16 = d_mid_bf, .mid_q = d_mid_f8, .mid_scale = d_mid_sc, .out_slots_bf16 = d_slots}) == 0);
     loom_cuda_stream_sync(stream);
 
     std::vector<uint16_t> gpu_slots(static_cast<size_t>(T) * top_k * H);
@@ -2046,9 +1992,7 @@ void test_cuda_dsv41_suite() {
 
     /* Also check T=1 vs T=4 0-ULP M-invariance on SM120 TC MXFP4 MoE! */
     void* d_slots_t1 = alloc_h2d(nullptr, static_cast<size_t>(top_k) * H * 2);
-    EXPECT_TRUE(loom_dsv41_mxfp4_moe_assigns_bf16(
-                    stream, d_xf, d_xs, &ep, 1, atok, aslot, aeid, rw.data(), 1,
-                    H, I, 10.0f, d_mid_bf, d_mid_f8, d_mid_sc, d_slots_t1) == 0);
+    EXPECT_TRUE(loom::runtime::call_desc(loom_dev_get_ext_dsv41()->mxfp4_moe_assigns_bf16, stream, LoomRoutedMoeDesc{.weight_dtype = LOOM_DTYPE_MXFP4_E2M1, .scale_layout = LOOM_SCALE_BLOCK32_UE8M0, .act_kind = LOOM_ACT_CLAMPED_SWIGLU, .act_ptr = d_xf, .act_scale_ptr = d_xs, .expert_ptrs = &ep, .num_experts = 1, .assign_toks = atok, .assign_slots = aslot, .assign_eids = aeid, .assign_weights = rw.data(), .num_assigns = 1, .hidden_dim = H, .inter_dim = I, .swiglu_limit = 10.0f, .mid_bf16 = d_mid_bf, .mid_q = d_mid_f8, .mid_scale = d_mid_sc, .out_slots_bf16 = d_slots_t1}) == 0);
     loom_cuda_stream_sync(stream);
     std::vector<uint16_t> gpu_slots_t1(static_cast<size_t>(top_k) * H);
     EXPECT_TRUE(loom_cuda_memcpy_d2h(stream, gpu_slots_t1.data(), d_slots_t1, gpu_slots_t1.size() * 2) == 0);
@@ -2078,26 +2022,19 @@ void test_cuda_dsv41_suite() {
     /* Benchmark SM120 TC vs Strict 0-ULP Double-Single mode on the exact same expert! */
     auto bench_moe = [&](uint32_t moe_flags, int iters) -> double {
       for (int i = 0; i < 3; ++i) {
-        EXPECT_TRUE(loom_dsv41_mxfp4_moe_assigns_bf16_ex(
-                        stream, d_xf, d_xs, &ep, 1, atok, aslot, aeid, rw.data(), 4,
-                        H, I, 10.0f, moe_flags, d_mid_bf, d_mid_f8, d_mid_sc, d_slots) == 0);
+        EXPECT_TRUE(loom::runtime::call_desc(loom_dev_get_ext_dsv41()->mxfp4_moe_assigns_bf16, stream, LoomRoutedMoeDesc{.weight_dtype = LOOM_DTYPE_MXFP4_E2M1, .scale_layout = LOOM_SCALE_BLOCK32_UE8M0, .act_kind = LOOM_ACT_CLAMPED_SWIGLU, .flags = moe_flags, .act_ptr = d_xf, .act_scale_ptr = d_xs, .expert_ptrs = &ep, .num_experts = 1, .assign_toks = atok, .assign_slots = aslot, .assign_eids = aeid, .assign_weights = rw.data(), .num_assigns = 4, .hidden_dim = H, .inter_dim = I, .swiglu_limit = 10.0f, .mid_bf16 = d_mid_bf, .mid_q = d_mid_f8, .mid_scale = d_mid_sc, .out_slots_bf16 = d_slots}) == 0);
       }
       loom_cuda_stream_sync(stream);
       const auto t0 = std::chrono::steady_clock::now();
       for (int i = 0; i < iters; ++i) {
-        EXPECT_TRUE(loom_dsv41_mxfp4_moe_assigns_bf16_ex(
-                        stream, d_xf, d_xs, &ep, 1, atok, aslot, aeid, rw.data(), 4,
-                        H, I, 10.0f, moe_flags, d_mid_bf, d_mid_f8, d_mid_sc, d_slots) == 0);
+        EXPECT_TRUE(loom::runtime::call_desc(loom_dev_get_ext_dsv41()->mxfp4_moe_assigns_bf16, stream, LoomRoutedMoeDesc{.weight_dtype = LOOM_DTYPE_MXFP4_E2M1, .scale_layout = LOOM_SCALE_BLOCK32_UE8M0, .act_kind = LOOM_ACT_CLAMPED_SWIGLU, .flags = moe_flags, .act_ptr = d_xf, .act_scale_ptr = d_xs, .expert_ptrs = &ep, .num_experts = 1, .assign_toks = atok, .assign_slots = aslot, .assign_eids = aeid, .assign_weights = rw.data(), .num_assigns = 4, .hidden_dim = H, .inter_dim = I, .swiglu_limit = 10.0f, .mid_bf16 = d_mid_bf, .mid_q = d_mid_f8, .mid_scale = d_mid_sc, .out_slots_bf16 = d_slots}) == 0);
       }
       loom_cuda_stream_sync(stream);
       return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / iters;
     };
     const double tc_ms = bench_moe(LOOM_MOE_FLAG_NONE, 50);
 
-    EXPECT_TRUE(loom_dsv41_mxfp4_moe_assigns_bf16_ex(
-                    stream, d_xf, d_xs, &ep, 1, atok, aslot, aeid, rw.data(), 4,
-                    H, I, 10.0f, LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP,
-                    d_mid_bf, d_mid_f8, d_mid_sc, d_slots) == 0);
+    EXPECT_TRUE(loom::runtime::call_desc(loom_dev_get_ext_dsv41()->mxfp4_moe_assigns_bf16, stream, LoomRoutedMoeDesc{.weight_dtype = LOOM_DTYPE_MXFP4_E2M1, .scale_layout = LOOM_SCALE_BLOCK32_UE8M0, .act_kind = LOOM_ACT_CLAMPED_SWIGLU, .flags = LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP, .act_ptr = d_xf, .act_scale_ptr = d_xs, .expert_ptrs = &ep, .num_experts = 1, .assign_toks = atok, .assign_slots = aslot, .assign_eids = aeid, .assign_weights = rw.data(), .num_assigns = 4, .hidden_dim = H, .inter_dim = I, .swiglu_limit = 10.0f, .mid_bf16 = d_mid_bf, .mid_q = d_mid_f8, .mid_scale = d_mid_sc, .out_slots_bf16 = d_slots}) == 0);
     loom_cuda_stream_sync(stream);
     EXPECT_TRUE(loom_cuda_memcpy_d2h(stream, gpu_slots.data(), d_slots, gpu_slots.size() * 2) == 0);
     loom_cuda_stream_sync(stream);
@@ -2136,11 +2073,7 @@ void test_cuda_dsv41_suite() {
       void* dm_f8 = alloc_h2d(nullptr, static_cast<size_t>(na_ng) * I);
       void* dm_sc = alloc_h2d(nullptr, static_cast<size_t>(na_ng) * (I / 32));
       void* do_ng = alloc_h2d(nullptr, static_cast<size_t>(na_ng) * H * 2);
-      EXPECT_TRUE(loom_dsv41_mxfp4_moe_assigns_bf16_ex(
-                      stream, d_xf, d_xs, eps_ng.data(), ng_test,
-                      t_ng.data(), s_ng.data(), e_ng.data(), w_ng.data(), na_ng,
-                      H, I, 10.0f, LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP,
-                      dm_bf, dm_f8, dm_sc, do_ng) == 0);
+      EXPECT_TRUE(loom::runtime::call_desc(loom_dev_get_ext_dsv41()->mxfp4_moe_assigns_bf16, stream, LoomRoutedMoeDesc{.weight_dtype = LOOM_DTYPE_MXFP4_E2M1, .scale_layout = LOOM_SCALE_BLOCK32_UE8M0, .act_kind = LOOM_ACT_CLAMPED_SWIGLU, .flags = LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP, .act_ptr = d_xf, .act_scale_ptr = d_xs, .expert_ptrs = eps_ng.data(), .num_experts = ng_test, .assign_toks = t_ng.data(), .assign_slots = s_ng.data(), .assign_eids = e_ng.data(), .assign_weights = w_ng.data(), .num_assigns = na_ng, .hidden_dim = H, .inter_dim = I, .swiglu_limit = 10.0f, .mid_bf16 = dm_bf, .mid_q = dm_f8, .mid_scale = dm_sc, .out_slots_bf16 = do_ng}) == 0);
       std::vector<uint16_t> ho_ng(static_cast<size_t>(na_ng) * H);
       EXPECT_TRUE(loom_cuda_memcpy_d2h(stream, ho_ng.data(), do_ng, ho_ng.size() * 2) == 0);
       loom_cuda_stream_sync(stream);
@@ -2173,10 +2106,7 @@ void test_cuda_dsv41_suite() {
       void* d_ws3 = alloc_h2d(ws3.data(), ws3.size());
       void* d_ws2 = alloc_h2d(ws2.data(), ws2.size());
       LoomMxfp4ExpertPtrs wep{d_w1, d_ws1, d_w3, d_ws3, d_w2, d_ws2};
-      EXPECT_TRUE(loom_dsv41_mxfp4_moe_assigns_bf16_ex(
-                      stream, d_xf, d_xs, &wep, 1, atok, aslot, aeid, rw.data(), 4,
-                      H, I, 10.0f, LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP,
-                      d_mid_bf, d_mid_f8, d_mid_sc, d_slots) == 0);
+      EXPECT_TRUE(loom::runtime::call_desc(loom_dev_get_ext_dsv41()->mxfp4_moe_assigns_bf16, stream, LoomRoutedMoeDesc{.weight_dtype = LOOM_DTYPE_MXFP4_E2M1, .scale_layout = LOOM_SCALE_BLOCK32_UE8M0, .act_kind = LOOM_ACT_CLAMPED_SWIGLU, .flags = LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP, .act_ptr = d_xf, .act_scale_ptr = d_xs, .expert_ptrs = &wep, .num_experts = 1, .assign_toks = atok, .assign_slots = aslot, .assign_eids = aeid, .assign_weights = rw.data(), .num_assigns = 4, .hidden_dim = H, .inter_dim = I, .swiglu_limit = 10.0f, .mid_bf16 = d_mid_bf, .mid_q = d_mid_f8, .mid_scale = d_mid_sc, .out_slots_bf16 = d_slots}) == 0);
       loom_cuda_stream_sync(stream);
       EXPECT_TRUE(loom_cuda_memcpy_d2h(stream, gpu_slots.data(), d_slots, gpu_slots.size() * 2) == 0);
       loom_cuda_stream_sync(stream);
@@ -2223,12 +2153,8 @@ void test_cuda_dsv41_suite() {
     void* d_comb = alloc_h2d(nullptr, T * HC * HC * 4);
     void* d_out = alloc_h2d(nullptr, T * HC * D * 2);
 
-    EXPECT_TRUE(loom_dsv41_hc_mixes(stream, d_x, static_cast<float*>(d_fn), static_cast<float*>(d_sc),
-                                    static_cast<float*>(d_bs), T, HC, D, 1e-20f, 20, 1e-6f,
-                                    static_cast<float*>(d_mx), static_cast<float*>(d_pre),
-                                    static_cast<float*>(d_post), static_cast<float*>(d_comb)) == 0);
-    EXPECT_TRUE(loom_dsv41_hc_post_bf16(stream, d_sub, d_x, static_cast<float*>(d_post),
-                                        static_cast<float*>(d_comb), T, HC, D, d_out) == 0);
+    EXPECT_TRUE(loom_dev_get_ext_dsv41()->hc_mixes(stream, d_x, static_cast<float*>(d_fn), static_cast<float*>(d_sc), static_cast<float*>(d_bs), T, HC, D, 1e-20f, 20, 1e-6f, static_cast<float*>(d_mx), static_cast<float*>(d_pre), static_cast<float*>(d_post), static_cast<float*>(d_comb)) == 0);
+    EXPECT_TRUE(loom_dev_get_ext_dsv41()->hc_post_bf16(stream, d_sub, d_x, static_cast<float*>(d_post), static_cast<float*>(d_comb), T, HC, D, d_out) == 0);
     loom_cuda_stream_sync(stream);
 
     std::vector<float> comb(T * HC * HC), post(T * HC);
@@ -2271,10 +2197,8 @@ void test_cuda_dsv41_suite() {
     void* d_pos = alloc_h2d(pos_h, 12);
     void* d_cos = alloc_h2d(cos_t.data(), cos_t.size() * 4);
     void* d_sin = alloc_h2d(sin_t.data(), sin_t.size() * 4);
-    EXPECT_TRUE(loom_dsv41_rope_tail_complex_bf16(stream, d_x, static_cast<int32_t*>(d_pos), T, HC, D, 64,
-                                                  static_cast<float*>(d_cos), static_cast<float*>(d_sin), 0) == 0);
-    EXPECT_TRUE(loom_dsv41_rope_tail_complex_bf16(stream, d_x, static_cast<int32_t*>(d_pos), T, HC, D, 64,
-                                                  static_cast<float*>(d_cos), static_cast<float*>(d_sin), 1) == 0);
+    EXPECT_TRUE(loom_dev_get_ext_dsv41()->rope_tail_complex_bf16(stream, d_x, static_cast<int32_t*>(d_pos), T, HC, D, 64, static_cast<float*>(d_cos), static_cast<float*>(d_sin), 0) == 0);
+    EXPECT_TRUE(loom_dev_get_ext_dsv41()->rope_tail_complex_bf16(stream, d_x, static_cast<int32_t*>(d_pos), T, HC, D, 64, static_cast<float*>(d_cos), static_cast<float*>(d_sin), 1) == 0);
     loom_cuda_stream_sync(stream);
     std::vector<uint16_t> x_rt(T * HC * D);
     EXPECT_TRUE(loom_cuda_memcpy_d2h(stream, x_rt.data(), d_x, x_rt.size() * 2) == 0);
@@ -2319,10 +2243,7 @@ void test_cuda_dsv41_suite() {
     void* d_o = alloc_h2d(nullptr, T * H * D * 2);
 
     const float scale = 1.0f / std::sqrt(static_cast<float>(D));
-    EXPECT_TRUE(loom_dsv41_sparse_attn_bf16(
-                    stream, d_q, d_kw, win_len, d_kn, d_kc, static_cast<float*>(d_sk),
-                    static_cast<int32_t*>(d_wi), win_k, static_cast<int32_t*>(d_ci), comp_k,
-                    T, H, D, scale, d_o) == 0);
+    EXPECT_TRUE(loom::runtime::call_desc(loom_dev_get_ext_dsv41()->sparse_attn_bf16, stream, LoomDsv41SparseAttnDesc{.q_bf16 = d_q, .kv_win = d_kw, .win_len = win_len, .kv_new = d_kn, .kv_comp = d_kc, .attn_sink_f32 = static_cast<float*>(d_sk), .win_idxs_dev = static_cast<int32_t*>(d_wi), .win_k = win_k, .comp_idxs_dev = static_cast<int32_t*>(d_ci), .comp_k = comp_k, .num_tokens = T, .num_heads = H, .head_dim = D, .softmax_scale = scale, .out_bf16 = d_o}) == 0);
     loom_cuda_stream_sync(stream);
 
     std::vector<uint16_t> out(T * H * D);
@@ -2386,10 +2307,7 @@ void test_cuda_dsv41_suite() {
     void* d_cm = alloc_h2d(nullptr, T * comp_tot);
     void* d_tk = alloc_h2d(nullptr, T * topk * 4);
 
-    EXPECT_TRUE(loom_dsv41_indexer_score_topk(
-                    stream, d_q, d_k, d_w, 38, T, 1, comp_tot, H, D, topk,
-                    /*is_cand_src=*/1, /*uses_cand=*/0, /*cand_topk_blk=*/3, /*cand_blk_sz=*/8,
-                    static_cast<float*>(d_sc), static_cast<uint8_t*>(d_cm), static_cast<int32_t*>(d_tk)) == 0);
+    EXPECT_TRUE(loom::runtime::call_desc(loom_dev_get_ext_dsv41()->indexer_score_topk, stream, LoomDsv41IndexerDesc{.q_bf16 = d_q, .k_cache = d_k, .weights_bf16 = d_w, .start_pos = 38, .num_tokens = T, .compress_ratio = 1, .compress_total = comp_tot, .index_n_heads = H, .index_head_dim = D, .index_topk = topk, .is_candidate_source = /*is_cand_src=*/1, .uses_candidates = /*uses_cand=*/0, .candidate_topk_blocks = /*cand_topk_blk=*/3, .candidate_block_size = /*cand_blk_sz=*/8, .scratch_scores_f32 = static_cast<float*>(d_sc), .candidates_mask_u8 = static_cast<uint8_t*>(d_cm), .out_topk_idxs = static_cast<int32_t*>(d_tk)}) == 0);
     loom_cuda_stream_sync(stream);
 
     std::vector<int32_t> tk(T * topk);
@@ -2419,9 +2337,7 @@ void test_cuda_dsv41_suite() {
     void* d_bs = alloc_h2d(bias.data(), bias.size() * 4);
     void* d_ids = alloc_h2d(nullptr, T * K_e * 4);
     void* d_wts = alloc_h2d(nullptr, T * K_e * 4);
-    EXPECT_TRUE(loom_dsv41_gate_sqrtsoftplus_topk(
-                    stream, static_cast<float*>(d_lg), static_cast<float*>(d_bs),
-                    T, E, K_e, 1.0f, 1.5f, static_cast<int32_t*>(d_ids), static_cast<float*>(d_wts)) == 0);
+    EXPECT_TRUE(loom_dev_get_ext_dsv41()->gate_sqrtsoftplus_topk(stream, static_cast<float*>(d_lg), static_cast<float*>(d_bs), T, E, K_e, 1.0f, 1.5f, static_cast<int32_t*>(d_ids), static_cast<float*>(d_wts)) == 0);
     loom_cuda_stream_sync(stream);
     std::vector<int32_t> ids(T * K_e);
     std::vector<float> wts(T * K_e);
@@ -2480,24 +2396,18 @@ void test_cuda_dsv41_suite() {
       void* d_out_pk = alloc_h2d(nullptr, T * H * D * 2);
 
       /* Pack directly from raw BF16 BEFORE in-place fake quant */
-      EXPECT_TRUE(loom_dsv41_quant_pack_mxfp8_kv(stream, d_kw_bf16, win_len, D, d_kw_mx8) == 0);
-      EXPECT_TRUE(loom_dsv41_quant_pack_mxfp8_kv(stream, d_kn_bf16, new_len, D, d_kn_mx8) == 0);
-      EXPECT_TRUE(loom_dsv41_quant_pack_nvfp4_kv(stream, d_kc_bf16, comp_len, D, d_kc_nv4) == 0);
+      EXPECT_TRUE(loom_dev_get_ext_dsv41()->quant_pack_mxfp8_kv(stream, d_kw_bf16, win_len, D, d_kw_mx8) == 0);
+      EXPECT_TRUE(loom_dev_get_ext_dsv41()->quant_pack_mxfp8_kv(stream, d_kn_bf16, new_len, D, d_kn_mx8) == 0);
+      EXPECT_TRUE(loom_dev_get_ext_dsv41()->quant_pack_nvfp4_kv(stream, d_kc_bf16, comp_len, D, d_kc_nv4) == 0);
 
       /* Reference path: existing in-place fake quant (mode=0 SWA, mode=1 compress_kv) + BF16 sparse attn */
-      EXPECT_TRUE(loom_dsv41_act_quant_inplace_bf16(stream, d_kw_bf16, win_len, D, /*mode=*/0) == 0);
-      EXPECT_TRUE(loom_dsv41_act_quant_inplace_bf16(stream, d_kn_bf16, new_len, D, /*mode=*/0) == 0);
-      EXPECT_TRUE(loom_dsv41_act_quant_inplace_bf16(stream, d_kc_bf16, comp_len, D, /*mode=*/1) == 0);
+      EXPECT_TRUE(loom_dev_get_ext_dsv41()->act_quant_inplace_bf16(stream, d_kw_bf16, win_len, D, /*mode=*/0) == 0);
+      EXPECT_TRUE(loom_dev_get_ext_dsv41()->act_quant_inplace_bf16(stream, d_kn_bf16, new_len, D, /*mode=*/0) == 0);
+      EXPECT_TRUE(loom_dev_get_ext_dsv41()->act_quant_inplace_bf16(stream, d_kc_bf16, comp_len, D, /*mode=*/1) == 0);
 
       const float scale = 1.0f / std::sqrt(static_cast<float>(D));
-      EXPECT_TRUE(loom_dsv41_sparse_attn_bf16(
-                      stream, d_q, d_kw_bf16, win_len, d_kn_bf16, d_kc_bf16,
-                      static_cast<float*>(d_sk), static_cast<int32_t*>(d_wi), win_k,
-                      static_cast<int32_t*>(d_ci), comp_k, T, H, D, scale, d_out_ref) == 0);
-      EXPECT_TRUE(loom_dsv41_sparse_attn_packed(
-                      stream, d_q, d_kw_mx8, win_len, d_kn_mx8, d_kc_nv4,
-                      static_cast<float*>(d_sk), static_cast<int32_t*>(d_wi), win_k,
-                      static_cast<int32_t*>(d_ci), comp_k, T, H, D, scale, d_out_pk) == 0);
+      EXPECT_TRUE(loom::runtime::call_desc(loom_dev_get_ext_dsv41()->sparse_attn_bf16, stream, LoomDsv41SparseAttnDesc{.q_bf16 = d_q, .kv_win = d_kw_bf16, .win_len = win_len, .kv_new = d_kn_bf16, .kv_comp = d_kc_bf16, .attn_sink_f32 = static_cast<float*>(d_sk), .win_idxs_dev = static_cast<int32_t*>(d_wi), .win_k = win_k, .comp_idxs_dev = static_cast<int32_t*>(d_ci), .comp_k = comp_k, .num_tokens = T, .num_heads = H, .head_dim = D, .softmax_scale = scale, .out_bf16 = d_out_ref}) == 0);
+      EXPECT_TRUE(loom::runtime::call_desc(loom_dev_get_ext_dsv41()->sparse_attn_packed, stream, LoomDsv41SparseAttnDesc{.q_bf16 = d_q, .kv_win = d_kw_mx8, .win_len = win_len, .kv_new = d_kn_mx8, .kv_comp = d_kc_nv4, .attn_sink_f32 = static_cast<float*>(d_sk), .win_idxs_dev = static_cast<int32_t*>(d_wi), .win_k = win_k, .comp_idxs_dev = static_cast<int32_t*>(d_ci), .comp_k = comp_k, .num_tokens = T, .num_heads = H, .head_dim = D, .softmax_scale = scale, .out_bf16 = d_out_pk}) == 0);
       loom_cuda_stream_sync(stream);
 
       std::vector<uint16_t> h_ref(T * H * D), h_pk(T * H * D);
@@ -2545,24 +2455,13 @@ void test_cuda_dsv41_suite() {
     void* d_sp = alloc_h2d(&start_pos_val, sizeof(int32_t));
 
     /* Pack first 38 rows directly, then scatter last 2 rows via devpos! */
-    EXPECT_TRUE(loom_dsv41_quant_pack_mxfp4_kv(stream, d_k_bf16, 38, ID, d_k_mx4) == 0);
-    EXPECT_TRUE(loom_dsv41_quant_pack_mxfp4_kv_devpos(
-                    stream, static_cast<const uint8_t*>(d_k_bf16) + 38ULL * ID * 2ULL,
-                    static_cast<const int32_t*>(d_sp), 2, 1, ID, d_k_mx4) == 0);
-    EXPECT_TRUE(loom_dsv41_act_quant_inplace_bf16(stream, d_k_bf16, comp_tot, ID, /*mode=*/2) == 0);
+    EXPECT_TRUE(loom_dev_get_ext_dsv41()->quant_pack_mxfp4_kv(stream, d_k_bf16, 38, ID, d_k_mx4) == 0);
+    EXPECT_TRUE(loom_dev_get_ext_dsv41()->quant_pack_mxfp4_kv_devpos(stream, static_cast<const uint8_t*>(d_k_bf16) + 38ULL * ID * 2ULL, static_cast<const int32_t*>(d_sp), 2, 1, ID, d_k_mx4) == 0);
+    EXPECT_TRUE(loom_dev_get_ext_dsv41()->act_quant_inplace_bf16(stream, d_k_bf16, comp_tot, ID, /*mode=*/2) == 0);
 
-    EXPECT_TRUE(loom_dsv41_indexer_score_topk(
-                    stream, d_q, d_k_bf16, d_w, start_pos_val, T, 1, comp_tot, H, ID, topk,
-                    1, 0, 3, 8, static_cast<float*>(d_sc_ref), static_cast<uint8_t*>(d_cm_ref),
-                    static_cast<int32_t*>(d_tk_ref)) == 0);
-    EXPECT_TRUE(loom_dsv41_indexer_score_topk_mxfp4(
-                    stream, d_q, d_k_mx4, d_w, start_pos_val, T, 1, comp_tot, H, ID, topk,
-                    1, 0, 3, 8, static_cast<float*>(d_sc_pk), static_cast<uint8_t*>(d_cm_pk),
-                    static_cast<int32_t*>(d_tk_pk)) == 0);
-    EXPECT_TRUE(loom_dsv41_indexer_score_topk_mxfp4_devpos(
-                    stream, d_q, d_k_mx4, d_w, static_cast<const int32_t*>(d_sp), T, 1, comp_tot, H, ID, topk,
-                    1, 0, 3, 8, static_cast<float*>(d_sc_dp), static_cast<uint8_t*>(d_cm_dp),
-                    static_cast<int32_t*>(d_tk_dp)) == 0);
+    EXPECT_TRUE(loom::runtime::call_desc(loom_dev_get_ext_dsv41()->indexer_score_topk, stream, LoomDsv41IndexerDesc{.q_bf16 = d_q, .k_cache = d_k_bf16, .weights_bf16 = d_w, .start_pos = start_pos_val, .num_tokens = T, .compress_ratio = 1, .compress_total = comp_tot, .index_n_heads = H, .index_head_dim = ID, .index_topk = topk, .is_candidate_source = 1, .uses_candidates = 0, .candidate_topk_blocks = 3, .candidate_block_size = 8, .scratch_scores_f32 = static_cast<float*>(d_sc_ref), .candidates_mask_u8 = static_cast<uint8_t*>(d_cm_ref), .out_topk_idxs = static_cast<int32_t*>(d_tk_ref)}) == 0);
+    EXPECT_TRUE(loom::runtime::call_desc(loom_dev_get_ext_dsv41()->indexer_score_topk_mxfp4, stream, LoomDsv41IndexerDesc{.q_bf16 = d_q, .k_cache = d_k_mx4, .weights_bf16 = d_w, .start_pos = start_pos_val, .num_tokens = T, .compress_ratio = 1, .compress_total = comp_tot, .index_n_heads = H, .index_head_dim = ID, .index_topk = topk, .is_candidate_source = 1, .uses_candidates = 0, .candidate_topk_blocks = 3, .candidate_block_size = 8, .scratch_scores_f32 = static_cast<float*>(d_sc_pk), .candidates_mask_u8 = static_cast<uint8_t*>(d_cm_pk), .out_topk_idxs = static_cast<int32_t*>(d_tk_pk)}) == 0);
+    EXPECT_TRUE(loom::runtime::call_desc(loom_dev_get_ext_dsv41()->indexer_score_topk_mxfp4_devpos, stream, LoomDsv41IndexerDesc{.q_bf16 = d_q, .k_cache = d_k_mx4, .weights_bf16 = d_w, .start_pos_dev = static_cast<const int32_t*>(d_sp), .num_tokens = T, .compress_ratio = 1, .compress_total = comp_tot, .index_n_heads = H, .index_head_dim = ID, .index_topk = topk, .is_candidate_source = 1, .uses_candidates = 0, .candidate_topk_blocks = 3, .candidate_block_size = 8, .scratch_scores_f32 = static_cast<float*>(d_sc_dp), .candidates_mask_u8 = static_cast<uint8_t*>(d_cm_dp), .out_topk_idxs = static_cast<int32_t*>(d_tk_dp)}) == 0);
     loom_cuda_stream_sync(stream);
 
     std::vector<float> sc_ref(T * comp_tot), sc_pk(T * comp_tot), sc_dp(T * comp_tot);
@@ -2621,12 +2520,9 @@ void test_cuda_dsv41_suite() {
     void* d_tail_pos = alloc_h2d(&tail_start, sizeof(int32_t));
     void* d_early_pos = alloc_h2d(&early_pos, sizeof(int32_t));
 
-    EXPECT_TRUE(loom_dsv41_quant_pack_mxfp4_kv_devpos(
-                    stream, d_early_ik, static_cast<const int32_t*>(d_early_pos), 1, 1, ID, d_k_mx4) == 0);
-    EXPECT_TRUE(loom_dsv41_quant_pack_mxfp4_kv_devpos(
-                    stream, d_tail_ik, static_cast<const int32_t*>(d_tail_pos), 6, 1, ID, d_k_mx4) == 0);
-    EXPECT_TRUE(loom_dsv41_quant_pack_nvfp4_kv_devpos(
-                    stream, d_tail_kv, static_cast<const int32_t*>(d_tail_pos), 6, 1, HD, d_kv_nv4) == 0);
+    EXPECT_TRUE(loom_dev_get_ext_dsv41()->quant_pack_mxfp4_kv_devpos(stream, d_early_ik, static_cast<const int32_t*>(d_early_pos), 1, 1, ID, d_k_mx4) == 0);
+    EXPECT_TRUE(loom_dev_get_ext_dsv41()->quant_pack_mxfp4_kv_devpos(stream, d_tail_ik, static_cast<const int32_t*>(d_tail_pos), 6, 1, ID, d_k_mx4) == 0);
+    EXPECT_TRUE(loom_dev_get_ext_dsv41()->quant_pack_nvfp4_kv_devpos(stream, d_tail_kv, static_cast<const int32_t*>(d_tail_pos), 6, 1, HD, d_kv_nv4) == 0);
 
     std::vector<uint16_t> q(static_cast<size_t>(T) * H * ID, f32_to_bf16(0.0f));
     std::vector<uint16_t> w(static_cast<size_t>(T) * H, f32_to_bf16(1.0f));
@@ -2643,14 +2539,8 @@ void test_cuda_dsv41_suite() {
     void* d_q_start = alloc_h2d(&q_start, sizeof(int32_t));
 
     /* Test BOTH host-pos grid-stride path AND devpos CUDA-Graph path at pos=1,048,574..1,048,575! */
-    EXPECT_TRUE(loom_dsv41_indexer_score_topk_mxfp4(
-                    stream, d_q, d_k_mx4, d_w, q_start, T, 1, kCtx1M, H, ID, TOPK,
-                    1, 0, 64, 8, static_cast<float*>(d_sc), static_cast<uint8_t*>(d_cm),
-                    static_cast<int32_t*>(d_tk_host)) == 0);
-    EXPECT_TRUE(loom_dsv41_indexer_score_topk_mxfp4_devpos(
-                    stream, d_q, d_k_mx4, d_w, static_cast<const int32_t*>(d_q_start), T, 1, kCtx1M, H, ID, TOPK,
-                    1, 0, 64, 8, static_cast<float*>(d_sc), static_cast<uint8_t*>(d_cm),
-                    static_cast<int32_t*>(d_tk_dev)) == 0);
+    EXPECT_TRUE(loom::runtime::call_desc(loom_dev_get_ext_dsv41()->indexer_score_topk_mxfp4, stream, LoomDsv41IndexerDesc{.q_bf16 = d_q, .k_cache = d_k_mx4, .weights_bf16 = d_w, .start_pos = q_start, .num_tokens = T, .compress_ratio = 1, .compress_total = kCtx1M, .index_n_heads = H, .index_head_dim = ID, .index_topk = TOPK, .is_candidate_source = 1, .uses_candidates = 0, .candidate_topk_blocks = 64, .candidate_block_size = 8, .scratch_scores_f32 = static_cast<float*>(d_sc), .candidates_mask_u8 = static_cast<uint8_t*>(d_cm), .out_topk_idxs = static_cast<int32_t*>(d_tk_host)}) == 0);
+    EXPECT_TRUE(loom::runtime::call_desc(loom_dev_get_ext_dsv41()->indexer_score_topk_mxfp4_devpos, stream, LoomDsv41IndexerDesc{.q_bf16 = d_q, .k_cache = d_k_mx4, .weights_bf16 = d_w, .start_pos_dev = static_cast<const int32_t*>(d_q_start), .num_tokens = T, .compress_ratio = 1, .compress_total = kCtx1M, .index_n_heads = H, .index_head_dim = ID, .index_topk = TOPK, .is_candidate_source = 1, .uses_candidates = 0, .candidate_topk_blocks = 64, .candidate_block_size = 8, .scratch_scores_f32 = static_cast<float*>(d_sc), .candidates_mask_u8 = static_cast<uint8_t*>(d_cm), .out_topk_idxs = static_cast<int32_t*>(d_tk_dev)}) == 0);
     loom_cuda_stream_sync(stream);
 
     std::vector<int32_t> tk_host(T * TOPK), tk_dev(T * TOPK);
@@ -2682,10 +2572,7 @@ void test_cuda_dsv41_suite() {
     void* d_sk = alloc_h2d(&sink0, sizeof(float));
     void* d_kw_dummy = alloc_h2d(nullptr, loom_dsv41_mxfp8_kv_row_bytes(HD));
     void* d_ao = alloc_h2d(nullptr, HD * 2);
-    EXPECT_TRUE(loom_dsv41_sparse_attn_packed(
-                    stream, d_aq, d_kw_dummy, 1, d_kw_dummy, d_kv_nv4,
-                    static_cast<float*>(d_sk), nullptr, 0,
-                    static_cast<int32_t*>(d_cidx), 6, 1, 1, HD, 1.0f, d_ao) == 0);
+    EXPECT_TRUE(loom::runtime::call_desc(loom_dev_get_ext_dsv41()->sparse_attn_packed, stream, LoomDsv41SparseAttnDesc{.q_bf16 = d_aq, .kv_win = d_kw_dummy, .win_len = 1, .kv_new = d_kw_dummy, .kv_comp = d_kv_nv4, .attn_sink_f32 = static_cast<float*>(d_sk), .win_idxs_dev = nullptr, .win_k = 0, .comp_idxs_dev = static_cast<int32_t*>(d_cidx), .comp_k = 6, .num_tokens = 1, .num_heads = 1, .head_dim = HD, .softmax_scale = 1.0f, .out_bf16 = d_ao}) == 0);
     std::vector<uint16_t> h_ao(HD);
     EXPECT_TRUE(loom_cuda_memcpy_d2h(stream, h_ao.data(), d_ao, h_ao.size() * 2) == 0);
     loom_cuda_stream_sync(stream);
@@ -2728,16 +2615,13 @@ void test_cuda_dsv41_suite() {
       for (int M : {1, 6}) {
         const int iters = std::max(copies * 2, 40);
         for (int i = 0; i < 4; ++i) {
-          loom_dsv41_fp8_b32_gemm_bf16(stream, da_f8, da_sc, dw_pool, ds_pool, M, s.N, s.K, 0.0f, do_bf);
+          loom_dev_get_ext_dsv41()->fp8_b32_gemm_bf16(stream, da_f8, da_sc, dw_pool, ds_pool, M, s.N, s.K, 0.0f, do_bf);
         }
         loom_cuda_stream_sync(stream);
         const auto t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < iters; ++i) {
           const int c = i % copies;
-          loom_dsv41_fp8_b32_gemm_bf16(stream, da_f8, da_sc,
-              static_cast<const uint8_t*>(dw_pool) + static_cast<size_t>(c) * w_b,
-              static_cast<const uint8_t*>(ds_pool) + static_cast<size_t>(c) * sc_b,
-              M, s.N, s.K, 0.0f, do_bf);
+          loom_dev_get_ext_dsv41()->fp8_b32_gemm_bf16(stream, da_f8, da_sc, static_cast<const uint8_t*>(dw_pool) + static_cast<size_t>(c) * w_b, static_cast<const uint8_t*>(ds_pool) + static_cast<size_t>(c) * sc_b, M, s.N, s.K, 0.0f, do_bf);
         }
         loom_cuda_stream_sync(stream);
         const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / iters;
@@ -2756,15 +2640,12 @@ void test_cuda_dsv41_suite() {
       void* ds_o = alloc_h2d(nullptr, static_cast<size_t>(max_m) * 1024);
       for (int M : {1, 6}) {
         const int iters = 40;
-        for (int i = 0; i < 4; ++i) loom_dsv41_wo_a_grouped_mxfp8_bf16(stream, da_o, ds_o, dw_pool, ds_pool, M, 8, 1024, 4096, do_bf);
+        for (int i = 0; i < 4; ++i) loom_dev_get_ext_dsv41()->wo_a_grouped_mxfp8_bf16(stream, da_o, ds_o, dw_pool, ds_pool, M, 8, 1024, 4096, do_bf);
         loom_cuda_stream_sync(stream);
         const auto t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < iters; ++i) {
           const int c = i % copies;
-          loom_dsv41_wo_a_grouped_mxfp8_bf16(stream, da_o, ds_o,
-              static_cast<const uint8_t*>(dw_pool) + static_cast<size_t>(c) * w_b,
-              static_cast<const uint8_t*>(ds_pool) + static_cast<size_t>(c) * sc_b,
-              M, 8, 1024, 4096, do_bf);
+          loom_dev_get_ext_dsv41()->wo_a_grouped_mxfp8_bf16(stream, da_o, ds_o, static_cast<const uint8_t*>(dw_pool) + static_cast<size_t>(c) * w_b, static_cast<const uint8_t*>(ds_pool) + static_cast<size_t>(c) * sc_b, M, 8, 1024, 4096, do_bf);
         }
         loom_cuda_stream_sync(stream);
         const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / iters;
@@ -2804,9 +2685,7 @@ void test_cuda_dsv41_suite() {
                 int a = g * me + m;
                 toks[a] = m; slots[a] = a; eids[a] = (i * ng + g) % kPoolE;
               }
-            loom_dsv41_mxfp4_moe_assigns_bf16_ex(stream, d_xf, d_xs, eps.data(), kPoolE,
-                toks.data(), slots.data(), eids.data(), wts.data(), ng * me, H, I, 10.0f,
-                LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP, d_mbf, d_mf8, d_msc, d_out);
+            loom::runtime::call_desc(loom_dev_get_ext_dsv41()->mxfp4_moe_assigns_bf16, stream, LoomRoutedMoeDesc{.weight_dtype = LOOM_DTYPE_MXFP4_E2M1, .scale_layout = LOOM_SCALE_BLOCK32_UE8M0, .act_kind = LOOM_ACT_CLAMPED_SWIGLU, .flags = LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP, .act_ptr = d_xf, .act_scale_ptr = d_xs, .expert_ptrs = eps.data(), .num_experts = kPoolE, .assign_toks = toks.data(), .assign_slots = slots.data(), .assign_eids = eids.data(), .assign_weights = wts.data(), .num_assigns = ng * me, .hidden_dim = H, .inter_dim = I, .swiglu_limit = 10.0f, .mid_bf16 = d_mbf, .mid_q = d_mf8, .mid_scale = d_msc, .out_slots_bf16 = d_out});
           }
           loom_cuda_stream_sync(stream);
           const auto t0 = std::chrono::steady_clock::now();
@@ -2816,9 +2695,7 @@ void test_cuda_dsv41_suite() {
                 int a = g * me + m;
                 toks[a] = m; slots[a] = a; eids[a] = (i * ng + g) % kPoolE;
               }
-            loom_dsv41_mxfp4_moe_assigns_bf16_ex(stream, d_xf, d_xs, eps.data(), kPoolE,
-                toks.data(), slots.data(), eids.data(), wts.data(), ng * me, H, I, 10.0f,
-                LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP, d_mbf, d_mf8, d_msc, d_out);
+            loom::runtime::call_desc(loom_dev_get_ext_dsv41()->mxfp4_moe_assigns_bf16, stream, LoomRoutedMoeDesc{.weight_dtype = LOOM_DTYPE_MXFP4_E2M1, .scale_layout = LOOM_SCALE_BLOCK32_UE8M0, .act_kind = LOOM_ACT_CLAMPED_SWIGLU, .flags = LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP, .act_ptr = d_xf, .act_scale_ptr = d_xs, .expert_ptrs = eps.data(), .num_experts = kPoolE, .assign_toks = toks.data(), .assign_slots = slots.data(), .assign_eids = eids.data(), .assign_weights = wts.data(), .num_assigns = ng * me, .hidden_dim = H, .inter_dim = I, .swiglu_limit = 10.0f, .mid_bf16 = d_mbf, .mid_q = d_mf8, .mid_scale = d_msc, .out_slots_bf16 = d_out});
           }
           loom_cuda_stream_sync(stream);
           const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / iters;

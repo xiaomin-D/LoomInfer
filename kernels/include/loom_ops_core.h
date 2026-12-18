@@ -8,11 +8,7 @@ extern "C" {
 #endif
 
 /* ============================================================================
- * Loom Kernel Layer 2: Orthogonal Pure-C11 Descriptor-Driven Compute ABI
- *
- * Unifies dense quantized GEMMs and routed MoE execution behind flat POD
- * descriptors so adding new models, quantization formats, or GPU backends
- * avoids combinatorial C function explosion.
+ * Loom Kernel Layer 2: Descriptor-Driven Routed MoE ABI
  * ============================================================================ */
 
 enum LoomQuantDtype {
@@ -42,38 +38,9 @@ enum LoomActKind {
   LOOM_ACT_CLAMPED_SWIGLU = 3
 };
 
-typedef struct LoomQuantGemmDesc {
-  const void* a_ptr;          /* [M, K] (or [M, num_groups * K] when grouped) */
-  const void* a_scale_ptr;    /* Activation block scales (NULL if BF16/FP32) */
-  int32_t a_dtype;            /* LoomQuantDtype */
-  int32_t a_scale_layout;     /* LoomScaleLayout */
-  int32_t a_row_stride;       /* Elements per row (0 -> default K * num_groups) */
-  int32_t a_scale_stride;     /* Scale elements per row (0 -> default) */
-
-  const void* b_ptr;          /* [N, K] row-major weight matrix */
-  const void* b_scale_ptr;    /* Weight scales (NULL if BF16 or per-tensor F32) */
-  int32_t b_dtype;            /* LoomQuantDtype */
-  int32_t b_scale_layout;     /* LoomScaleLayout */
-  float b_tensor_scale;       /* Per-tensor alpha / weight_scale_2 (default 1.0) */
-
-  const void* bias_ptr;       /* Optional [N] bias (NULL if unused) */
-  void* out_ptr;              /* [M, N] output buffer */
-  int32_t out_dtype;          /* LoomQuantDtype (LOOM_DTYPE_BF16 or LOOM_DTYPE_FP32) */
-
-  int32_t m;
-  int32_t n;
-  int32_t k;                  /* Per-group K dimension */
-  int32_t num_groups;         /* 1 = standard GEMM; >1 = grouped GEMM (e.g., DSV4.1 wo_a) */
-  float alpha;                /* Output multiplier (0.0 treated as 1.0 for convenience) */
-  float beta;                 /* Residual accumulation multiplier (0.0 overwrite, 1.0 add) */
-} LoomQuantGemmDesc;
-
-/* Unified descriptor-driven Quantized GEMM dispatcher (BF16 / FP8-W8A16 / FP8-G32 / MXFP8-32x32 / NVFP4). */
-LOOM_CUDA_API int32_t loom_op_quant_gemm(void* stream, const LoomQuantGemmDesc* desc);
-
 enum LoomMoeFlags {
   LOOM_MOE_FLAG_NONE                  = 0u,
-  LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP = (1u << 0) /* Force 0-ULP GPU==CPU cross-tier parity (Path C hybrid) */
+  LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP = (1u << 0)
 };
 
 typedef struct LoomRoutedMoeDesc {
@@ -82,9 +49,9 @@ typedef struct LoomRoutedMoeDesc {
   int32_t act_kind;           /* LOOM_ACT_CLAMPED_SWIGLU or LOOM_ACT_SILU */
   uint32_t flags;             /* Bitmask of LoomMoeFlags */
 
-  const void* act_ptr;        /* [T, hidden_dim] activations (MXFP8 or BF16 depending on weight_dtype) */
-  const void* act_scale_ptr;  /* [T, hidden_dim/32] UE8M0 scales (MXFP4) or NULL */
-  const void* expert_ptrs;    /* Array of LoomMxfp4ExpertPtrs[num_experts] (for MXFP4) */
+  const void* act_ptr;        /* [T, hidden_dim] activations */
+  const void* act_scale_ptr;  /* [T, hidden_dim/32] UE8M0 scales or NULL */
+  const void* expert_ptrs;    /* Array of model-specific expert pointer structs */
   int32_t num_experts;
 
   const int32_t* assign_toks;    /* [num_assigns] token indices */
@@ -103,8 +70,11 @@ typedef struct LoomRoutedMoeDesc {
   void* out_slots_bf16;       /* Output [total_slots, hidden_dim] BF16 */
 } LoomRoutedMoeDesc;
 
-/* Unified descriptor-driven Routed MoE dispatcher (currently MXFP4 SM120; extensible to NVFP4/FP8). */
-LOOM_CUDA_API int32_t loom_op_routed_moe(void* stream, const LoomRoutedMoeDesc* desc);
+/* Unified descriptor-driven Routed MoE dispatcher (routes through optional backend extension).
+ * Returns 0 on success, -1 on invalid arguments, or LOOM_OP_UNSUPPORTED when the active backend
+ * does not support the requested dtype/scale combination. */
+#define LOOM_OP_UNSUPPORTED (-99)
+LOOM_DEVICE_API int32_t loom_op_routed_moe(void* stream, const LoomRoutedMoeDesc* desc);
 
 #ifdef __cplusplus
 }

@@ -54,13 +54,8 @@ LoomStatus Dsv41FlashModel::run_moe(const Dsv41LayerGpu& layer,
       uint8_t* dpkt = static_cast<uint8_t*>(d_router_pkt_.ptr);
       if (loom_cuda_gemm_bf16_f32out(compute_stream_, x_bf16, layer.gate_weight.ptr,
                                      T, E, D, 1.0f, 0.0f, static_cast<float*>(d_gate_logits_.ptr)) != 0 ||
-          loom_dsv41_gate_sqrtsoftplus_topk(compute_stream_,
-                                            static_cast<const float*>(d_gate_logits_.ptr),
-                                            static_cast<const float*>(layer.gate_bias.ptr),
-                                            T, E, K, cfg_.gate_temp, cfg_.routed_scaling_factor,
-                                            reinterpret_cast<int32_t*>(dpkt + kRouterPktIdsOff),
-                                            reinterpret_cast<float*>(dpkt + kRouterPktWtsOff)) != 0 ||
-          loom_dsv41_act_quant_mxfp8(compute_stream_, x_bf16, T, D, dev_act_fp8, dev_act_sc) != 0 ||
+          dsv41_ops_->gate_sqrtsoftplus_topk(compute_stream_, static_cast<const float*>(d_gate_logits_.ptr), static_cast<const float*>(layer.gate_bias.ptr), T, E, K, cfg_.gate_temp, cfg_.routed_scaling_factor, reinterpret_cast<int32_t*>(dpkt + kRouterPktIdsOff), reinterpret_cast<float*>(dpkt + kRouterPktWtsOff)) != 0 ||
+          dsv41_ops_->act_quant_mxfp8(compute_stream_, x_bf16, T, D, dev_act_fp8, dev_act_sc) != 0 ||
           loom_cuda_memcpy_d2h(compute_stream_, h_router_pkt_pin_.data(), dpkt, pkt_b) != 0) {
         return LOOM_ERR_CUDA;
       }
@@ -86,14 +81,8 @@ LoomStatus Dsv41FlashModel::run_moe(const Dsv41LayerGpu& layer,
     /* 1. Router + single MXFP8 quantize of x_bf16 shared across shared expert + ALL routed experts! */
     if (loom_cuda_gemm_bf16_f32out(compute_stream_, x_bf16, layer.gate_weight.ptr,
                                    T, E, D, 1.0f, 0.0f, static_cast<float*>(d_gate_logits_.ptr)) != 0 ||
-        loom_dsv41_gate_sqrtsoftplus_topk(compute_stream_,
-                                          static_cast<const float*>(d_gate_logits_.ptr),
-                                          static_cast<const float*>(layer.gate_bias.ptr),
-                                          T, E, K, cfg_.gate_temp, cfg_.routed_scaling_factor,
-                                          static_cast<int32_t*>(d_topk_ids_.ptr),
-                                          static_cast<float*>(d_topk_weights_.ptr)) != 0 ||
-        loom_dsv41_act_quant_mxfp8(compute_stream_, x_bf16, T, D,
-                                   d_act_fp8_.ptr, d_act_ue8m0_.ptr) != 0) {
+        dsv41_ops_->gate_sqrtsoftplus_topk(compute_stream_, static_cast<const float*>(d_gate_logits_.ptr), static_cast<const float*>(layer.gate_bias.ptr), T, E, K, cfg_.gate_temp, cfg_.routed_scaling_factor, static_cast<int32_t*>(d_topk_ids_.ptr), static_cast<float*>(d_topk_weights_.ptr)) != 0 ||
+        dsv41_ops_->act_quant_mxfp8(compute_stream_, x_bf16, T, D, d_act_fp8_.ptr, d_act_ue8m0_.ptr) != 0) {
       return LOOM_ERR_CUDA;
     }
 
@@ -416,7 +405,9 @@ LoomStatus Dsv41FlashModel::run_moe(const Dsv41LayerGpu& layer,
     md.mid_q = d_moe_mid_fp8_.ptr;
     md.mid_scale = d_moe_mid_sc_.ptr;
     md.out_slots_bf16 = d_moe_slots_bf16_.ptr;
-    return (loom_op_routed_moe(compute_stream_, &md) == 0) ? LOOM_OK : LOOM_ERR_CUDA;
+    const int32_t rc = loom_op_routed_moe(compute_stream_, &md);
+    if (rc == 0) return LOOM_OK;
+    return (rc == LOOM_OP_UNSUPPORTED) ? LOOM_ERR_UNSUPPORTED_MODEL : LOOM_ERR_CUDA;
   };
 
   bool l1_launched = false;
@@ -433,8 +424,7 @@ LoomStatus Dsv41FlashModel::run_moe(const Dsv41LayerGpu& layer,
       if (lst != LOOM_OK) return lst;
       lst = run_linear(layer.shared_w3, x_bf16, dev_act_fp8, dev_act_sc, T, d_shared_u_.ptr);
       if (lst != LOOM_OK) return lst;
-      if (loom_dsv41_clamped_swiglu_bf16(compute_stream_, d_shared_g_.ptr, d_shared_u_.ptr,
-                                         static_cast<int64_t>(T) * I, cfg_.swiglu_limit, d_shared_mid_.ptr) != 0) {
+      if (dsv41_ops_->clamped_swiglu_bf16(compute_stream_, d_shared_g_.ptr, d_shared_u_.ptr, static_cast<int64_t>(T) * I, cfg_.swiglu_limit, d_shared_mid_.ptr) != 0) {
         return LOOM_ERR_CUDA;
       }
     }
@@ -990,14 +980,7 @@ LoomStatus Dsv41FlashModel::run_moe(const Dsv41LayerGpu& layer,
                 b_weights.push_back(a.weight);
               }
             }
-            if (loom_dsv41_mxfp4_moe_assigns_bf16_ex(
-                    compute_stream_, d_act_fp8_.ptr, d_act_ue8m0_.ptr,
-                    gpu_expert_ptrs_scratch_.data(), E,
-                    b_toks.data(), b_slots.data(), b_eids.data(), b_weights.data(),
-                    static_cast<int32_t>(b_slots.size()), D, I, cfg_.swiglu_limit,
-                    LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP,
-                    d_moe_mid_bf16_.ptr, d_moe_mid_fp8_.ptr, d_moe_mid_sc_.ptr,
-                    d_moe_slots_bf16_.ptr) != 0) {
+            if (loom::runtime::call_desc(dsv41_ops_->mxfp4_moe_assigns_bf16, compute_stream_, LoomRoutedMoeDesc{.weight_dtype = LOOM_DTYPE_MXFP4_E2M1, .scale_layout = LOOM_SCALE_BLOCK32_UE8M0, .act_kind = LOOM_ACT_CLAMPED_SWIGLU, .flags = LOOM_MOE_FLAG_STRICT_CROSS_TIER_0ULP, .act_ptr = d_act_fp8_.ptr, .act_scale_ptr = d_act_ue8m0_.ptr, .expert_ptrs = gpu_expert_ptrs_scratch_.data(), .num_experts = E, .assign_toks = b_toks.data(), .assign_slots = b_slots.data(), .assign_eids = b_eids.data(), .assign_weights = b_weights.data(), .num_assigns = static_cast<int32_t>(b_slots.size()), .hidden_dim = D, .inter_dim = I, .swiglu_limit = cfg_.swiglu_limit, .mid_bf16 = d_moe_mid_bf16_.ptr, .mid_q = d_moe_mid_fp8_.ptr, .mid_scale = d_moe_mid_sc_.ptr, .out_slots_bf16 = d_moe_slots_bf16_.ptr}) != 0) {
               return LOOM_ERR_CUDA;
             }
             half ^= 1;
@@ -1087,14 +1070,11 @@ LoomStatus Dsv41FlashModel::run_moe(const Dsv41LayerGpu& layer,
     if (st != LOOM_OK) return st;
   }
   if (hc_residual_bf16 && hc_post_f32 && hc_comb_f32 && hc_out_x_bf16) {
-    if (loom_dsv41_reduce_moe_hc_post_bf16(compute_stream_, d_moe_slots_bf16_.ptr, d_shared_out_.ptr,
-                                           hc_residual_bf16, hc_post_f32, hc_comb_f32,
-                                           T, K, static_cast<int32_t>(cfg_.hc_mult), D, hc_out_x_bf16) != 0) {
+    if (dsv41_ops_->reduce_moe_hc_post_bf16(compute_stream_, d_moe_slots_bf16_.ptr, d_shared_out_.ptr, hc_residual_bf16, hc_post_f32, hc_comb_f32, T, K, static_cast<int32_t>(cfg_.hc_mult), D, hc_out_x_bf16) != 0) {
       return LOOM_ERR_CUDA;
     }
   } else {
-    if (loom_dsv41_reduce_moe_slots_bf16(compute_stream_, d_moe_slots_bf16_.ptr, d_shared_out_.ptr,
-                                         T, K, D, out_bf16) != 0) {
+    if (dsv41_ops_->reduce_moe_slots_bf16(compute_stream_, d_moe_slots_bf16_.ptr, d_shared_out_.ptr, T, K, D, out_bf16) != 0) {
       return LOOM_ERR_CUDA;
     }
   }

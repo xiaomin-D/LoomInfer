@@ -13,20 +13,6 @@
 
 namespace loom::blocks {
 
-bool DFly2Drafter::cuda_graph_enabled() {
-  if (const auto tc = runtime::try_active_tuning_config()) {
-    return tc->cuda_graph;
-  }
-  return runtime::env_bool("LOOM_CUDA_GRAPH", true);
-}
-
-bool DFly2Drafter::fp8_enabled() {
-  if (const auto tc = runtime::try_active_tuning_config()) {
-    return tc->dfly2_fp8;
-  }
-  return runtime::env_bool("LOOM_DFLY2_FP8", true);
-}
-
 void DFly2Drafter::fill_tree_topology(int32_t K, DFly2TreeCandidates& out) {
   /* Static parent/depth map matching the 5 batched-M GPU tree expansion steps:
    *   Step 0 (M=1, top3 -> 0..2):   parents {-1, -1, -1}, depth 1
@@ -83,6 +69,11 @@ LoomStatus DFly2Drafter::load(const SafetensorsLoader& loader,
                               const DFly2Config& cfg_in,
                               uint64_t* vram_tracker) {
   reset();
+  hy4_ops_ = loom_dev_get_ext_hy4();
+  if (!hy4_ops_ || hy4_ops_->abi_version != LOOM_KERNEL_ABI_VERSION ||
+      hy4_ops_->struct_size < sizeof(LoomExtHy4Ops)) {
+    return LOOM_ERR_UNSUPPORTED_MODEL;
+  }
   cfg_ = cfg_in;
   vram_tracker_ = vram_tracker;
 
@@ -102,7 +93,11 @@ LoomStatus DFly2Drafter::load(const SafetensorsLoader& loader,
   cfg_.intermediate_size = static_cast<int32_t>(gate0->shape[0]);
   cfg_.hc_intermediate_size = static_cast<int32_t>(hc_gate->shape[0]);
 
-  use_fp8_ = fp8_enabled();
+  const auto active_tc = runtime::try_active_tuning_config();
+  bound_to_engine_ = static_cast<bool>(active_tc);
+  const auto tc = active_tc ? *active_tc : runtime::current_tuning_config();
+  use_fp8_ = tc.dfly2_fp8;
+  cuda_graph_enabled_ = tc.cuda_graph;
   use_mxfp8_decode_ = use_fp8_ && (loom_cuda_has_sm120_mxfp8() != 0);
   StagingGuard staging{};
   LoomStatus st = LOOM_OK;
@@ -272,6 +267,8 @@ void DFly2Drafter::reset() {
   lm_head_nvfp4_scale2_ = 0.0f;
   for (HostBuf* hb : {&h_ctrl_, &h_draft_tokens_, &h_tree_out_}) free_host_buf(*hb);
 
+  bound_to_engine_ = false;
+  cuda_graph_enabled_ = true;
   last_used_cuda_graph_ = false;
   graph_captures_ = 0;
   graph_replays_ = 0;
@@ -296,9 +293,7 @@ bool DFly2Drafter::init_nvfp4_lm_head_from_bf16(const void* d_lm_head_bf16) {
     return false;
   }
   constexpr float kScale2 = 1.0f / 128.0f;
-  if (loom_cuda_quantize_bf16_to_nvfp4_weights_swizzled(
-          nullptr, d_lm_head_bf16, cfg_.vocab_size, cfg_.hidden_size, kScale2,
-          lm_head_nvfp4_.ptr, lm_head_nvfp4_sf_.ptr) != 0 ||
+  if (hy4_ops_->quantize_bf16_to_nvfp4_weights_swizzled(nullptr, d_lm_head_bf16, cfg_.vocab_size, cfg_.hidden_size, kScale2, lm_head_nvfp4_.ptr, lm_head_nvfp4_sf_.ptr) != 0 ||
       loom_cuda_device_sync() != 0) {
     free_buf(lm_head_nvfp4_);
     free_buf(lm_head_nvfp4_sf_);
@@ -344,8 +339,10 @@ LoomStatus DFly2Drafter::run_draft_pipeline(void* stream,
 
   /* 2. Validate target KV pools and determine dense vs sparse CUDA Graph eligibility. */
   const HostBuf& out_hbuf = tree_mode ? h_tree_out_ : h_draft_tokens_;
+  const bool graph_enabled =
+      bound_to_engine_ ? cuda_graph_enabled_ : runtime::current_tuning_config().cuda_graph;
   const bool base_graph_ok =
-      cuda_graph_enabled() && (stream != nullptr) && (anchor_pos > 0) &&
+      graph_enabled && (stream != nullptr) && (anchor_pos > 0) &&
       (h_ctrl_.pinned != nullptr) && (out_hbuf.pinned != nullptr);
   bool dense_graph_eligible = base_graph_ok;
   bool sparse_graph_eligible = base_graph_ok;
@@ -596,9 +593,7 @@ int32_t DFly2Drafter::gemm_linear(void* stream,
                                   void* d_bf16,
                                   float beta) const {
   if (w.is_fp8) {
-    return loom_cuda_gemm_fp8_w8a16_bf16(
-        stream, a_bf16, w.fp8.data.ptr, static_cast<const float*>(w.fp8.scales.ptr),
-        nullptr, m, n, k, 1.0f, beta, d_bf16, nullptr);
+    return hy4_ops_->gemm_fp8_w8a16_bf16(stream, a_bf16, w.fp8.data.ptr, static_cast<const float*>(w.fp8.scales.ptr), nullptr, m, n, k, 1.0f, beta, d_bf16, nullptr);
   }
   return loom_cuda_gemm_bf16(stream, a_bf16, w.bf16.ptr, nullptr, m, n, k, 1.0f, beta, d_bf16);
 }
@@ -620,20 +615,13 @@ int32_t DFly2Drafter::gemm_dual_linear(void* stream,
                         static_cast<size_t>(m) * static_cast<size_t>(k / 32) <= d_mxfp8_norm_ue_.bytes;
   if (out_used_mxfp8) *out_used_mxfp8 = mxfp8_ok;
   if (mxfp8_ok) {
-    if (loom_cuda_quantize_bf16_to_mxfp8(stream, a_bf16, m, k,
-                                         d_mxfp8_norm_fp8_.ptr, d_mxfp8_norm_ue_.ptr) != 0) {
+    if (hy4_ops_->quantize_bf16_to_mxfp8(stream, a_bf16, m, k, d_mxfp8_norm_fp8_.ptr, d_mxfp8_norm_ue_.ptr) != 0) {
       return -1;
     }
-    return loom_cuda_gemm_mxfp8_decode_dual_bf16(
-        stream, d_mxfp8_norm_fp8_.ptr, d_mxfp8_norm_ue_.ptr,
-        w1.fp8.data.ptr, static_cast<const float*>(w1.fp8.scales.ptr), n1, d1_bf16,
-        w2.fp8.data.ptr, static_cast<const float*>(w2.fp8.scales.ptr), n2, d2_bf16, m, k);
+    return hy4_ops_->gemm_mxfp8_decode_dual_bf16(stream, d_mxfp8_norm_fp8_.ptr, d_mxfp8_norm_ue_.ptr, w1.fp8.data.ptr, static_cast<const float*>(w1.fp8.scales.ptr), n1, d1_bf16, w2.fp8.data.ptr, static_cast<const float*>(w2.fp8.scales.ptr), n2, d2_bf16, m, k);
   }
   if (m >= 1 && m <= 8 && w1.is_fp8 && w2.is_fp8) {
-    return loom_cuda_gemm_fp8_w8a16_dual_bf16(
-        stream, a_bf16,
-        w1.fp8.data.ptr, static_cast<const float*>(w1.fp8.scales.ptr), n1, d1_bf16,
-        w2.fp8.data.ptr, static_cast<const float*>(w2.fp8.scales.ptr), n2, d2_bf16, m, k);
+    return hy4_ops_->gemm_fp8_w8a16_dual_bf16(stream, a_bf16, w1.fp8.data.ptr, static_cast<const float*>(w1.fp8.scales.ptr), n1, d1_bf16, w2.fp8.data.ptr, static_cast<const float*>(w2.fp8.scales.ptr), n2, d2_bf16, m, k);
   }
   return (gemm_linear(stream, a_bf16, w1, m, n1, k, d1_bf16) == 0 &&
           gemm_linear(stream, a_bf16, w2, m, n2, k, d2_bf16) == 0)
@@ -650,23 +638,17 @@ int32_t DFly2Drafter::run_lm_head(void* stream,
                                   const float* lm_head_fp8_scales) const {
   const int32_t D = cfg_.hidden_size;
   if (lm_head_nvfp4_.ptr && lm_head_nvfp4_sf_.ptr) {
-    return loom_cuda_nvfp4_gemv_f32out(stream, d_hidden_bf16, lm_head_nvfp4_.ptr, lm_head_nvfp4_sf_.ptr,
-                                       lm_head_nvfp4_scale2_, m_batch, cfg_.vocab_size, D,
-                                       static_cast<float*>(d_logits_.ptr), d_lm_act_scratch_.ptr);
+    return hy4_ops_->nvfp4_gemv_f32out(stream, d_hidden_bf16, lm_head_nvfp4_.ptr, lm_head_nvfp4_sf_.ptr, lm_head_nvfp4_scale2_, m_batch, cfg_.vocab_size, D, static_cast<float*>(d_logits_.ptr), d_lm_act_scratch_.ptr);
   }
   if (lm_head_fp8_u8 && lm_head_fp8_scales) {
-    return loom_cuda_gemm_fp8_w8a16_f32out(stream, d_hidden_bf16, lm_head_fp8_u8, lm_head_fp8_scales,
-                                           m_batch, cfg_.vocab_size, D, 1.0f, 0.0f,
-                                           static_cast<float*>(d_logits_.ptr), nullptr);
+    return hy4_ops_->gemm_fp8_w8a16_f32out(stream, d_hidden_bf16, lm_head_fp8_u8, lm_head_fp8_scales, m_batch, cfg_.vocab_size, D, 1.0f, 0.0f, static_cast<float*>(d_logits_.ptr), nullptr);
   }
   if (d_lm_head_bf16) {
     return loom_cuda_gemm_bf16_f32out(stream, d_hidden_bf16, d_lm_head_bf16,
                                       m_batch, cfg_.vocab_size, D, 1.0f, 0.0f,
                                       static_cast<float*>(d_logits_.ptr));
   }
-  return loom_cuda_gemm_bf16_f32w_f32out(stream, d_hidden_bf16, d_lm_head_f32,
-                                         m_batch, cfg_.vocab_size, D,
-                                         static_cast<float*>(d_logits_.ptr));
+  return hy4_ops_->gemm_bf16_f32w_f32out(stream, d_hidden_bf16, d_lm_head_f32, m_batch, cfg_.vocab_size, D, static_cast<float*>(d_logits_.ptr));
 }
 
 LoomStatus DFly2Drafter::enqueue_drafter_body(
@@ -712,7 +694,7 @@ LoomStatus DFly2Drafter::enqueue_drafter_body(
       loom_cuda_rmsnorm_bf16(stream, d_target_hidden_bf16, mtp_hnorm_.ptr, 1, D, eps,
                              static_cast<uint8_t*>(d_cat_.ptr) + static_cast<size_t>(D) * 2) != 0 ||
       gemm_linear(stream, d_cat_.ptr, mtp_eh_proj_, 1, D, 2 * D, d_fused_.ptr) != 0 ||
-      loom_cuda_gated_residual_add_bf16(stream, d_h_.ptr, mtp_gate_.ptr, d_fused_.ptr, 1, D, d_h_.ptr) != 0) {
+      hy4_ops_->gated_residual_add_bf16(stream, d_h_.ptr, mtp_gate_.ptr, d_fused_.ptr, 1, D, d_h_.ptr) != 0) {
     return LOOM_ERR_CUDA;
   }
 
@@ -735,27 +717,12 @@ LoomStatus DFly2Drafter::enqueue_drafter_body(
                                Q, cfg_.q_lora_rank, eps, d_q_c_.ptr) != 0 ||
         gemm_linear(stream, d_q_c_.ptr, lg.q_b_proj, Q, H * QK, cfg_.q_lora_rank, d_q_.ptr) != 0 ||
         (use_mxfp8_kv
-             ? loom_cuda_kv_norm_rope_write_mxfp8_devpos(stream, d_kv_a_.ptr, lg.kv_a_layernorm.ptr,
-                                                         d_q_positions_ptr(), /*d_pos0=*/nullptr,
-                                                         Q, KV_RANK, ROPE, /*ring_cap=*/0, eps, cfg_.rope_theta,
-                                                         d_draft_kv_mxfp8_.ptr)
-             : loom_cuda_kv_norm_rope_write_devpos(stream, d_kv_a_.ptr, lg.kv_a_layernorm.ptr,
-                                                   d_q_positions_ptr(), /*d_pos0=*/nullptr,
-                                                   Q, KV_RANK, ROPE, eps, cfg_.rope_theta,
-                                                   d_draft_kv_c_.ptr, d_draft_k_pe_.ptr)) != 0 ||
-        loom_cuda_rope_interleaved_bf16(stream, d_q_.ptr, d_q_positions_ptr(),
-                                        Q, H, QK, H * QK, NOPE, ROPE, cfg_.rope_theta) != 0 ||
+             ? hy4_ops_->kv_norm_rope_write_mxfp8_devpos(stream, d_kv_a_.ptr, lg.kv_a_layernorm.ptr, d_q_positions_ptr(), /*d_pos0=*/nullptr, Q, KV_RANK, ROPE, /*ring_cap=*/0, eps, cfg_.rope_theta, d_draft_kv_mxfp8_.ptr)
+             : hy4_ops_->kv_norm_rope_write_devpos(stream, d_kv_a_.ptr, lg.kv_a_layernorm.ptr, d_q_positions_ptr(), /*d_pos0=*/nullptr, Q, KV_RANK, ROPE, eps, cfg_.rope_theta, d_draft_kv_c_.ptr, d_draft_k_pe_.ptr)) != 0 ||
+        hy4_ops_->rope_interleaved_bf16(stream, d_q_.ptr, d_q_positions_ptr(), Q, H, QK, H * QK, NOPE, ROPE, cfg_.rope_theta) != 0 ||
         (lg.kv_b_is_fp8()
-             ? loom_cuda_gemm_strided_batched_fp8_w8a16_bf16(
-                   stream, d_q_.ptr, static_cast<int64_t>(H) * QK, QK,
-                   lg.w_uk_t_fp8.ptr, static_cast<const float*>(lg.w_uk_t_scales.ptr),
-                   Q, KV_RANK, NOPE, H,
-                   d_q_abs_.ptr, static_cast<int64_t>(H) * KV_RANK, KV_RANK, nullptr)
-             : loom_cuda_gemm_strided_batched_bf16(
-                   stream, d_q_.ptr, static_cast<int64_t>(H) * QK, QK,
-                   lg.kv_b_proj.ptr, KV_RANK, static_cast<int64_t>(NOPE + VDIM) * KV_RANK,
-                   false, Q, KV_RANK, NOPE, H,
-                   d_q_abs_.ptr, static_cast<int64_t>(H) * KV_RANK, KV_RANK)) != 0) {
+             ? hy4_ops_->gemm_strided_batched_fp8_w8a16_bf16(stream, d_q_.ptr, static_cast<int64_t>(H) * QK, QK, lg.w_uk_t_fp8.ptr, static_cast<const float*>(lg.w_uk_t_scales.ptr), Q, KV_RANK, NOPE, H, d_q_abs_.ptr, static_cast<int64_t>(H) * KV_RANK, KV_RANK, nullptr)
+             : hy4_ops_->gemm_strided_batched_bf16(stream, d_q_.ptr, static_cast<int64_t>(H) * QK, QK, lg.kv_b_proj.ptr, KV_RANK, static_cast<int64_t>(NOPE + VDIM) * KV_RANK, false, Q, KV_RANK, NOPE, H, d_q_abs_.ptr, static_cast<int64_t>(H) * KV_RANK, KV_RANK)) != 0) {
       return LOOM_ERR_CUDA;
     }
 
@@ -787,43 +754,19 @@ LoomStatus DFly2Drafter::enqueue_drafter_body(
       hist_cap = hp.hot_capacity();
     }
     const int32_t dfly_rc = use_mxfp8_kv
-        ? loom_cuda_mla_absorbed_dfly_attn_mxfp8_devlen(
-              stream, d_q_abs_.ptr, q_pe_ptr, QK, H * QK, hist_kvc, hist_slots,
-              use_dev_hist_len ? d_hist_len_ptr() : nullptr, use_dev_hist_len ? 0 : hist_len, hist_cap,
-              d_draft_kv_mxfp8_.ptr, static_cast<const float*>(lg.learnable_sink_f32.ptr),
-              Q, H, KV_RANK, ROPE, /*causal_draft=*/true, attn_scale, d_out_lat_.ptr)
+        ? loom::runtime::call_desc(hy4_ops_->mla_absorbed_dfly_attn_mxfp8_devlen, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = d_q_abs_.ptr, .q_pe_bf16 = q_pe_ptr, .q_pe_head_stride = QK, .q_pe_token_stride = H * QK, .kv_c_cache = hist_kvc, .draft_kv_c = d_draft_kv_mxfp8_.ptr, .slots_dev = hist_slots, .kv_len_dev = use_dev_hist_len ? d_hist_len_ptr() : nullptr, .sinks_f32 = static_cast<const float*>(lg.learnable_sink_f32.ptr), .num_q_tokens = Q, .kv_len = use_dev_hist_len ? 0 : hist_len, .capacity = hist_cap, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .attn_scale = attn_scale, .causal_draft = /*causal_draft=*/true, .out_latent_bf16 = d_out_lat_.ptr})
         : (use_dev_hist_len
-               ? loom_cuda_mla_absorbed_dfly_attn_bf16_devlen(
-                     stream, d_q_abs_.ptr, q_pe_ptr, QK, H * QK, hist_kvc, hist_kpe, hist_slots,
-                     d_hist_len_ptr(), hist_cap, d_draft_kv_c_.ptr, d_draft_k_pe_.ptr,
-                     static_cast<const float*>(lg.learnable_sink_f32.ptr),
-                     Q, H, KV_RANK, ROPE, /*causal_draft=*/true, attn_scale, d_out_lat_.ptr)
-               : loom_cuda_mla_absorbed_dfly_attn_bf16(
-                     stream, d_q_abs_.ptr, q_pe_ptr, QK, H * QK, hist_kvc, hist_kpe, hist_slots,
-                     hist_len, hist_cap, d_draft_kv_c_.ptr, d_draft_k_pe_.ptr,
-                     static_cast<const float*>(lg.learnable_sink_f32.ptr),
-                     Q, H, KV_RANK, ROPE, /*causal_draft=*/true, attn_scale, d_out_lat_.ptr));
+               ? loom::runtime::call_desc(hy4_ops_->mla_absorbed_dfly_attn_bf16_devlen, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = d_q_abs_.ptr, .q_pe_bf16 = q_pe_ptr, .q_pe_head_stride = QK, .q_pe_token_stride = H * QK, .kv_c_cache = hist_kvc, .k_pe_cache = hist_kpe, .draft_kv_c = d_draft_kv_c_.ptr, .draft_k_pe = d_draft_k_pe_.ptr, .slots_dev = hist_slots, .kv_len_dev = d_hist_len_ptr(), .sinks_f32 = static_cast<const float*>(lg.learnable_sink_f32.ptr), .num_q_tokens = Q, .capacity = hist_cap, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .attn_scale = attn_scale, .causal_draft = /*causal_draft=*/true, .out_latent_bf16 = d_out_lat_.ptr})
+               : loom::runtime::call_desc(hy4_ops_->mla_absorbed_dfly_attn_bf16, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = d_q_abs_.ptr, .q_pe_bf16 = q_pe_ptr, .q_pe_head_stride = QK, .q_pe_token_stride = H * QK, .kv_c_cache = hist_kvc, .k_pe_cache = hist_kpe, .draft_kv_c = d_draft_kv_c_.ptr, .draft_k_pe = d_draft_k_pe_.ptr, .slots_dev = hist_slots, .sinks_f32 = static_cast<const float*>(lg.learnable_sink_f32.ptr), .num_q_tokens = Q, .kv_len = hist_len, .capacity = hist_cap, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .attn_scale = attn_scale, .causal_draft = /*causal_draft=*/true, .out_latent_bf16 = d_out_lat_.ptr}));
     if (dfly_rc != 0) return LOOM_ERR_CUDA;
 
     /* 4c. Value expansion (FP8 or BF16) + Fused Sigmoid Gate + o_proj (MXFP8 fused) + Residual Add */
     const int32_t vexp_rc = lg.kv_b_is_fp8()
-        ? loom_cuda_gemm_strided_batched_fp8_w8a16_bf16(
-              stream, d_out_lat_.ptr, static_cast<int64_t>(H) * KV_RANK, KV_RANK,
-              lg.w_uv_fp8.ptr, static_cast<const float*>(lg.w_uv_scales.ptr),
-              Q, VDIM, KV_RANK, H,
-              d_attn_out_.ptr, static_cast<int64_t>(H) * VDIM, VDIM, nullptr)
-        : loom_cuda_gemm_strided_batched_bf16(
-              stream, d_out_lat_.ptr, static_cast<int64_t>(H) * KV_RANK, KV_RANK,
-              static_cast<const uint8_t*>(lg.kv_b_proj.ptr) + static_cast<size_t>(NOPE) * KV_RANK * 2,
-              KV_RANK, static_cast<int64_t>(NOPE + VDIM) * KV_RANK,
-              true, Q, VDIM, KV_RANK, H,
-              d_attn_out_.ptr, static_cast<int64_t>(H) * VDIM, VDIM);
+        ? hy4_ops_->gemm_strided_batched_fp8_w8a16_bf16(stream, d_out_lat_.ptr, static_cast<int64_t>(H) * KV_RANK, KV_RANK, lg.w_uv_fp8.ptr, static_cast<const float*>(lg.w_uv_scales.ptr), Q, VDIM, KV_RANK, H, d_attn_out_.ptr, static_cast<int64_t>(H) * VDIM, VDIM, nullptr)
+        : hy4_ops_->gemm_strided_batched_bf16(stream, d_out_lat_.ptr, static_cast<int64_t>(H) * KV_RANK, KV_RANK, static_cast<const uint8_t*>(lg.kv_b_proj.ptr) + static_cast<size_t>(NOPE) * KV_RANK * 2, KV_RANK, static_cast<int64_t>(NOPE + VDIM) * KV_RANK, true, Q, VDIM, KV_RANK, H, d_attn_out_.ptr, static_cast<int64_t>(H) * VDIM, VDIM);
     const int32_t lgate_rc =
         (attn_mxfp8_norm && lg.linear_gate.is_fp8)
-            ? loom_cuda_gemm_mxfp8_decode_bf16(stream, d_mxfp8_norm_fp8_.ptr, d_mxfp8_norm_ue_.ptr,
-                                               lg.linear_gate.fp8.data.ptr,
-                                               static_cast<const float*>(lg.linear_gate.fp8.scales.ptr),
-                                               nullptr, Q, H * VDIM, D, 1.0f, 0.0f, d_attn_gate_.ptr)
+            ? hy4_ops_->gemm_mxfp8_decode_bf16(stream, d_mxfp8_norm_fp8_.ptr, d_mxfp8_norm_ue_.ptr, lg.linear_gate.fp8.data.ptr, static_cast<const float*>(lg.linear_gate.fp8.scales.ptr), nullptr, Q, H * VDIM, D, 1.0f, 0.0f, d_attn_gate_.ptr)
             : gemm_linear(stream, d_normed_.ptr, lg.linear_gate, Q, H * VDIM, D, d_attn_gate_.ptr);
     if (vexp_rc != 0 || lgate_rc != 0) return LOOM_ERR_CUDA;
 
@@ -835,12 +778,8 @@ LoomStatus DFly2Drafter::enqueue_drafter_body(
         ((H * VDIM) & 127) == 0 && d_mxfp8_tmp_fp8_.ptr && d_mxfp8_tmp_ue_.ptr &&
         static_cast<size_t>(Q) * static_cast<size_t>(H * VDIM) <= d_mxfp8_tmp_fp8_.bytes;
     if (fuse_o_mxfp8) {
-      if (loom_cuda_sigmoid_gate_mul_mxfp8(stream, d_attn_out_.ptr, d_attn_gate_.ptr,
-                                           Q, H * VDIM, d_mxfp8_tmp_fp8_.ptr, d_mxfp8_tmp_ue_.ptr) != 0 ||
-          loom_cuda_gemm_mxfp8_decode_bf16(stream, d_mxfp8_tmp_fp8_.ptr, d_mxfp8_tmp_ue_.ptr,
-                                           lg.o_proj.fp8.data.ptr,
-                                           static_cast<const float*>(lg.o_proj.fp8.scales.ptr),
-                                           nullptr, Q, D, H * VDIM, 1.0f, o_beta, o_dst) != 0) {
+      if (hy4_ops_->sigmoid_gate_mul_mxfp8(stream, d_attn_out_.ptr, d_attn_gate_.ptr, Q, H * VDIM, d_mxfp8_tmp_fp8_.ptr, d_mxfp8_tmp_ue_.ptr) != 0 ||
+          hy4_ops_->gemm_mxfp8_decode_bf16(stream, d_mxfp8_tmp_fp8_.ptr, d_mxfp8_tmp_ue_.ptr, lg.o_proj.fp8.data.ptr, static_cast<const float*>(lg.o_proj.fp8.scales.ptr), nullptr, Q, D, H * VDIM, 1.0f, o_beta, o_dst) != 0) {
         return LOOM_ERR_CUDA;
       }
     } else {
@@ -923,8 +862,7 @@ LoomStatus DFly2Drafter::enqueue_drafter_body(
       return LOOM_ERR_CUDA;
     }
     const int32_t sel_rc = (topk > 0)
-        ? loom_cuda_topk_prob_f32(stream, static_cast<const float*>(d_logits_.ptr),
-                                  m_batch, cfg_.vocab_size, topk, d_out_ids, d_out_probs)
+        ? hy4_ops_->topk_prob_f32(stream, static_cast<const float*>(d_logits_.ptr), m_batch, cfg_.vocab_size, topk, d_out_ids, d_out_probs)
         : loom_cuda_argmax_prob_f32(stream, static_cast<const float*>(d_logits_.ptr),
                                     1, cfg_.vocab_size, d_out_ids, d_out_probs);
     return (sel_rc == 0) ? LOOM_OK : LOOM_ERR_CUDA;
@@ -1063,9 +1001,7 @@ LoomStatus DFly2Drafter::upload_linear_weight(const SafetensorsLoader& loader,
         return LOOM_ERR_OOM_VRAM;
       }
       if (loom_cuda_memcpy_h2d(nullptr, staging.ptr, ptr, bf16_bytes) != 0 ||
-          loom_cuda_quantize_bf16_to_fp8_rowwise(nullptr, staging.ptr, n, k,
-                                                 dst.fp8.data.ptr,
-                                                 static_cast<float*>(dst.fp8.scales.ptr)) != 0) {
+          hy4_ops_->quantize_bf16_to_fp8_rowwise(nullptr, staging.ptr, n, k, dst.fp8.data.ptr, static_cast<float*>(dst.fp8.scales.ptr)) != 0) {
         free_linear_weight(dst);
         return LOOM_ERR_CUDA;
       }
@@ -1111,8 +1047,7 @@ LoomStatus DFly2Drafter::upload_kv_b_proj(const SafetensorsLoader& loader,
     return staging.ensure(elems * sizeof(uint16_t)) && alloc_buf(fp8_dst, elems) &&
            alloc_buf(sc_dst, static_cast<size_t>(rows) * sizeof(float)) &&
            loom_cuda_memcpy_h2d(nullptr, staging.ptr, h_src, elems * sizeof(uint16_t)) == 0 &&
-           loom_cuda_quantize_bf16_to_fp8_rowwise(nullptr, staging.ptr, rows, cols,
-                                                  fp8_dst.ptr, static_cast<float*>(sc_dst.ptr)) == 0 &&
+           hy4_ops_->quantize_bf16_to_fp8_rowwise(nullptr, staging.ptr, rows, cols, fp8_dst.ptr, static_cast<float*>(sc_dst.ptr)) == 0 &&
            loom_cuda_stream_sync(nullptr) == 0;
   };
   /* 1. W_uk^T [H, KV_RANK, NOPE] -> row-wise FP8 E4M3 */

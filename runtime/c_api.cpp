@@ -1,6 +1,5 @@
 #include "loom.h"
 #include "loom_cpu_ops.h"
-#include "loom_cuda_ops.h"
 #include "loom_device_ops.h"
 #include "memory/pal.hpp"
 #include "models/model.hpp"

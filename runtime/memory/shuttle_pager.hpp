@@ -93,6 +93,7 @@ struct ShuttleProfile {
   bool buses_calibrated = false;
   bool l2_cpu_calibrated = false;
   bool pcie_calibrated = false;
+  bool nvme_calibrated = false;
   double bw_l1_gbps = 954.0;
   double bw_l2_pcie_gbps = 44.5;
   double bw_l2_cpu_gbps = 42.0;

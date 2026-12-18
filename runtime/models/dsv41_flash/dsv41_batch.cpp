@@ -245,12 +245,8 @@ LoomStatus Dsv41FlashModel::run_batched_decode_chunk(
           }
           for (int32_t b = 0; b < B; ++b) seq_has_new_latent[b] = 1u;
         } else {
-          if (loom_cuda_gemm_bf16_f32w_f32out(compute_stream_, d_sub_norm_.ptr,
-                                              static_cast<const float*>(layer.compressor.wkv_f32.ptr),
-                                              B, HD, D, static_cast<float*>(d_comp_kv_f32_.ptr)) != 0 ||
-              loom_cuda_gemm_bf16_f32w_f32out(compute_stream_, d_sub_norm_.ptr,
-                                              static_cast<const float*>(layer.compressor.wgate_f32.ptr),
-                                              B, HD, D, static_cast<float*>(d_comp_gate_f32_.ptr)) != 0) {
+          if (dsv41_ops_->gemm_bf16_f32w_f32out(compute_stream_, d_sub_norm_.ptr, static_cast<const float*>(layer.compressor.wkv_f32.ptr), B, HD, D, static_cast<float*>(d_comp_kv_f32_.ptr)) != 0 ||
+              dsv41_ops_->gemm_bf16_f32w_f32out(compute_stream_, d_sub_norm_.ptr, static_cast<const float*>(layer.compressor.wgate_f32.ptr), B, HD, D, static_cast<float*>(d_comp_gate_f32_.ptr)) != 0) {
             return LOOM_ERR_CUDA;
           }
           for (int32_t b = 0; b < B; ++b) {
@@ -258,10 +254,7 @@ LoomStatus Dsv41FlashModel::run_batched_decode_chunk(
             const float* ckv_b = static_cast<const float*>(d_comp_kv_f32_.ptr) + static_cast<size_t>(b) * HD;
             const float* cgt_b = static_cast<const float*>(d_comp_gate_f32_.ptr) + static_cast<size_t>(b) * HD;
             void* lat_b = static_cast<uint8_t*>(d_comp_latent_.ptr) + static_cast<size_t>(b) * HD * 2;
-            if (loom_dsv41_compressor_ratio2_pool(compute_stream_, ckv_b, cgt_b,
-                                                  static_cast<float*>(ks->comp_state_kv.ptr),
-                                                  static_cast<float*>(ks->comp_state_sc.ptr),
-                                                  start_pos[static_cast<size_t>(b)], 1, HD, lat_b) != 0) {
+            if (dsv41_ops_->compressor_ratio2_pool(compute_stream_, ckv_b, cgt_b, static_cast<float*>(ks->comp_state_kv.ptr), static_cast<float*>(ks->comp_state_sc.ptr), start_pos[static_cast<size_t>(b)], 1, HD, lat_b) != 0) {
               return LOOM_ERR_CUDA;
             }
             if (seq_compress_total[b] > seq_slot_start[b]) {
@@ -298,13 +291,12 @@ LoomStatus Dsv41FlashModel::run_batched_decode_chunk(
                                     1, ID, HD, 1.0f, 0.0f, d_idx_k_tmp_.ptr) != 0 ||
                 loom_cuda_rmsnorm_bf16(compute_stream_, d_idx_k_tmp_.ptr, layer.indexer.k_norm_bf16.ptr,
                                        1, ID, eps, d_idx_k_tmp_.ptr) != 0 ||
-                loom_dsv41_rope_tail_complex_bf16(compute_stream_, d_idx_k_tmp_.ptr, cpos_b,
-                                                  1, 1, ID, RD, cos_tbl, sin_tbl, /*inverse=*/0) != 0) {
+                dsv41_ops_->rope_tail_complex_bf16(compute_stream_, d_idx_k_tmp_.ptr, cpos_b, 1, 1, ID, RD, cos_tbl, sin_tbl, /*inverse=*/0) != 0) {
               return LOOM_ERR_CUDA;
             }
             uint8_t* dst_k = static_cast<uint8_t*>(seq_shared_kv_src[static_cast<size_t>(b)]->index_k.ptr) +
                              static_cast<size_t>(seq_slot_start[b]) * ik_row_b;
-            if (loom_dsv41_quant_pack_mxfp4_kv(compute_stream_, d_idx_k_tmp_.ptr, 1, ID, dst_k) != 0) {
+            if (dsv41_ops_->quant_pack_mxfp4_kv(compute_stream_, d_idx_k_tmp_.ptr, 1, ID, dst_k) != 0) {
               return LOOM_ERR_CUDA;
             }
           }
@@ -321,9 +313,8 @@ LoomStatus Dsv41FlashModel::run_batched_decode_chunk(
           /* d_act_fp8_ / d_act_ue8m0_ still hold pre-quantized d_qr_[B, 1280]! */
           st = run_linear(layer.indexer.wq_b, d_qr_.ptr, d_act_fp8_.ptr, d_act_ue8m0_.ptr, B, d_idx_q_.ptr);
           if (st != LOOM_OK) return st;
-          if (loom_dsv41_rope_tail_complex_bf16(compute_stream_, d_idx_q_.ptr, pos_dev,
-                                                B, IH, ID, RD, cos_tbl, sin_tbl, /*inverse=*/0) != 0 ||
-              loom_dsv41_act_quant_inplace_bf16(compute_stream_, d_idx_q_.ptr, B * IH, ID, /*mode=*/2) != 0 ||
+          if (dsv41_ops_->rope_tail_complex_bf16(compute_stream_, d_idx_q_.ptr, pos_dev, B, IH, ID, RD, cos_tbl, sin_tbl, /*inverse=*/0) != 0 ||
+              dsv41_ops_->act_quant_inplace_bf16(compute_stream_, d_idx_q_.ptr, B * IH, ID, /*mode=*/2) != 0 ||
               loom_cuda_gemm_bf16(compute_stream_, d_sub_norm_.ptr, layer.indexer.weights_proj_bf16.ptr, nullptr,
                                   B, IH, D, 1.0f, 0.0f, d_idx_weights_.ptr) != 0) {
             return LOOM_ERR_CUDA;
@@ -343,14 +334,7 @@ LoomStatus Dsv41FlashModel::run_batched_decode_chunk(
                               static_cast<size_t>(b) * static_cast<size_t>(ws_max_comp_len_);
               int32_t* tk_b = static_cast<int32_t*>(d_idx_topk_.ptr) +
                               static_cast<size_t>(b) * static_cast<size_t>(cfg_.index_topk);
-              if (loom_dsv41_indexer_score_topk_mxfp4(
-                      compute_stream_, iq_b, ks->index_k.ptr, iw_b,
-                      start_pos[static_cast<size_t>(b)], 1, ratio, ctot, IH, ID, eff_topk,
-                      layer.indexer.is_candidate_source ? 1 : 0,
-                      layer.indexer.uses_candidates ? 1 : 0,
-                      static_cast<int32_t>(cfg_.candidate_topk_blocks),
-                      static_cast<int32_t>(cfg_.candidate_block_size),
-                      sc_b, cm_b, tk_b) != 0) {
+              if (loom::runtime::call_desc(dsv41_ops_->indexer_score_topk_mxfp4, compute_stream_, LoomDsv41IndexerDesc{.q_bf16 = iq_b, .k_cache = ks->index_k.ptr, .weights_bf16 = iw_b, .start_pos = start_pos[static_cast<size_t>(b)], .num_tokens = 1, .compress_ratio = ratio, .compress_total = ctot, .index_n_heads = IH, .index_head_dim = ID, .index_topk = eff_topk, .is_candidate_source = layer.indexer.is_candidate_source ? 1 : 0, .uses_candidates = layer.indexer.uses_candidates ? 1 : 0, .candidate_topk_blocks = static_cast<int32_t>(cfg_.candidate_topk_blocks), .candidate_block_size = static_cast<int32_t>(cfg_.candidate_block_size), .scratch_scores_f32 = sc_b, .candidates_mask_u8 = cm_b, .out_topk_idxs = tk_b}) != 0) {
                 return LOOM_ERR_CUDA;
               }
               seq_shared_comp_k[static_cast<size_t>(b)] = eff_topk;
@@ -381,13 +365,12 @@ LoomStatus Dsv41FlashModel::run_batched_decode_chunk(
             cpos_b = static_cast<const int32_t*>(d_start_pos_.ptr);
           }
           const size_t ckv_row_b = loom_dsv41_nvfp4_kv_row_bytes(HD);
-          if (loom_dsv41_rope_tail_complex_bf16(compute_stream_, lat_b, cpos_b,
-                                                1, 1, HD, RD, cos_tbl, sin_tbl, /*inverse=*/0) != 0) {
+          if (dsv41_ops_->rope_tail_complex_bf16(compute_stream_, lat_b, cpos_b, 1, 1, HD, RD, cos_tbl, sin_tbl, /*inverse=*/0) != 0) {
             return LOOM_ERR_CUDA;
           }
           uint8_t* dst_c = static_cast<uint8_t*>(seq_shared_kv_src[static_cast<size_t>(b)]->compress_kv.ptr) +
                            static_cast<size_t>(seq_slot_start[b]) * ckv_row_b;
-          if (loom_dsv41_quant_pack_nvfp4_kv(compute_stream_, lat_b, 1, HD, dst_c) != 0) {
+          if (dsv41_ops_->quant_pack_nvfp4_kv(compute_stream_, lat_b, 1, HD, dst_c) != 0) {
             return LOOM_ERR_CUDA;
           }
           seq_shared_kv_src[static_cast<size_t>(b)]->valid_slots = seq_compress_total[b];
@@ -416,11 +399,7 @@ LoomStatus Dsv41FlashModel::run_batched_decode_chunk(
                     : nullptr;
       const int32_t comp_k_b = kv_comp_b ? seq_shared_comp_k[static_cast<size_t>(b)] : 0;
 
-      if (loom_dsv41_sparse_attn_packed(compute_stream_, q_b, seq.window_kv[l].ptr, W,
-                                        kv_cur_b, kv_comp_b,
-                                        static_cast<const float*>(layer.attn_sink.ptr),
-                                        win_idxs_b, win_k_b, comp_idxs_b, comp_k_b,
-                                        1, H, HD, sm_scale, attn_o_b) != 0) {
+      if (loom::runtime::call_desc(dsv41_ops_->sparse_attn_packed, compute_stream_, LoomDsv41SparseAttnDesc{.q_bf16 = q_b, .kv_win = seq.window_kv[l].ptr, .win_len = W, .kv_new = kv_cur_b, .kv_comp = kv_comp_b, .attn_sink_f32 = static_cast<const float*>(layer.attn_sink.ptr), .win_idxs_dev = win_idxs_b, .win_k = win_k_b, .comp_idxs_dev = comp_idxs_b, .comp_k = comp_k_b, .num_tokens = 1, .num_heads = H, .head_dim = HD, .softmax_scale = sm_scale, .out_bf16 = attn_o_b}) != 0) {
         return LOOM_ERR_CUDA;
       }
       uint8_t* dst_win = static_cast<uint8_t*>(seq.window_kv[l].ptr) +
@@ -433,10 +412,7 @@ LoomStatus Dsv41FlashModel::run_batched_decode_chunk(
     /* 6. Batched Inverse RoPE + Grouped FP8 wo_a + wo_b + Attention mHC post */
     if ((st = run_attn_out_proj(layer, pos_dev, B, cos_tbl, sin_tbl, d_sub_out_.ptr)) != LOOM_OK) return st;
 
-    if (loom_dsv41_hc_post_bf16(compute_stream_, d_sub_out_.ptr, d_h_hc_.ptr,
-                                static_cast<const float*>(d_hc_post_.ptr),
-                                static_cast<const float*>(d_hc_comb_.ptr),
-                                B, HC, D, d_h_hc_tmp_.ptr) != 0) {
+    if (dsv41_ops_->hc_post_bf16(compute_stream_, d_sub_out_.ptr, d_h_hc_.ptr, static_cast<const float*>(d_hc_post_.ptr), static_cast<const float*>(d_hc_comb_.ptr), B, HC, D, d_h_hc_tmp_.ptr) != 0) {
       return LOOM_ERR_CUDA;
     }
     if (profile_enabled_) {
@@ -457,9 +433,7 @@ LoomStatus Dsv41FlashModel::run_batched_decode_chunk(
 
   /* 8. Batched Final mHC collapse -> RMSNorm -> BF16 LM Head FP32 logits [B, V] */
   const auto t_lm0 = profile_enabled_ ? Clock::now() : Clock::time_point{};
-  if (loom_dsv41_hc_pre_rmsnorm_bf16(compute_stream_, d_h_hc_.ptr, static_cast<const float*>(d_hc_pre_.ptr),
-                                     final_norm_bf16_.ptr, B, HC, D, eps, nullptr, d_sub_norm_.ptr,
-                                     nullptr, nullptr) != 0 ||
+  if (dsv41_ops_->hc_pre_rmsnorm_bf16(compute_stream_, d_h_hc_.ptr, static_cast<const float*>(d_hc_pre_.ptr), final_norm_bf16_.ptr, B, HC, D, eps, nullptr, d_sub_norm_.ptr, nullptr, nullptr) != 0 ||
       loom_cuda_gemm_bf16_f32out(compute_stream_, d_sub_norm_.ptr, lm_head_bf16_.ptr,
                                  B, V, D, 1.0f, 0.0f, static_cast<float*>(d_logits_f32_.ptr)) != 0) {
     return poison_batch();

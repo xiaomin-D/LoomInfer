@@ -180,8 +180,7 @@ LoomStatus Hy4FlashModel::upload_dense_linear(const std::string& name, DenseLine
     if (!dst.fp8.alloc(fp8_bytes, &vram_used_bytes_) || !dst.fp8_scales.alloc(sc_bytes, &vram_used_bytes_)) {
       return LOOM_ERR_OOM_VRAM;
     }
-    if (loom_cuda_quantize_bf16_to_fp8_rowwise(compute_stream_, tmp_stage.ptr, dst.out_n, dst.in_k,
-                                               dst.fp8.ptr, static_cast<float*>(dst.fp8_scales.ptr)) != 0) {
+    if (hy4_ops_->quantize_bf16_to_fp8_rowwise(compute_stream_, tmp_stage.ptr, dst.out_n, dst.in_k, dst.fp8.ptr, static_cast<float*>(dst.fp8_scales.ptr)) != 0) {
       return LOOM_ERR_CUDA;
     }
     if (loom_cuda_stream_sync(compute_stream_) != 0) return LOOM_ERR_CUDA;
@@ -233,8 +232,7 @@ LoomStatus Hy4FlashModel::upload_stacked_dense_linear(const std::vector<std::str
     if (!dst.fp8.alloc(fp8_bytes, &vram_used_bytes_) || !dst.fp8_scales.alloc(sc_bytes, &vram_used_bytes_)) {
       return LOOM_ERR_OOM_VRAM;
     }
-    if (loom_cuda_quantize_bf16_to_fp8_rowwise(compute_stream_, tmp_stage.ptr, total_n, common_k,
-                                               dst.fp8.ptr, static_cast<float*>(dst.fp8_scales.ptr)) != 0 ||
+    if (hy4_ops_->quantize_bf16_to_fp8_rowwise(compute_stream_, tmp_stage.ptr, total_n, common_k, dst.fp8.ptr, static_cast<float*>(dst.fp8_scales.ptr)) != 0 ||
         loom_cuda_stream_sync(compute_stream_) != 0) {
       return LOOM_ERR_CUDA;
     }
@@ -293,8 +291,7 @@ LoomStatus Hy4FlashModel::upload_kv_b_proj(const std::string& name,
   if (loom_cuda_memcpy_h2d(compute_stream_, tmp_stage.ptr, h_uk_t.data(), uk_bf16_bytes) != 0 ||
       !dst.w_uk_t_fp8.alloc(uk_elems, &vram_used_bytes_) ||
       !dst.w_uk_t_scales.alloc(static_cast<size_t>(num_heads) * kv_rank * sizeof(float), &vram_used_bytes_) ||
-      loom_cuda_quantize_bf16_to_fp8_rowwise(compute_stream_, tmp_stage.ptr, num_heads * kv_rank, qk_nope_dim,
-                                             dst.w_uk_t_fp8.ptr, static_cast<float*>(dst.w_uk_t_scales.ptr)) != 0 ||
+      hy4_ops_->quantize_bf16_to_fp8_rowwise(compute_stream_, tmp_stage.ptr, num_heads * kv_rank, qk_nope_dim, dst.w_uk_t_fp8.ptr, static_cast<float*>(dst.w_uk_t_scales.ptr)) != 0 ||
       loom_cuda_stream_sync(compute_stream_) != 0) {
     return LOOM_ERR_CUDA;
   }
@@ -315,8 +312,7 @@ LoomStatus Hy4FlashModel::upload_kv_b_proj(const std::string& name,
   if (loom_cuda_memcpy_h2d(compute_stream_, tmp_stage.ptr, h_uv.data(), uv_bf16_bytes) != 0 ||
       !dst.w_uv_fp8.alloc(uv_elems, &vram_used_bytes_) ||
       !dst.w_uv_scales.alloc(static_cast<size_t>(num_heads) * v_head_dim * sizeof(float), &vram_used_bytes_) ||
-      loom_cuda_quantize_bf16_to_fp8_rowwise(compute_stream_, tmp_stage.ptr, num_heads * v_head_dim, kv_rank,
-                                             dst.w_uv_fp8.ptr, static_cast<float*>(dst.w_uv_scales.ptr)) != 0 ||
+      hy4_ops_->quantize_bf16_to_fp8_rowwise(compute_stream_, tmp_stage.ptr, num_heads * v_head_dim, kv_rank, dst.w_uv_fp8.ptr, static_cast<float*>(dst.w_uv_scales.ptr)) != 0 ||
       loom_cuda_stream_sync(compute_stream_) != 0) {
     return LOOM_ERR_CUDA;
   }
@@ -355,9 +351,7 @@ LoomStatus Hy4FlashModel::upload_lm_head(DevBuf& tmp_stage) {
           !lm_head_fp8_.fp8_scales.alloc(static_cast<size_t>(vn) * sizeof(float), &vram_used_bytes_)) {
         return LOOM_ERR_OOM_VRAM;
       }
-      if (loom_cuda_quantize_bf16_to_fp8_rowwise(compute_stream_, tmp_stage.ptr, vn, vk,
-                                                 lm_head_fp8_.fp8.ptr,
-                                                 static_cast<float*>(lm_head_fp8_.fp8_scales.ptr)) != 0 ||
+      if (hy4_ops_->quantize_bf16_to_fp8_rowwise(compute_stream_, tmp_stage.ptr, vn, vk, lm_head_fp8_.fp8.ptr, static_cast<float*>(lm_head_fp8_.fp8_scales.ptr)) != 0 ||
           loom_cuda_stream_sync(compute_stream_) != 0) {
         return LOOM_ERR_CUDA;
       }

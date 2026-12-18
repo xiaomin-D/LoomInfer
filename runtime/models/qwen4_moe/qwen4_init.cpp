@@ -1239,7 +1239,7 @@ LoomStatus Qwen4FlashModel::bind_nvfp4_experts() {
       std::fprintf(stderr, "[Loom][Qwen4] Discrete GPU Full-VRAM %s expert slab uploaded: %.2f GiB VRAM\n",
                    moe_tag.c_str(), static_cast<double>(slab_bytes) / (1024.0 * 1024.0 * 1024.0));
     } else {
-      /* Consumer Discrete GPU (or 32GB RTX 5090 running 30GB FP8-MoE): ShuttlePaging L1 VRAM Hot Pool! */
+      /* Discrete GPU where expert slab exceeds VRAM: use ShuttlePaging L1 VRAM hot pool. */
       size_t max_slot = 0;
       if (experts_l3_tiered_) {
         max_slot = static_cast<size_t>(loader_.l3_expert_slot_bytes());
@@ -1907,9 +1907,8 @@ LoomStatus Qwen4FlashModel::ensure_qsa_cache_capacity(Qwen4QsaSeqCache& c, int32
   const size_t idx_stride = static_cast<size_t>(cfg_.indexer_head_dim) * 2ULL;
   const int32_t new_grp_cap = new_cap / R;
 
-  /* Ring-buffer idx_k_raw (4096 rows = 1 MiB/layer = 10 MiB total!) whenever contiguous KV exceeds 4K:
-   * idx_k_raw only ever holds uncompressed tail tokens (< R) + current chunk (<= 512), saving 2.50 GiB at 1M
-   * on BOTH 48 GiB Mac UMA (fits full 1M native BF16 inside 37.44 GiB Metal working set!) and RTX 5090! */
+  /* Ring-buffer idx_k_raw (4096 rows) whenever contiguous KV exceeds 4K:
+   * idx_k_raw holds only uncompressed tail tokens (< R) plus the current chunk (<= 512). */
   const int32_t new_raw_ring_cap = (new_cap > 4096 && (4096 % R) == 0) ? 4096 : 0;
   const int32_t raw_rows = (new_raw_ring_cap > 0) ? new_raw_ring_cap : new_cap;
   const bool reuse_existing_raw =
@@ -2292,6 +2291,14 @@ LoomStatus Qwen4FlashModel::load(const LoomEngineConfig& cfg) {
   if (!cfg.hf_model_dir || cfg.hf_model_dir[0] == '\0') {
     std::fprintf(stderr, "[Loom][Qwen4] hf_model_dir is required\n");
     return LOOM_ERR_INVALID_ARG;
+  }
+  qwen4_ops_ = loom_dev_get_ext_qwen4();
+  if (!qwen4_ops_ || qwen4_ops_->abi_version != LOOM_KERNEL_ABI_VERSION ||
+      qwen4_ops_->struct_size < sizeof(LoomExtQwen4Ops)) {
+    std::fprintf(stderr,
+                 "[Loom][Qwen4] Model requires compatible GPU kernel extension ABI v%u (unavailable on active backend)\n",
+                 LOOM_KERNEL_ABI_VERSION);
+    return LOOM_ERR_UNSUPPORTED_MODEL;
   }
   const uint64_t t0_ns = pal::monotonic_ns();
   const auto tc = runtime::current_tuning_config();

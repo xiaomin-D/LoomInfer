@@ -768,15 +768,7 @@ LoomStatus Qwen4FlashModel::migrate_seq_kv_to_contiguous(Qwen4SeqState& seq, int
     for (uint32_t i = 0; i < num_full_layers_; ++i) {
       auto& c = seq.qsa_caches[i];
       const LoomKvShuttleView sv = kv_pool_.shuttle_view(i);
-      if (loom_dev_gather_kv_pages_to_contiguous_shuttle(
-              stream_, &sv, kv_pool_.idx_k_grp_pool_ptr(i),
-              (c.idx_raw_ring_cap > 0) ? nullptr : kv_pool_.idx_k_raw_pool_ptr(i),
-              kv_pool_.d_req_page_table(), old_req_slot, kv_pool_.max_pages_per_seq(),
-              cur_len, static_cast<int32_t>(cfg_.num_key_value_heads), static_cast<int32_t>(cfg_.head_dim),
-              static_cast<int32_t>(cfg_.indexer_head_dim), R, use_fp8 ? 1 : 0,
-              c.k_cache.ptr, use_fp8 ? c.k_sf_cache.ptr : nullptr,
-              c.v_cache.ptr, use_fp8 ? c.v_sf_cache.ptr : nullptr,
-              (c.idx_raw_ring_cap > 0) ? nullptr : c.idx_k_raw.ptr, c.idx_k_grp.ptr) != 0) {
+      if (loom::runtime::call_desc(qwen4_ops_->gather_kv_pages_to_contiguous_shuttle, stream_, LoomKvShuttleGatherDesc{.shuttle = &sv, .idx_k_grp_pool_bf16 = kv_pool_.idx_k_grp_pool_ptr(i), .idx_k_raw_pool_bf16 = (c.idx_raw_ring_cap > 0) ? nullptr : kv_pool_.idx_k_raw_pool_ptr(i), .req_page_table_dev = kv_pool_.d_req_page_table(), .req_slot = old_req_slot, .max_pages_per_seq = kv_pool_.max_pages_per_seq(), .num_tokens = cur_len, .num_kv_heads = static_cast<int32_t>(cfg_.num_key_value_heads), .head_dim = static_cast<int32_t>(cfg_.head_dim), .idx_head_dim = static_cast<int32_t>(cfg_.indexer_head_dim), .idx_compress_ratio = R, .fp8_kv = use_fp8 ? 1 : 0, .dst_k = c.k_cache.ptr, .dst_k_sf = use_fp8 ? c.k_sf_cache.ptr : nullptr, .dst_v = c.v_cache.ptr, .dst_v_sf = use_fp8 ? c.v_sf_cache.ptr : nullptr, .dst_idx_k_raw = (c.idx_raw_ring_cap > 0) ? nullptr : c.idx_k_raw.ptr, .dst_idx_k_grp = c.idx_k_grp.ptr}) != 0) {
         return LOOM_ERR_CUDA;
       }
       if (c.idx_raw_ring_cap > 0 && tail_cnt > 0) {

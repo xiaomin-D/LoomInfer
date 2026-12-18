@@ -3,7 +3,6 @@
 #include "execution/workspace.hpp"
 #include "runtime/json_cursor.hpp"
 #include "runtime/tuning_config.hpp"
-#include "loom_cuda_ops.h"
 #include "loom_device_ops.h"
 
 #include <algorithm>

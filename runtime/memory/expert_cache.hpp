@@ -3,7 +3,7 @@
 
 #include "execution/workspace.hpp"
 #include "loader/safetensors_loader.hpp"
-#include "loom_cuda_ops.h"
+#include "loom_device_ops.h"
 
 #include <cmath>
 #include <cstddef>

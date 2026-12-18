@@ -66,6 +66,14 @@ Hy4FlashModel::~Hy4FlashModel() {
 }
 
 LoomStatus Hy4FlashModel::load(const LoomEngineConfig& cfg) {
+  hy4_ops_ = loom_dev_get_ext_hy4();
+  if (!hy4_ops_ || hy4_ops_->abi_version != LOOM_KERNEL_ABI_VERSION ||
+      hy4_ops_->struct_size < sizeof(LoomExtHy4Ops)) {
+    std::fprintf(stderr,
+                 "[Loom][Hy4] Model requires compatible CUDA SM120 kernel extension ABI v%u (unavailable on active backend)\n",
+                 LOOM_KERNEL_ABI_VERSION);
+    return LOOM_ERR_UNSUPPORTED_MODEL;
+  }
   const auto tc = runtime::current_tuning_config();
   /* Default ON so Path C CPU AVX-512 matches Path A SM120 CUTLASS W4A4 bit-for-bit (opt-out: =0). */
   cpu_emulate_w4a4_ = tc.cpu_emulate_w4a4;
@@ -534,12 +542,18 @@ LoomStatus Hy4FlashModel::load(const LoomEngineConfig& cfg) {
                static_cast<double>(hvs.experts_l2_bytes) / (1024.0 * 1024.0 * 1024.0),
                static_cast<double>(hvs.experts_l2_pinned_bytes) / (1024.0 * 1024.0 * 1024.0),
                hisparse_threshold_, hisparse_hot_capacity_, (hisparse_group_budget_ + 1) * R);
+  const char* bus_state =
+      (shuttle_.hw().l2_cpu_calibrated &&
+       (shuttle_.hw().unified_memory || shuttle_.hw().pcie_calibrated) &&
+       shuttle_.hw().nvme_calibrated)
+          ? "calibrated"
+          : (shuttle_.hw().buses_calibrated ? "partial" : "default");
   std::fprintf(stderr,
                "[Loom][Shuttle] Buses(%s: PCIe_H2D=%.1f GB/s, CPU_DDR=%.1f GB/s, NVMe_L3=%.2f GB/s) | "
                "ShuttlePaging(L2->L1 K=%u, L3->L2 K=%u) | Budgets(L1=%.2f GiB%s, L2=%.2f GiB%s) | "
                "DenseLayers(L1=%u/%.2fG, L2=%u/%.2fG, L3=%u/%.2fG, Ring=%.2fG) | "
                "MoE(L1=%u elastic %zu chunks, L2=%u/%zu %s, %s) | L3Prefix=%s (%llu blks)\n",
-               shuttle_.hw().buses_calibrated ? "calibrated" : "default",
+               bus_state,
                shuttle_.hw().bw_l2_pcie_gbps, shuttle_.hw().bw_l2_cpu_gbps, shuttle_.hw().bw_l3_nvme_gbps,
                lookahead_k_deep_, l3_lookahead_k_,
                static_cast<double>(shuttle_.hw().l1_budget_bytes) / (1024.0 * 1024.0 * 1024.0),

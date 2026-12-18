@@ -6,8 +6,8 @@
 #include "execution/moe_executor.hpp"
 #include "loader/safetensors_loader.hpp"
 #include "loom_cpu_ops.h"
-#include "loom_cuda_ops.h"
 #include "loom_device_ops.h"
+#include "loom_ext_hy4.h"
 #include "memory/expert_cache.hpp"
 #include "memory/hisparse_kv.hpp"
 #include "memory/kv_prefix_cache.hpp"
@@ -1077,6 +1077,7 @@ class Hy4FlashModel final : public ILoomModel {
   std::vector<GroupedExpert> moe_misses_scratch_;
   std::vector<GroupedExpert> moe_buckets_scratch_;
   sampling::SamplerWorkspace sampler_ws_;
+  const LoomExtHy4Ops* hy4_ops_ = nullptr;
 };
 
 }  // namespace loom

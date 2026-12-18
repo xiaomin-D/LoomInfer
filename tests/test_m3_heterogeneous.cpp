@@ -5,7 +5,9 @@
 #include "memory/radix_cache.hpp"
 #include "loader/safetensors_loader.hpp"
 #include "loom_cpu_ops.h"
-#include "loom_cuda_ops.h"
+#include "loom_device_ops.h"
+#include "loom_ext_hy4.h"
+#include "runtime/gpu_types.hpp"
 #include "memory/pal.hpp"
 
 #include <algorithm>
@@ -280,16 +282,11 @@ void test_m3_helper_kernels() {
   d_wts.upload(wts);
   d_extra.upload(extra);
   EXPECT_EQ(loom_cuda_memset(s1, d_acc.ptr, 0, d_acc.bytes), 0);
-  EXPECT_EQ(loom_cuda_gather_rows_bf16(s1, d_x.ptr, static_cast<const int32_t*>(d_idx.ptr),
-                                       static_cast<int32_t>(idx.size()), D, d_gath.ptr),
+  EXPECT_EQ(loom_dev_get_ext_hy4()->gather_rows_bf16(s1, d_x.ptr, static_cast<const int32_t*>(d_idx.ptr), static_cast<int32_t>(idx.size()), D, d_gath.ptr),
             0);
-  EXPECT_EQ(loom_cuda_scatter_weighted_add_bf16_to_f32(
-                s1, d_gath.ptr, static_cast<const int32_t*>(d_idx.ptr), static_cast<const float*>(d_wts.ptr),
-                static_cast<int32_t>(idx.size()), D, static_cast<float*>(d_acc.ptr)),
+  EXPECT_EQ(loom_dev_get_ext_hy4()->scatter_weighted_add_bf16_to_f32(s1, d_gath.ptr, static_cast<const int32_t*>(d_idx.ptr), static_cast<const float*>(d_wts.ptr), static_cast<int32_t>(idx.size()), D, static_cast<float*>(d_acc.ptr)),
             0);
-  EXPECT_EQ(loom_cuda_add_f32_to_bf16(s1, static_cast<const float*>(d_acc.ptr),
-                                      static_cast<const float*>(d_extra.ptr),
-                                      static_cast<int64_t>(T) * D, d_merged.ptr),
+  EXPECT_EQ(loom_dev_get_ext_hy4()->add_f32_to_bf16(s1, static_cast<const float*>(d_acc.ptr), static_cast<const float*>(d_extra.ptr), static_cast<int64_t>(T) * D, d_merged.ptr),
             0);
   EXPECT_EQ(loom_cuda_stream_sync(s1), 0);
   std::vector<uint16_t> got_m(static_cast<size_t>(T) * D);
@@ -326,9 +323,7 @@ void test_m3_helper_kernels() {
     std::vector<float> f32_ref(static_cast<size_t>(BT) * BD), f32_cur(static_cast<size_t>(BT) * BD);
     for (int iter = 0; iter < 5; ++iter) {
       EXPECT_EQ(loom_cuda_memset(s1, d_bf32.ptr, 0, d_bf32.bytes), 0);
-      EXPECT_EQ(loom_cuda_scatter_weighted_add_bf16_to_f32(
-                    s1, d_bs.ptr, static_cast<const int32_t*>(d_bt.ptr), static_cast<const float*>(d_bw.ptr),
-                    NR, BD, static_cast<float*>(d_bf32.ptr)),
+      EXPECT_EQ(loom_dev_get_ext_hy4()->scatter_weighted_add_bf16_to_f32(s1, d_bs.ptr, static_cast<const int32_t*>(d_bt.ptr), static_cast<const float*>(d_bw.ptr), NR, BD, static_cast<float*>(d_bf32.ptr)),
                 0);
       EXPECT_EQ(loom_cuda_stream_sync(s1), 0);
       if (iter == 0) {
@@ -341,12 +336,9 @@ void test_m3_helper_kernels() {
 
     /* FP64 order-invariance: single pass vs reversed-split 2-pass (Cold vs Warm L1 hit/miss partition!) -> 0-ULP BF16! */
     EXPECT_EQ(loom_cuda_memset(s1, d_bf64.ptr, 0, d_bf64.bytes), 0);
-    EXPECT_EQ(loom_cuda_scatter_weighted_add_bf16_to_f64(
-                  s1, d_bs.ptr, static_cast<const int32_t*>(d_bt.ptr), static_cast<const float*>(d_bw.ptr),
-                  NR, BD, static_cast<double*>(d_bf64.ptr)),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->scatter_weighted_add_bf16_to_f64(s1, d_bs.ptr, static_cast<const int32_t*>(d_bt.ptr), static_cast<const float*>(d_bw.ptr), NR, BD, static_cast<double*>(d_bf64.ptr)),
               0);
-    EXPECT_EQ(loom_cuda_add_f64_to_bf16(s1, static_cast<const double*>(d_bf64.ptr), nullptr,
-                                        static_cast<int64_t>(BT) * BD, d_bout.ptr),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->add_f64_to_bf16(s1, static_cast<const double*>(d_bf64.ptr), nullptr, static_cast<int64_t>(BT) * BD, d_bout.ptr),
               0);
     EXPECT_EQ(loom_cuda_stream_sync(s1), 0);
     std::vector<uint16_t> bf16_pass1(static_cast<size_t>(BT) * BD);
@@ -378,18 +370,11 @@ void test_m3_helper_kernels() {
     d_st.upload(split_tok);
     d_sw.upload(split_wts);
     EXPECT_EQ(loom_cuda_memset(s1, d_bf64.ptr, 0, d_bf64.bytes), 0);
-    EXPECT_EQ(loom_cuda_scatter_weighted_add_bf16_to_f64(
-                  s1, d_ss.ptr, static_cast<const int32_t*>(d_st.ptr), static_cast<const float*>(d_sw.ptr),
-                  n_part1, BD, static_cast<double*>(d_bf64.ptr)),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->scatter_weighted_add_bf16_to_f64(s1, d_ss.ptr, static_cast<const int32_t*>(d_st.ptr), static_cast<const float*>(d_sw.ptr), n_part1, BD, static_cast<double*>(d_bf64.ptr)),
               0);
-    EXPECT_EQ(loom_cuda_scatter_weighted_add_bf16_to_f64(
-                  s1, static_cast<const uint8_t*>(d_ss.ptr) + static_cast<size_t>(n_part1) * BD * 2,
-                  static_cast<const int32_t*>(d_st.ptr) + n_part1,
-                  static_cast<const float*>(d_sw.ptr) + n_part1,
-                  n_part2, BD, static_cast<double*>(d_bf64.ptr)),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->scatter_weighted_add_bf16_to_f64(s1, static_cast<const uint8_t*>(d_ss.ptr) + static_cast<size_t>(n_part1) * BD * 2, static_cast<const int32_t*>(d_st.ptr) + n_part1, static_cast<const float*>(d_sw.ptr) + n_part1, n_part2, BD, static_cast<double*>(d_bf64.ptr)),
               0);
-    EXPECT_EQ(loom_cuda_add_f64_to_bf16(s1, static_cast<const double*>(d_bf64.ptr), nullptr,
-                                        static_cast<int64_t>(BT) * BD, d_bout.ptr),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->add_f64_to_bf16(s1, static_cast<const double*>(d_bf64.ptr), nullptr, static_cast<int64_t>(BT) * BD, d_bout.ptr),
               0);
     EXPECT_EQ(loom_cuda_stream_sync(s1), 0);
     std::vector<uint16_t> bf16_pass2(static_cast<size_t>(BT) * BD);
@@ -751,14 +736,11 @@ void run_path_a_vs_path_c_check(const char* label,
   }
 
   const int32_t G = static_cast<int32_t>(views.size());
-  EXPECT_EQ(loom_cuda_gather_rows_bf16(stream, d_x.ptr, static_cast<const int32_t*>(d_r2t.ptr),
-                                       total_rows, L_DIM, d_gx.ptr),
+  EXPECT_EQ(loom_dev_get_ext_hy4()->gather_rows_bf16(stream, d_x.ptr, static_cast<const int32_t*>(d_r2t.ptr), total_rows, L_DIM, d_gx.ptr),
             0);
-  EXPECT_EQ(loom_cuda_quantize_bf16_to_nvfp4_grouped(stream, d_gx.ptr, offsets.data(), gin.data(),
-                                                     G, L_DIM, d_q.ptr, d_sf.ptr),
+  EXPECT_EQ(loom_dev_get_ext_hy4()->quantize_bf16_to_nvfp4_grouped(stream, d_gx.ptr, offsets.data(), gin.data(), G, L_DIM, d_q.ptr, d_sf.ptr),
             0);
-  EXPECT_EQ(loom_cuda_nvfp4_grouped_gemm_ptrs(stream, d_q.ptr, d_sf.ptr, gw.data(), gsf.data(), gal.data(),
-                                              offsets.data(), G, I_DIM, L_DIM, d_g.ptr),
+  EXPECT_EQ(loom_dev_get_ext_hy4()->nvfp4_grouped_gemm_ptrs(stream, d_q.ptr, d_sf.ptr, gw.data(), gsf.data(), gal.data(), offsets.data(), G, I_DIM, L_DIM, d_g.ptr),
             0);
   /* Verify single-stage grouped gate_proj GPU W4A4 vs CPU W4A4 matches to < 5e-3 (proving exact scales/swizzle!). */
   EXPECT_EQ(loom_cuda_stream_sync(stream), 0);
@@ -767,25 +749,18 @@ void run_path_a_vs_path_c_check(const char* label,
   std::vector<float> gpu_gate_f32(gpu_gate_bf16.size());
   for (size_t i = 0; i < gpu_gate_bf16.size(); ++i) gpu_gate_f32[i] = bf16_to_f32(gpu_gate_bf16[i]);
 
-  EXPECT_EQ(loom_cuda_quantize_bf16_to_nvfp4_grouped(stream, d_gx.ptr, offsets.data(), uin.data(),
-                                                     G, L_DIM, d_q.ptr, d_sf.ptr),
+  EXPECT_EQ(loom_dev_get_ext_hy4()->quantize_bf16_to_nvfp4_grouped(stream, d_gx.ptr, offsets.data(), uin.data(), G, L_DIM, d_q.ptr, d_sf.ptr),
             0);
-  EXPECT_EQ(loom_cuda_nvfp4_grouped_gemm_ptrs(stream, d_q.ptr, d_sf.ptr, uw.data(), usf.data(), ual.data(),
-                                              offsets.data(), G, I_DIM, L_DIM, d_u.ptr),
+  EXPECT_EQ(loom_dev_get_ext_hy4()->nvfp4_grouped_gemm_ptrs(stream, d_q.ptr, d_sf.ptr, uw.data(), usf.data(), ual.data(), offsets.data(), G, I_DIM, L_DIM, d_u.ptr),
             0);
   EXPECT_EQ(loom_cuda_swiglu_bf16(stream, d_g.ptr, d_u.ptr, static_cast<int64_t>(total_rows) * I_DIM,
                                   swiglu_limit, d_mid.ptr),
             0);
-  EXPECT_EQ(loom_cuda_quantize_bf16_to_nvfp4_grouped(stream, d_mid.ptr, offsets.data(), din.data(),
-                                                     G, I_DIM, d_q.ptr, d_sf.ptr),
+  EXPECT_EQ(loom_dev_get_ext_hy4()->quantize_bf16_to_nvfp4_grouped(stream, d_mid.ptr, offsets.data(), din.data(), G, I_DIM, d_q.ptr, d_sf.ptr),
             0);
-  EXPECT_EQ(loom_cuda_nvfp4_grouped_gemm_ptrs(stream, d_q.ptr, d_sf.ptr, dw.data(), dsf.data(), dal.data(),
-                                              offsets.data(), G, L_DIM, I_DIM, d_down.ptr),
+  EXPECT_EQ(loom_dev_get_ext_hy4()->nvfp4_grouped_gemm_ptrs(stream, d_q.ptr, d_sf.ptr, dw.data(), dsf.data(), dal.data(), offsets.data(), G, L_DIM, I_DIM, d_down.ptr),
             0);
-  EXPECT_EQ(loom_cuda_scatter_weighted_add_bf16_to_f32(stream, d_down.ptr,
-                                                       static_cast<const int32_t*>(d_r2t.ptr),
-                                                       static_cast<const float*>(d_rw.ptr),
-                                                       total_rows, L_DIM, static_cast<float*>(d_acc.ptr)),
+  EXPECT_EQ(loom_dev_get_ext_hy4()->scatter_weighted_add_bf16_to_f32(stream, d_down.ptr, static_cast<const int32_t*>(d_r2t.ptr), static_cast<const float*>(d_rw.ptr), total_rows, L_DIM, static_cast<float*>(d_acc.ptr)),
             0);
   EXPECT_EQ(loom_cuda_stream_sync(stream), 0);
 
@@ -1399,10 +1374,7 @@ void test_hisparse_end_to_end() {
     d_qp.upload(q_pe);
     d_qpos.upload(qpos_v);
 
-    EXPECT_EQ(loom_cuda_indexer_score_topk(
-                  stream, d_iq.ptr, static_cast<const float*>(d_ihw.ptr), pool.group_keys_dev(),
-                  static_cast<const int32_t*>(d_qpos.ptr), 1, kIdxHeads, total_groups, kRatio,
-                  kGroupBudget, static_cast<float*>(d_scores.ptr), static_cast<int32_t*>(d_topk_log.ptr)),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->indexer_score_topk(stream, d_iq.ptr, static_cast<const float*>(d_ihw.ptr), pool.group_keys_dev(), static_cast<const int32_t*>(d_qpos.ptr), 1, kIdxHeads, total_groups, kRatio, kGroupBudget, static_cast<float*>(d_scores.ptr), static_cast<int32_t*>(d_topk_log.ptr)),
               0);
 
     uint64_t lookups = 0, hits = 0;
@@ -1745,10 +1717,7 @@ void test_m8_prefix_cache_and_hisparse_restore() {
         d_out_b(static_cast<size_t>(kLbHeads) * kLbKv * 2);
     d_kva.upload(kva_h); d_kvn.upload(kvn_h); d_pos.upload(pos_h);
     d_qa_lb.upload(qa_lb); d_qp_lb.upload(qp_lb); d_sink_lb.upload(sink_lb);
-    EXPECT_EQ(loom_cuda_kv_norm_rope_write_mxfp8_devpos(stream, d_kva.ptr, d_kvn.ptr,
-                                                        static_cast<const int32_t*>(d_pos.ptr), nullptr,
-                                                        kKvLen, kLbKv, kLbRope, /*ring_cap=*/0, 1e-6f, 10000.0f,
-                                                        d_mx.ptr),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->kv_norm_rope_write_mxfp8_devpos(stream, d_kva.ptr, d_kvn.ptr, static_cast<const int32_t*>(d_pos.ptr), nullptr, kKvLen, kLbKv, kLbRope, /*ring_cap=*/0, 1e-6f, 10000.0f, d_mx.ptr),
               0);
 
     loom::blocks::HiSparseKvPool lb_src, lb_dst;

@@ -109,13 +109,7 @@ LoomStatus Dsv41FlashModel::commit_verify_state(Dsv41SequenceState& seq,
     }
   }
   if (n_win > 0 || n_comp > 0) {
-    if (loom_dsv41_commit_verify_kv_batch(compute_stream_,
-                                          n_win > 0 ? win_srcs : nullptr,
-                                          n_win > 0 ? win_dsts : nullptr,
-                                          n_win, accepted_count, start_pos, W, static_cast<int32_t>(win_row_b),
-                                          n_comp > 0 ? comp_srcs : nullptr,
-                                          n_comp > 0 ? comp_dsts : nullptr,
-                                          n_comp, static_cast<int32_t>(row_f32_bytes)) != 0) {
+    if (dsv41_ops_->commit_verify_kv_batch(compute_stream_, n_win > 0 ? win_srcs : nullptr, n_win > 0 ? win_dsts : nullptr, n_win, accepted_count, start_pos, W, static_cast<int32_t>(win_row_b), n_comp > 0 ? comp_srcs : nullptr, n_comp > 0 ? comp_dsts : nullptr, n_comp, static_cast<int32_t>(row_f32_bytes)) != 0) {
       return LOOM_ERR_CUDA;
     }
   }
@@ -128,7 +122,7 @@ LoomStatus Dsv41FlashModel::capture_dspark_target_hidden(uint32_t l, int32_t T) 
   const int32_t HC = static_cast<int32_t>(cfg_.hc_mult);
   for (int32_t ti = 0; ti < n_targets; ++ti) {
     if (cfg_.dspark_target_layer_ids[static_cast<size_t>(ti)] == l) {
-      return (loom_dsv41_hc_mean_bf16(compute_stream_, d_h_hc_.ptr, T, HC, D, d_sub_in_.ptr) == 0 &&
+      return (dsv41_ops_->hc_mean_bf16(compute_stream_, d_h_hc_.ptr, T, HC, D, d_sub_in_.ptr) == 0 &&
               loom_cuda_copy_strided_bf16(compute_stream_, d_sub_in_.ptr, D, 0,
                                           d_main_hidden_.ptr, n_targets * D, ti * D, T, D) == 0)
                  ? LOOM_OK

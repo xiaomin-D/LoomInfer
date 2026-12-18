@@ -71,8 +71,7 @@ LoomStatus Qwen4FlashModel::run_shared_expert_compute(const Qwen4LayerGpu& lg,
     su_ptr = base + static_cast<size_t>(I_sh) * 2;
     ss_ptr = base + static_cast<size_t>(2 * I_sh) * 2;
   } else {
-    if (loom_dev_shared_swiglu_split_bf16(stream_, scratch_.shared_gu_s_out.ptr, T, I_sh,
-                                          scratch_.shared_gate.ptr, scratch_.shared_scalar.ptr) != 0) {
+    if (qwen4_ops_->shared_swiglu_split_bf16(stream_, scratch_.shared_gu_s_out.ptr, T, I_sh, scratch_.shared_gate.ptr, scratch_.shared_scalar.ptr) != 0) {
       return LOOM_ERR_CUDA;
     }
     sg_ptr = scratch_.shared_gate.ptr;
@@ -96,8 +95,7 @@ LoomStatus Qwen4FlashModel::run_shared_expert(const Qwen4LayerGpu& lg, int32_t T
   const void* ss_ptr = nullptr;
   LoomStatus st = run_shared_expert_compute(lg, T, &ss_ptr);
   if (st != LOOM_OK) return st;
-  if (loom_dev_shared_gate_add_bf16(stream_, scratch_.shared_out.ptr, ss_ptr,
-                                    T, D, scratch_.sub_out.ptr) != 0) {
+  if (qwen4_ops_->shared_gate_add_bf16(stream_, scratch_.shared_out.ptr, ss_ptr, T, D, scratch_.sub_out.ptr) != 0) {
     return LOOM_ERR_CUDA;
   }
   return LOOM_OK;
@@ -133,12 +131,8 @@ LoomStatus Qwen4FlashModel::run_moe_and_inject_parallel(const Qwen4LayerGpu& lg,
         loom_cuda_gemm_bf16(stream_, scratch_.sub_in.ptr, lg.shared_gu_s.data.ptr, nullptr,
                             T, lg.shared_gu_s.rows, lg.shared_gu_s.cols, 1.0f, 0.0f,
                             scratch_.shared_gu_s_out.ptr) != 0 ||
-        loom_dev_moe_router_softmax_topk(stream_, static_cast<const float*>(scratch_.router_logits.ptr),
-                                         T, E, K, cfg_.norm_topk_prob,
-                                         static_cast<int32_t*>(scratch_.topk_ids.ptr),
-                                         static_cast<float*>(scratch_.topk_weights.ptr)) != 0 ||
-        loom_dev_shared_swiglu_split_bf16(stream_, scratch_.shared_gu_s_out.ptr, T, I_sh,
-                                          scratch_.shared_gate.ptr, scratch_.shared_scalar.ptr) != 0 ||
+        qwen4_ops_->moe_router_softmax_topk(stream_, static_cast<const float*>(scratch_.router_logits.ptr), T, E, K, cfg_.norm_topk_prob, static_cast<int32_t*>(scratch_.topk_ids.ptr), static_cast<float*>(scratch_.topk_weights.ptr)) != 0 ||
+        qwen4_ops_->shared_swiglu_split_bf16(stream_, scratch_.shared_gu_s_out.ptr, T, I_sh, scratch_.shared_gate.ptr, scratch_.shared_scalar.ptr) != 0 ||
         loom_cuda_gemm_bf16(stream_, scratch_.shared_gate.ptr, lg.shared_down.data.ptr, nullptr,
                             T, lg.shared_down.rows, lg.shared_down.cols, 1.0f, 0.0f,
                             scratch_.shared_out.ptr) != 0) {
@@ -146,13 +140,7 @@ LoomStatus Qwen4FlashModel::run_moe_and_inject_parallel(const Qwen4LayerGpu& lg,
     }
     int32_t rc = -1;
     if (!moe_is_fp8_ && T <= 8 && E <= 256 && K <= 8 &&
-        loom_cuda_nvfp4_moe_router_topk_bf16(stream_, scratch_.sub_in.ptr,
-                                             /*router_logits_f32=*/nullptr,
-                                             lg.experts.data(), E, cfg_.norm_topk_prob ? 1 : 0,
-                                             static_cast<int32_t*>(scratch_.topk_ids.ptr),
-                                             static_cast<float*>(scratch_.topk_weights.ptr),
-                                             T, K, D, I_moe, scratch_.sub_out.ptr,
-                                             (fuse_next_norm && T == 1) ? &d_moe_partial : nullptr) == 0) {
+        qwen4_ops_->nvfp4_moe_router_topk_bf16(stream_, scratch_.sub_in.ptr, /*router_logits_f32=*/nullptr, lg.experts.data(), E, cfg_.norm_topk_prob ? 1 : 0, static_cast<int32_t*>(scratch_.topk_ids.ptr), static_cast<float*>(scratch_.topk_weights.ptr), T, K, D, I_moe, scratch_.sub_out.ptr, (fuse_next_norm && T == 1) ? &d_moe_partial : nullptr) == 0) {
       rc = 0;
     } else {
       rc = dispatch_host_moe_topk(lg.fp8_experts.data(), lg.experts.data(), E,
@@ -162,22 +150,13 @@ LoomStatus Qwen4FlashModel::run_moe_and_inject_parallel(const Qwen4LayerGpu& lg,
     if (fuse_next_norm) {
       const int32_t inj_rc =
           (d_moe_partial != nullptr)
-              ? loom_cuda_moe_partial_hc_inject_shared_rmsnorm_plus1_mxfp8_bf16(
-                    stream_, d_moe_partial, static_cast<const int32_t*>(scratch_.topk_ids.ptr), K,
-                    scratch_.shared_out.ptr, scratch_.shared_scalar.ptr,
-                    inj_ptr, inj_stride, next_hc_norm_w, T, HC, D, cfg_.rms_norm_eps,
-                    h_inout, scratch_.h_norm.ptr, nullptr, nullptr)
-              : loom_dev_hc_inject_shared_rmsnorm_plus1_mxfp8_bf16(
-                    stream_, scratch_.sub_out.ptr, scratch_.shared_out.ptr, scratch_.shared_scalar.ptr,
-                    inj_ptr, inj_stride, next_hc_norm_w, T, HC, D, cfg_.rms_norm_eps,
-                    h_inout, scratch_.h_norm.ptr, nullptr, nullptr);
+              ? loom::runtime::call_desc(qwen4_ops_->moe_partial_hc_inject_shared_rmsnorm_plus1_mxfp8_bf16, stream_, LoomMoePartialHcInjectDesc{.partial_out_f32 = d_moe_partial, .topk_ids_dev = static_cast<const int32_t*>(scratch_.topk_ids.ptr), .top_k = K, .shared_out_bf16 = scratch_.shared_out.ptr, .shared_scalar_bf16 = scratch_.shared_scalar.ptr, .raw_inj_bf16 = inj_ptr, .inj_stride = inj_stride, .norm_weight_bf16 = next_hc_norm_w, .num_tokens = T, .hc_count = HC, .hidden_dim = D, .eps = cfg_.rms_norm_eps, .inout_h_bf16 = h_inout, .out_hn_bf16 = scratch_.h_norm.ptr, .out_fp8_u8 = nullptr, .out_ue8m0_u8 = nullptr})
+              : qwen4_ops_->hc_inject_shared_rmsnorm_plus1_mxfp8_bf16(stream_, scratch_.sub_out.ptr, scratch_.shared_out.ptr, scratch_.shared_scalar.ptr, inj_ptr, inj_stride, next_hc_norm_w, T, HC, D, cfg_.rms_norm_eps, h_inout, scratch_.h_norm.ptr, nullptr, nullptr);
       if (inj_rc != 0) return LOOM_ERR_CUDA;
       if (out_fused_next_norm) *out_fused_next_norm = true;
       return LOOM_OK;
     }
-    if (loom_dev_hc_inject_shared_strided_bf16(stream_, scratch_.sub_out.ptr, scratch_.shared_out.ptr,
-                                               scratch_.shared_scalar.ptr, inj_ptr, inj_stride,
-                                               T, HC, D, h_inout) != 0) {
+    if (qwen4_ops_->hc_inject_shared_strided_bf16(stream_, scratch_.sub_out.ptr, scratch_.shared_out.ptr, scratch_.shared_scalar.ptr, inj_ptr, inj_stride, T, HC, D, h_inout) != 0) {
       return LOOM_ERR_CUDA;
     }
     return LOOM_OK;
@@ -198,19 +177,10 @@ LoomStatus Qwen4FlashModel::run_moe_and_inject_parallel(const Qwen4LayerGpu& lg,
     const void* sh_in_fp8 = sub_in_mxfp8_ready ? scratch_.mxfp8_act_fp8.ptr : scratch_.mxfp8_sh_act_fp8.ptr;
     const void* sh_in_sc = sub_in_mxfp8_ready ? scratch_.mxfp8_act_sc.ptr : scratch_.mxfp8_sh_act_sc.ptr;
     if ((!sub_in_mxfp8_ready &&
-         loom_cuda_quantize_bf16_to_mxfp8(aux_stream_, scratch_.sub_in.ptr, T, D,
-                                          scratch_.mxfp8_sh_act_fp8.ptr, scratch_.mxfp8_sh_act_sc.ptr) != 0) ||
-        loom_cuda_gemm_mxfp8_decode_bf16(aux_stream_, sh_in_fp8, sh_in_sc,
-                                         lg.shared_gu_s.data.ptr, static_cast<const float*>(lg.shared_gu_s.scales.ptr),
-                                         nullptr, T, lg.shared_gu_s.rows, lg.shared_gu_s.cols, 1.0f, 0.0f,
-                                         scratch_.shared_gu_s_out.ptr) != 0 ||
-        loom_dev_shared_swiglu_mxfp8(aux_stream_, scratch_.shared_gu_s_out.ptr, T, I_sh,
-                                     scratch_.mxfp8_sh_act_fp8.ptr, scratch_.mxfp8_sh_act_sc.ptr,
-                                     scratch_.shared_scalar.ptr) != 0 ||
-        loom_cuda_gemm_mxfp8_decode_bf16(aux_stream_, scratch_.mxfp8_sh_act_fp8.ptr, scratch_.mxfp8_sh_act_sc.ptr,
-                                         lg.shared_down.data.ptr, static_cast<const float*>(lg.shared_down.scales.ptr),
-                                         nullptr, T, lg.shared_down.rows, lg.shared_down.cols, 1.0f, 0.0f,
-                                         scratch_.shared_out.ptr) != 0 ||
+         (qwen4_ops_->quantize_bf16_to_mxfp8 ? qwen4_ops_->quantize_bf16_to_mxfp8(aux_stream_, scratch_.sub_in.ptr, T, D, scratch_.mxfp8_sh_act_fp8.ptr, scratch_.mxfp8_sh_act_sc.ptr) : -1) != 0) ||
+        (qwen4_ops_->gemm_mxfp8_decode_bf16 ? qwen4_ops_->gemm_mxfp8_decode_bf16(aux_stream_, sh_in_fp8, sh_in_sc, lg.shared_gu_s.data.ptr, static_cast<const float*>(lg.shared_gu_s.scales.ptr), nullptr, T, lg.shared_gu_s.rows, lg.shared_gu_s.cols, 1.0f, 0.0f, scratch_.shared_gu_s_out.ptr) : -1) != 0 ||
+        (qwen4_ops_->shared_swiglu_mxfp8 ? qwen4_ops_->shared_swiglu_mxfp8(aux_stream_, scratch_.shared_gu_s_out.ptr, T, I_sh, scratch_.mxfp8_sh_act_fp8.ptr, scratch_.mxfp8_sh_act_sc.ptr, scratch_.shared_scalar.ptr) : -1) != 0 ||
+        (qwen4_ops_->gemm_mxfp8_decode_bf16 ? qwen4_ops_->gemm_mxfp8_decode_bf16(aux_stream_, scratch_.mxfp8_sh_act_fp8.ptr, scratch_.mxfp8_sh_act_sc.ptr, lg.shared_down.data.ptr, static_cast<const float*>(lg.shared_down.scales.ptr), nullptr, T, lg.shared_down.rows, lg.shared_down.cols, 1.0f, 0.0f, scratch_.shared_out.ptr) : -1) != 0 ||
         loom_cuda_event_record(moe_join_ev_, aux_stream_) != 0) {
       return LOOM_ERR_CUDA;
     }
@@ -218,8 +188,7 @@ LoomStatus Qwen4FlashModel::run_moe_and_inject_parallel(const Qwen4LayerGpu& lg,
     if (loom_cuda_gemm_bf16(aux_stream_, scratch_.sub_in.ptr, lg.shared_gu_s.data.ptr, nullptr,
                             T, lg.shared_gu_s.rows, lg.shared_gu_s.cols, 1.0f, 0.0f,
                             scratch_.shared_gu_s_out.ptr) != 0 ||
-        loom_dev_shared_swiglu_split_bf16(aux_stream_, scratch_.shared_gu_s_out.ptr, T, I_sh,
-                                          scratch_.shared_gate.ptr, scratch_.shared_scalar.ptr) != 0 ||
+        qwen4_ops_->shared_swiglu_split_bf16(aux_stream_, scratch_.shared_gu_s_out.ptr, T, I_sh, scratch_.shared_gate.ptr, scratch_.shared_scalar.ptr) != 0 ||
         loom_cuda_gemm_bf16(aux_stream_, scratch_.shared_gate.ptr, lg.shared_down.data.ptr, nullptr,
                             T, lg.shared_down.rows, lg.shared_down.cols, 1.0f, 0.0f,
                             scratch_.shared_out.ptr) != 0 ||
@@ -240,19 +209,10 @@ LoomStatus Qwen4FlashModel::run_moe_and_inject_parallel(const Qwen4LayerGpu& lg,
   const float* d_moe_partial = nullptr;
   int32_t rc = -1;
   if (!experts_l1_indirect_ && !moe_is_fp8_ && T <= 8 && E <= 256 && K <= 8 &&
-      loom_cuda_nvfp4_moe_router_topk_bf16(stream_, scratch_.sub_in.ptr,
-                                           static_cast<const float*>(scratch_.router_logits.ptr),
-                                           lg.experts.data(), E, cfg_.norm_topk_prob ? 1 : 0,
-                                           static_cast<int32_t*>(scratch_.topk_ids.ptr),
-                                           static_cast<float*>(scratch_.topk_weights.ptr),
-                                           T, K, D, I_moe, scratch_.sub_out.ptr,
-                                           fuse_next_norm ? &d_moe_partial : nullptr) == 0) {
+      qwen4_ops_->nvfp4_moe_router_topk_bf16(stream_, scratch_.sub_in.ptr, static_cast<const float*>(scratch_.router_logits.ptr), lg.experts.data(), E, cfg_.norm_topk_prob ? 1 : 0, static_cast<int32_t*>(scratch_.topk_ids.ptr), static_cast<float*>(scratch_.topk_weights.ptr), T, K, D, I_moe, scratch_.sub_out.ptr, fuse_next_norm ? &d_moe_partial : nullptr) == 0) {
     rc = 0;
   } else {
-    if (loom_dev_moe_router_softmax_topk(stream_, static_cast<const float*>(scratch_.router_logits.ptr),
-                                         T, E, K, cfg_.norm_topk_prob,
-                                         static_cast<int32_t*>(scratch_.topk_ids.ptr),
-                                         static_cast<float*>(scratch_.topk_weights.ptr)) != 0) {
+    if (qwen4_ops_->moe_router_softmax_topk(stream_, static_cast<const float*>(scratch_.router_logits.ptr), T, E, K, cfg_.norm_topk_prob, static_cast<int32_t*>(scratch_.topk_ids.ptr), static_cast<float*>(scratch_.topk_weights.ptr)) != 0) {
       return LOOM_ERR_CUDA;
     }
     if (experts_l1_indirect_) {
@@ -273,24 +233,15 @@ LoomStatus Qwen4FlashModel::run_moe_and_inject_parallel(const Qwen4LayerGpu& lg,
     void* sc_out = emit_next_mxfp8 ? scratch_.mxfp8_act_sc.ptr : nullptr;
     const int32_t inj_rc =
         (d_moe_partial != nullptr)
-            ? loom_cuda_moe_partial_hc_inject_shared_rmsnorm_plus1_mxfp8_bf16(
-                  stream_, d_moe_partial, static_cast<const int32_t*>(scratch_.topk_ids.ptr), K,
-                  scratch_.shared_out.ptr, scratch_.shared_scalar.ptr,
-                  inj_ptr, inj_stride, next_hc_norm_w, T, HC, D, cfg_.rms_norm_eps,
-                  h_inout, scratch_.h_norm.ptr, fp8_out, sc_out)
-            : loom_dev_hc_inject_shared_rmsnorm_plus1_mxfp8_bf16(
-                  stream_, scratch_.sub_out.ptr, scratch_.shared_out.ptr, scratch_.shared_scalar.ptr,
-                  inj_ptr, inj_stride, next_hc_norm_w, T, HC, D, cfg_.rms_norm_eps,
-                  h_inout, scratch_.h_norm.ptr, fp8_out, sc_out);
+            ? loom::runtime::call_desc(qwen4_ops_->moe_partial_hc_inject_shared_rmsnorm_plus1_mxfp8_bf16, stream_, LoomMoePartialHcInjectDesc{.partial_out_f32 = d_moe_partial, .topk_ids_dev = static_cast<const int32_t*>(scratch_.topk_ids.ptr), .top_k = K, .shared_out_bf16 = scratch_.shared_out.ptr, .shared_scalar_bf16 = scratch_.shared_scalar.ptr, .raw_inj_bf16 = inj_ptr, .inj_stride = inj_stride, .norm_weight_bf16 = next_hc_norm_w, .num_tokens = T, .hc_count = HC, .hidden_dim = D, .eps = cfg_.rms_norm_eps, .inout_h_bf16 = h_inout, .out_hn_bf16 = scratch_.h_norm.ptr, .out_fp8_u8 = fp8_out, .out_ue8m0_u8 = sc_out})
+            : qwen4_ops_->hc_inject_shared_rmsnorm_plus1_mxfp8_bf16(stream_, scratch_.sub_out.ptr, scratch_.shared_out.ptr, scratch_.shared_scalar.ptr, inj_ptr, inj_stride, next_hc_norm_w, T, HC, D, cfg_.rms_norm_eps, h_inout, scratch_.h_norm.ptr, fp8_out, sc_out);
     if (inj_rc != 0) {
       return LOOM_ERR_CUDA;
     }
     if (out_fused_next_norm) *out_fused_next_norm = true;
     return LOOM_OK;
   }
-  if (loom_dev_hc_inject_shared_strided_bf16(stream_, scratch_.sub_out.ptr, scratch_.shared_out.ptr,
-                                             scratch_.shared_scalar.ptr, inj_ptr, inj_stride,
-                                             T, HC, D, h_inout) != 0) {
+  if (qwen4_ops_->hc_inject_shared_strided_bf16(stream_, scratch_.sub_out.ptr, scratch_.shared_out.ptr, scratch_.shared_scalar.ptr, inj_ptr, inj_stride, T, HC, D, h_inout) != 0) {
     return LOOM_ERR_CUDA;
   }
   return LOOM_OK;
@@ -330,18 +281,12 @@ int32_t Qwen4FlashModel::dispatch_host_moe_topk(const LoomFp8ExpertPtrs* fp8_e,
   const auto* wts = static_cast<const float*>(scratch_.topk_weights.ptr);
   if (phase == 0) {
     return moe_is_fp8_
-               ? loom_dev_fp8_moe_topk_bf16(stream_, scratch_.sub_in.ptr, fp8_e, num_e, topk_dev, wts,
-                                            T, K, D, I_moe, moe_fp8_block_m_, moe_fp8_block_k_,
-                                            moe_fp8_scale_f16_x256_ ? 1 : 0, scratch_.sub_out.ptr)
-               : loom_dev_nvfp4_moe_topk_bf16(stream_, scratch_.sub_in.ptr, nv_e, num_e, topk_dev, wts,
-                                              T, K, D, I_moe, scratch_.sub_out.ptr);
+               ? qwen4_ops_->fp8_moe_topk_bf16(stream_, scratch_.sub_in.ptr, fp8_e, num_e, topk_dev, wts, T, K, D, I_moe, moe_fp8_block_m_, moe_fp8_block_k_, moe_fp8_scale_f16_x256_ ? 1 : 0, scratch_.sub_out.ptr)
+               : qwen4_ops_->nvfp4_moe_topk_bf16(stream_, scratch_.sub_in.ptr, nv_e, num_e, topk_dev, wts, T, K, D, I_moe, scratch_.sub_out.ptr);
   }
   return moe_is_fp8_
-             ? loom_dev_fp8_moe_topk_split_bf16(stream_, scratch_.sub_in.ptr, fp8_e, num_e, topk_dev, wts,
-                                                T, K, D, I_moe, moe_fp8_block_m_, moe_fp8_block_k_,
-                                                moe_fp8_scale_f16_x256_ ? 1 : 0, phase, scratch_.sub_out.ptr)
-             : loom_dev_nvfp4_moe_topk_split_bf16(stream_, scratch_.sub_in.ptr, nv_e, num_e, topk_dev, wts,
-                                                  T, K, D, I_moe, phase, scratch_.sub_out.ptr);
+             ? qwen4_ops_->fp8_moe_topk_split_bf16(stream_, scratch_.sub_in.ptr, fp8_e, num_e, topk_dev, wts, T, K, D, I_moe, moe_fp8_block_m_, moe_fp8_block_k_, moe_fp8_scale_f16_x256_ ? 1 : 0, phase, scratch_.sub_out.ptr)
+             : qwen4_ops_->nvfp4_moe_topk_split_bf16(stream_, scratch_.sub_in.ptr, nv_e, num_e, topk_dev, wts, T, K, D, I_moe, phase, scratch_.sub_out.ptr);
 }
 
 int32_t Qwen4FlashModel::dispatch_indirect_moe_topk(const Qwen4LayerGpu& lg, int32_t T) {
@@ -354,18 +299,8 @@ int32_t Qwen4FlashModel::dispatch_indirect_moe_topk(const Qwen4LayerGpu& lg, int
                                 static_cast<size_t>(lg.layer_idx) * static_cast<size_t>(E))
                              : nullptr;
   return moe_is_fp8_
-             ? loom_dev_fp8_moe_topk_devptrs_bf16(
-                   stream_, scratch_.sub_in.ptr, static_cast<const LoomFp8ExpertPtrs*>(lg.d_fp8_experts.ptr), E,
-                   static_cast<const int32_t*>(scratch_.topk_ids.ptr),
-                   static_cast<const float*>(scratch_.topk_weights.ptr),
-                   T, K, D, I_moe, moe_fp8_block_m_, moe_fp8_block_k_,
-                   moe_fp8_scale_f16_x256_ ? 1 : 0, hits_layer, scratch_.sub_out.ptr)
-             : loom_dev_nvfp4_moe_topk_devptrs_bf16(
-                   stream_, scratch_.sub_in.ptr, static_cast<const LoomNvfp4ExpertPtrs*>(lg.d_nvfp4_experts.ptr), E,
-                   lg.nvfp4_w4a4_uniform, lg.nvfp4_uniform_gate_in_scale,
-                   static_cast<const int32_t*>(scratch_.topk_ids.ptr),
-                   static_cast<const float*>(scratch_.topk_weights.ptr),
-                   T, K, D, I_moe, hits_layer, scratch_.sub_out.ptr);
+             ? (qwen4_ops_->fp8_moe_topk_devptrs_bf16 ? qwen4_ops_->fp8_moe_topk_devptrs_bf16(stream_, scratch_.sub_in.ptr, static_cast<const LoomFp8ExpertPtrs*>(lg.d_fp8_experts.ptr), E, static_cast<const int32_t*>(scratch_.topk_ids.ptr), static_cast<const float*>(scratch_.topk_weights.ptr), T, K, D, I_moe, moe_fp8_block_m_, moe_fp8_block_k_, moe_fp8_scale_f16_x256_ ? 1 : 0, hits_layer, scratch_.sub_out.ptr) : -1)
+             : (qwen4_ops_->nvfp4_moe_topk_devptrs_bf16 ? qwen4_ops_->nvfp4_moe_topk_devptrs_bf16(stream_, scratch_.sub_in.ptr, static_cast<const LoomNvfp4ExpertPtrs*>(lg.d_nvfp4_experts.ptr), E, lg.nvfp4_w4a4_uniform, lg.nvfp4_uniform_gate_in_scale, static_cast<const int32_t*>(scratch_.topk_ids.ptr), static_cast<const float*>(scratch_.topk_weights.ptr), T, K, D, I_moe, hits_layer, scratch_.sub_out.ptr) : -1);
 }
 
 LoomStatus Qwen4FlashModel::run_moe_layer(const Qwen4LayerGpu& lg, int32_t T) {
@@ -377,10 +312,7 @@ LoomStatus Qwen4FlashModel::run_moe_layer(const Qwen4LayerGpu& lg, int32_t T) {
   if (loom_cuda_gemm_bf16_f32out(stream_, scratch_.sub_in.ptr, lg.router_w.ptr,
                                  T, E, D, 1.0f, 0.0f,
                                  static_cast<float*>(scratch_.router_logits.ptr)) != 0 ||
-      loom_dev_moe_router_softmax_topk(stream_, static_cast<const float*>(scratch_.router_logits.ptr),
-                                       T, E, K, cfg_.norm_topk_prob,
-                                       static_cast<int32_t*>(scratch_.topk_ids.ptr),
-                                       static_cast<float*>(scratch_.topk_weights.ptr)) != 0) {
+      qwen4_ops_->moe_router_softmax_topk(stream_, static_cast<const float*>(scratch_.router_logits.ptr), T, E, K, cfg_.norm_topk_prob, static_cast<int32_t*>(scratch_.topk_ids.ptr), static_cast<float*>(scratch_.topk_weights.ptr)) != 0) {
     return LOOM_ERR_CUDA;
   }
 
@@ -407,10 +339,7 @@ LoomStatus Qwen4FlashModel::run_moe_layer(const Qwen4LayerGpu& lg, int32_t T) {
     if (loom_cuda_gemm_bf16_f32out(stream_, scratch_.sub_in.ptr, layers_[lg.layer_idx + 1u].router_w.ptr,
                                    T, E, D, 1.0f, 0.0f,
                                    static_cast<float*>(scratch_.router_logits.ptr)) != 0 ||
-        loom_dev_moe_router_softmax_topk(stream_, static_cast<const float*>(scratch_.router_logits.ptr),
-                                         T, E, K, cfg_.norm_topk_prob,
-                                         static_cast<int32_t*>(scratch_.lookahead_topk_ids.ptr),
-                                         static_cast<float*>(scratch_.lookahead_topk_wts.ptr)) != 0) {
+        qwen4_ops_->moe_router_softmax_topk(stream_, static_cast<const float*>(scratch_.router_logits.ptr), T, E, K, cfg_.norm_topk_prob, static_cast<int32_t*>(scratch_.lookahead_topk_ids.ptr), static_cast<float*>(scratch_.lookahead_topk_wts.ptr)) != 0) {
       return LOOM_ERR_CUDA;
     }
   }
@@ -524,8 +453,7 @@ LoomStatus Qwen4FlashModel::run_moe_layer(const Qwen4LayerGpu& lg, int32_t T) {
   }
 
   if (overlapped_shared) {
-    if (loom_dev_shared_gate_add_bf16(stream_, scratch_.shared_out.ptr, ss_ptr,
-                                      T, D, scratch_.sub_out.ptr) != 0) {
+    if (qwen4_ops_->shared_gate_add_bf16(stream_, scratch_.shared_out.ptr, ss_ptr, T, D, scratch_.sub_out.ptr) != 0) {
       return LOOM_ERR_CUDA;
     }
     if (do_lookahead) {
@@ -646,8 +574,7 @@ LoomStatus Qwen4FlashModel::run_moe_layer_l1_cached(const Qwen4LayerGpu& lg, int
   };
   auto finish_l1_shared = [&]() -> LoomStatus {
     if (loom_cuda_event_record(l1_moe_done_ev_, stream_) != 0 ||
-        loom_dev_shared_gate_add_bf16(stream_, scratch_.shared_out.ptr, ss_ptr,
-                                      T, D, scratch_.sub_out.ptr) != 0) {
+        qwen4_ops_->shared_gate_add_bf16(stream_, scratch_.shared_out.ptr, ss_ptr, T, D, scratch_.sub_out.ptr) != 0) {
       return LOOM_ERR_CUDA;
     }
     l1_moe_ev_recorded_ = true;

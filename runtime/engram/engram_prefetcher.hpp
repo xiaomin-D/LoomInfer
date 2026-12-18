@@ -2,7 +2,7 @@
 #define LOOM_ENGRAM_PREFETCHER_HPP
 
 #include "engram/engram_hash.hpp"
-#include "loom_cuda_ops.h"
+#include "loom_device_ops.h"
 #include "memory/pal.hpp"
 #include "runtime/env_util.hpp"
 #include "runtime/tuning_config.hpp"

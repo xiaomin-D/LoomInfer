@@ -18,7 +18,7 @@ else
   HAS_NVCC      := $(shell PATH="$(PATH)" command -v nvcc >/dev/null 2>&1 && echo 1 || echo 0)
   ifeq ($(HAS_NVCC),1)
     CMAKE_FLAGS ?= -DCMAKE_BUILD_TYPE=Release -DLOOM_ENABLE_CUDA=ON
-    CUBIN_AUDIT := --cubin-audit $(BUILD_DIR)/libloom_cuda_ops.so
+    CUBIN_AUDIT := --cubin-audit $(BUILD_DIR)/libloom_device_ops.so
   else
     CMAKE_FLAGS ?= -DCMAKE_BUILD_TYPE=Release -DLOOM_ENABLE_CUDA=OFF
     CUBIN_AUDIT :=

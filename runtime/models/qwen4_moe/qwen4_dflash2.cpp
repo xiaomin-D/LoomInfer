@@ -40,11 +40,12 @@ bool j_bool(const runtime::JsonVal* obj, const char* key, bool def_v) {
   return (v && v->is_bool()) ? v->boolean() : def_v;
 }
 
-inline int32_t scatter_dflash2_kv_rows(void* stream, const void* src, int32_t src_stride, int32_t src_off,
+inline int32_t scatter_dflash2_kv_rows(const LoomExtQwen4Ops* qwen4_ops_, void* stream,
+                                       const void* src, int32_t src_stride, int32_t src_off,
                                        void* dst, size_t linear_off_bytes, const int32_t* d_pos,
                                        int32_t count, int32_t kv_dim, int32_t ring_cap, bool graph_mode) {
   if (ring_cap > 0) {
-    return loom_dev_scatter_rows_ring_bf16(stream, src, src_stride, src_off, dst, kv_dim, d_pos, count, kv_dim, ring_cap);
+    return qwen4_ops_->scatter_rows_ring_bf16(stream, src, src_stride, src_off, dst, kv_dim, d_pos, count, kv_dim, ring_cap);
   }
   if (graph_mode) {
     return loom_dev_scatter_rows_bf16(stream, src, src_stride, src_off, dst, kv_dim, d_pos, count, kv_dim);
@@ -520,8 +521,7 @@ LoomStatus Qwen4FlashModel::dflash2_commit_context_kv(Qwen4SeqState& seq,
     LoomStatus lst = run_linear_slice_on(dflash2_.fc, 0, dflash2_.fc.rows, scratch_.dflash2_aux_h.ptr, count, scratch_.dflash2_ctx.ptr);
     if (lst != LOOM_OK) return lst;
     const int32_t norm_rc = dflash2_.use_gemma_norm
-                                ? loom_dev_rmsnorm_plus1_bf16(exec_stream, scratch_.dflash2_ctx.ptr, dflash2_.hidden_norm.ptr,
-                                                              count, D, 1, dflash2_.rms_norm_eps, scratch_.dflash2_ctx.ptr)
+                                ? qwen4_ops_->rmsnorm_plus1_bf16(exec_stream, scratch_.dflash2_ctx.ptr, dflash2_.hidden_norm.ptr, count, D, 1, dflash2_.rms_norm_eps, scratch_.dflash2_ctx.ptr)
                                 : loom_cuda_rmsnorm_bf16(exec_stream, scratch_.dflash2_ctx.ptr, dflash2_.hidden_norm.ptr,
                                                          count, D, dflash2_.rms_norm_eps, scratch_.dflash2_ctx.ptr);
     if (norm_rc != 0) return LOOM_ERR_CUDA;
@@ -536,19 +536,17 @@ LoomStatus Qwen4FlashModel::dflash2_commit_context_kv(Qwen4SeqState& seq,
       }
       if (loom_cuda_copy_strided_bf16(exec_stream, scratch_.dflash2_ctx_kv.ptr, 2 * KV_DIM, 0,
                                       k_dev_ptr, KV_DIM, 0, count, KV_DIM) != 0 ||
-          scatter_dflash2_kv_rows(exec_stream, scratch_.dflash2_ctx_kv.ptr, 2 * KV_DIM, KV_DIM,
+          scatter_dflash2_kv_rows(qwen4_ops_, exec_stream, scratch_.dflash2_ctx_kv.ptr, 2 * KV_DIM, KV_DIM,
                                   kv.v_cache.ptr, kv_dst_off, d_pos, count, KV_DIM, kv.ring_cap, graph_mode) != 0) {
         return LOOM_ERR_CUDA;
       }
       const int32_t kn_rc = dflash2_.use_gemma_norm
-                                ? loom_dev_rmsnorm_plus1_bf16(exec_stream, k_dev_ptr, dl.k_norm.ptr,
-                                                              count * Hkv, HD, 1, dflash2_.rms_norm_eps, k_dev_ptr)
+                                ? qwen4_ops_->rmsnorm_plus1_bf16(exec_stream, k_dev_ptr, dl.k_norm.ptr, count * Hkv, HD, 1, dflash2_.rms_norm_eps, k_dev_ptr)
                                 : loom_cuda_rmsnorm_bf16(exec_stream, k_dev_ptr, dl.k_norm.ptr,
                                                          count * Hkv, HD, dflash2_.rms_norm_eps, k_dev_ptr);
       if (kn_rc != 0 ||
-          loom_dev_rope_neox_partial_bf16(exec_stream, k_dev_ptr, d_pos,
-                                          count, Hkv, HD, ROT, dflash2_.rope_theta) != 0 ||
-          scatter_dflash2_kv_rows(exec_stream, k_dev_ptr, KV_DIM, 0,
+          qwen4_ops_->rope_neox_partial_bf16(exec_stream, k_dev_ptr, d_pos, count, Hkv, HD, ROT, dflash2_.rope_theta) != 0 ||
+          scatter_dflash2_kv_rows(qwen4_ops_, exec_stream, k_dev_ptr, KV_DIM, 0,
                                   kv.k_cache.ptr, kv_dst_off, d_pos, count, KV_DIM, kv.ring_cap, graph_mode) != 0) {
         return LOOM_ERR_CUDA;
       }
@@ -704,7 +702,7 @@ LoomStatus Qwen4FlashModel::decode_verify_dflash2(Qwen4SeqState& seq,
 
     auto run_norm = [&](const void* src, const void* w, int32_t rows, int32_t dim, void* dst) -> int32_t {
       return dflash2_.use_gemma_norm
-                 ? loom_dev_rmsnorm_plus1_bf16(stream_, src, w, rows, dim, 1, dflash2_.rms_norm_eps, dst)
+                 ? qwen4_ops_->rmsnorm_plus1_bf16(stream_, src, w, rows, dim, 1, dflash2_.rms_norm_eps, dst)
                  : loom_cuda_rmsnorm_bf16(stream_, src, w, rows, dim, dflash2_.rms_norm_eps, dst);
     };
 
@@ -721,44 +719,32 @@ LoomStatus Qwen4FlashModel::decode_verify_dflash2(Qwen4SeqState& seq,
         if (run_norm(scratch_.dflash2_h.ptr, dl.input_layernorm.ptr, B, D, scratch_.dflash2_norm.ptr) != 0 ||
             loom_cuda_gemm_bf16(stream_, scratch_.dflash2_norm.ptr, dl.attn_conv.kernel_projection.ptr, nullptr,
                                 B, CONV_N, D, 1.0f, 0.0f, scratch_.dflash2_conv_delta.ptr) != 0 ||
-            loom_dev_dflash_grouped_conv_bf16(stream_, scratch_.dflash2_norm.ptr, scratch_.dflash2_conv_delta.ptr,
-                                              dl.attn_conv.base_kernel.ptr, B, D, B, dflash2_.conv_taps,
-                                              dflash2_.conv_group_size, /*side=*/0, scratch_.dflash2_conv_in.ptr) != 0 ||
+            qwen4_ops_->dflash_grouped_conv_bf16(stream_, scratch_.dflash2_norm.ptr, scratch_.dflash2_conv_delta.ptr, dl.attn_conv.base_kernel.ptr, B, D, B, dflash2_.conv_taps, dflash2_.conv_group_size, /*side=*/0, scratch_.dflash2_conv_in.ptr) != 0 ||
             run_dense_linear_bf16(dl.qkv_proj, scratch_.dflash2_conv_in.ptr, B, scratch_.dflash2_qkv.ptr) != LOOM_OK) {
           return LOOM_ERR_CUDA;
         }
         if (ROT <= 256 && (ROT & 1) == 0 && ROT <= HD) {
-          if (loom_dev_dflash_qkv_prep_ring_bf16(
-                  stream_, scratch_.dflash2_qkv.ptr, dl.q_norm.ptr, dl.k_norm.ptr,
-                  d_pos, B, Hq, Hkv, HD, ROT, kv.ring_cap, norm_plus1, dflash2_.rope_theta, dflash2_.rms_norm_eps,
-                  scratch_.attn_q.ptr, kv.k_cache.ptr, kv.v_cache.ptr) != 0) {
+          if (loom::runtime::call_desc(qwen4_ops_->dflash_qkv_prep_ring_bf16, stream_, LoomQkvPrepDesc{.fused_bf16 = scratch_.dflash2_qkv.ptr, .q_norm_w_bf16 = dl.q_norm.ptr, .k_norm_w_bf16 = dl.k_norm.ptr, .pos_dev = d_pos, .num_tokens = B, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .rotary_dim = ROT, .ring_cap = kv.ring_cap, .norm_plus_one = norm_plus1, .rope_theta = dflash2_.rope_theta, .eps = dflash2_.rms_norm_eps, .q_out_bf16 = scratch_.attn_q.ptr, .k_out_bf16 = kv.k_cache.ptr, .v_out_bf16 = kv.v_cache.ptr}) != 0) {
             return LOOM_ERR_CUDA;
           }
         } else if (loom_cuda_copy_strided_bf16(stream_, scratch_.dflash2_qkv.ptr, QKV_DIM, 0,
                                                scratch_.attn_q.ptr, Q_DIM, 0, B, Q_DIM) != 0 ||
                    loom_cuda_copy_strided_bf16(stream_, scratch_.dflash2_qkv.ptr, QKV_DIM, Q_DIM,
                                                scratch_.attn_k.ptr, KV_DIM, 0, B, KV_DIM) != 0 ||
-                   scatter_dflash2_kv_rows(stream_, scratch_.dflash2_qkv.ptr, QKV_DIM, Q_DIM + KV_DIM,
+                   scatter_dflash2_kv_rows(qwen4_ops_, stream_, scratch_.dflash2_qkv.ptr, QKV_DIM, Q_DIM + KV_DIM,
                                            kv.v_cache.ptr, kv_blk_off, d_pos, B, KV_DIM, kv.ring_cap, graph_mode) != 0 ||
                    run_norm(scratch_.attn_q.ptr, dl.q_norm.ptr, B * Hq, HD, scratch_.attn_q.ptr) != 0 ||
                    run_norm(scratch_.attn_k.ptr, dl.k_norm.ptr, B * Hkv, HD, scratch_.attn_k.ptr) != 0 ||
-                   loom_dev_rope_neox_partial_bf16(stream_, scratch_.attn_q.ptr, d_pos,
-                                                   B, Hq, HD, ROT, dflash2_.rope_theta) != 0 ||
-                   loom_dev_rope_neox_partial_bf16(stream_, scratch_.attn_k.ptr, d_pos,
-                                                   B, Hkv, HD, ROT, dflash2_.rope_theta) != 0 ||
-                   scatter_dflash2_kv_rows(stream_, scratch_.attn_k.ptr, KV_DIM, 0,
+                   qwen4_ops_->rope_neox_partial_bf16(stream_, scratch_.attn_q.ptr, d_pos, B, Hq, HD, ROT, dflash2_.rope_theta) != 0 ||
+                   qwen4_ops_->rope_neox_partial_bf16(stream_, scratch_.attn_k.ptr, d_pos, B, Hkv, HD, ROT, dflash2_.rope_theta) != 0 ||
+                   scatter_dflash2_kv_rows(qwen4_ops_, stream_, scratch_.attn_k.ptr, KV_DIM, 0,
                                            kv.k_cache.ptr, kv_blk_off, d_pos, B, KV_DIM, kv.ring_cap, graph_mode) != 0) {
           return LOOM_ERR_CUDA;
         }
 
-        if (loom_dev_gqa_attn_dflash_ring_ex_bf16(
-                stream_, scratch_.attn_q.ptr, kv.k_cache.ptr, kv.v_cache.ptr, d_pos, B,
-                graph_mode ? 0 : (start_pos + B), kv.ring_cap, dl.swa_window, causal_flag,
-                Hq, Hkv, HD, attn_scale, scratch_.attn_out.ptr) != 0 ||
+        if (loom::runtime::call_desc(qwen4_ops_->gqa_attn_dflash_ring_ex_bf16, stream_, LoomGqaAttnDesc{.q_bf16 = scratch_.attn_q.ptr, .k_cache = kv.k_cache.ptr, .v_cache = kv.v_cache.ptr, .q_positions_dev = d_pos, .num_q_tokens = B, .kv_len = graph_mode ? 0 : (start_pos + B), .kv_ring_cap = kv.ring_cap, .swa_window = dl.swa_window, .is_causal = causal_flag, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .attn_scale = attn_scale, .out_bf16 = scratch_.attn_out.ptr}) != 0 ||
             run_dense_linear_bf16(dl.o_proj, scratch_.attn_out.ptr, B, scratch_.dflash2_conv_in.ptr) != LOOM_OK ||
-            loom_dev_dflash_grouped_conv_add_bf16(stream_, scratch_.dflash2_conv_in.ptr, scratch_.dflash2_conv_delta.ptr,
-                                                  dl.attn_conv.base_kernel.ptr, B, D, B, dflash2_.conv_taps,
-                                                  dflash2_.conv_group_size, /*side=*/1, scratch_.dflash2_h.ptr) != 0) {
+            qwen4_ops_->dflash_grouped_conv_add_bf16(stream_, scratch_.dflash2_conv_in.ptr, scratch_.dflash2_conv_delta.ptr, dl.attn_conv.base_kernel.ptr, B, D, B, dflash2_.conv_taps, dflash2_.conv_group_size, /*side=*/1, scratch_.dflash2_h.ptr) != 0) {
           return LOOM_ERR_CUDA;
         }
 
@@ -766,30 +752,21 @@ LoomStatus Qwen4FlashModel::decode_verify_dflash2(Qwen4SeqState& seq,
         if (run_norm(scratch_.dflash2_h.ptr, dl.post_attention_layernorm.ptr, B, D, scratch_.dflash2_norm.ptr) != 0 ||
             loom_cuda_gemm_bf16(stream_, scratch_.dflash2_norm.ptr, dl.mlp_conv.kernel_projection.ptr, nullptr,
                                 B, CONV_N, D, 1.0f, 0.0f, scratch_.dflash2_conv_delta.ptr) != 0 ||
-            loom_dev_dflash_grouped_conv_bf16(stream_, scratch_.dflash2_norm.ptr, scratch_.dflash2_conv_delta.ptr,
-                                              dl.mlp_conv.base_kernel.ptr, B, D, B, dflash2_.conv_taps,
-                                              dflash2_.conv_group_size, /*side=*/0, scratch_.dflash2_conv_in.ptr) != 0 ||
+            qwen4_ops_->dflash_grouped_conv_bf16(stream_, scratch_.dflash2_norm.ptr, scratch_.dflash2_conv_delta.ptr, dl.mlp_conv.base_kernel.ptr, B, D, B, dflash2_.conv_taps, dflash2_.conv_group_size, /*side=*/0, scratch_.dflash2_conv_in.ptr) != 0 ||
             run_dense_linear_bf16(dl.gate_up_proj, scratch_.dflash2_conv_in.ptr, B, scratch_.dflash2_mlp_gu.ptr) != LOOM_OK) {
           return LOOM_ERR_CUDA;
         }
         if (!unified_memory_ && dl.down_proj.quant == Qwen4DenseQuant::kRowFP8 && B <= 32 &&
             (I_df & 127) == 0 && scratch_.mxfp8_act_fp8.ptr && scratch_.mxfp8_act_sc.ptr) {
-          if (loom_dev_swiglu_split_mxfp8(stream_, scratch_.dflash2_mlp_gu.ptr, B, I_df,
-                                          scratch_.mxfp8_act_fp8.ptr, scratch_.mxfp8_act_sc.ptr) != 0 ||
-              loom_cuda_gemm_mxfp8_decode_bf16(stream_, scratch_.mxfp8_act_fp8.ptr, scratch_.mxfp8_act_sc.ptr,
-                                               dl.down_proj.data.ptr, static_cast<const float*>(dl.down_proj.scales.ptr),
-                                               nullptr, B, dl.down_proj.rows, dl.down_proj.cols, 1.0f, 0.0f,
-                                               scratch_.dflash2_conv_in.ptr) != 0) {
+          if ((qwen4_ops_->swiglu_split_mxfp8 ? qwen4_ops_->swiglu_split_mxfp8(stream_, scratch_.dflash2_mlp_gu.ptr, B, I_df, scratch_.mxfp8_act_fp8.ptr, scratch_.mxfp8_act_sc.ptr) : -1) != 0 ||
+              (qwen4_ops_->gemm_mxfp8_decode_bf16 ? qwen4_ops_->gemm_mxfp8_decode_bf16(stream_, scratch_.mxfp8_act_fp8.ptr, scratch_.mxfp8_act_sc.ptr, dl.down_proj.data.ptr, static_cast<const float*>(dl.down_proj.scales.ptr), nullptr, B, dl.down_proj.rows, dl.down_proj.cols, 1.0f, 0.0f, scratch_.dflash2_conv_in.ptr) : -1) != 0) {
             return LOOM_ERR_CUDA;
           }
-        } else if (loom_dev_swiglu_split_bf16(stream_, scratch_.dflash2_mlp_gu.ptr, B, I_df,
-                                              scratch_.dflash2_mlp_gate.ptr) != 0 ||
+        } else if (qwen4_ops_->swiglu_split_bf16(stream_, scratch_.dflash2_mlp_gu.ptr, B, I_df, scratch_.dflash2_mlp_gate.ptr) != 0 ||
                    run_dense_linear_bf16(dl.down_proj, scratch_.dflash2_mlp_gate.ptr, B, scratch_.dflash2_conv_in.ptr) != LOOM_OK) {
           return LOOM_ERR_CUDA;
         }
-        if (loom_dev_dflash_grouped_conv_add_bf16(stream_, scratch_.dflash2_conv_in.ptr, scratch_.dflash2_conv_delta.ptr,
-                                                  dl.mlp_conv.base_kernel.ptr, B, D, B, dflash2_.conv_taps,
-                                                  dflash2_.conv_group_size, /*side=*/1, scratch_.dflash2_h.ptr) != 0) {
+        if (qwen4_ops_->dflash_grouped_conv_add_bf16(stream_, scratch_.dflash2_conv_in.ptr, scratch_.dflash2_conv_delta.ptr, dl.mlp_conv.base_kernel.ptr, B, D, B, dflash2_.conv_taps, dflash2_.conv_group_size, /*side=*/1, scratch_.dflash2_h.ptr) != 0) {
           return LOOM_ERR_CUDA;
         }
       }
@@ -1091,9 +1068,7 @@ LoomStatus Qwen4FlashModel::decode_verify_dflash2(Qwen4SeqState& seq,
           return fail_corrupt();
         }
         if (use_dev_spec_accept &&
-            loom_dev_spec_greedy_accept(stream_, static_cast<const int32_t*>(scratch_.argmax_id.ptr),
-                                        d_verify_toks, actual_k, start_pos,
-                                        static_cast<LoomSpecPipeState*>(scratch_.spec_pipe_state.ptr)) != 0) {
+            qwen4_ops_->spec_greedy_accept(stream_, static_cast<const int32_t*>(scratch_.argmax_id.ptr), d_verify_toks, actual_k, start_pos, static_cast<LoomSpecPipeState*>(scratch_.spec_pipe_state.ptr)) != 0) {
           return fail_corrupt();
         }
       }

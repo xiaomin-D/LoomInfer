@@ -123,7 +123,7 @@ jobs:
             -DLOOM_ENABLE_CUDA=ON -DLOOM_NATIVE_CPU=OFF -DCMAKE_CUDA_ARCHITECTURES=120a \
             -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath-link,/tmp/cuda_stub_link"
           cmake --build build_release -j "$(nproc)"
-          python3 scripts/perf_lint.py --cubin-audit build_release/libloom_cuda_ops.so
+          python3 scripts/perf_lint.py --cubin-audit build_release/libloom_device_ops.so
           RUSTFLAGS="-C link-arg=-Wl,-rpath-link,/tmp/cuda_stub_link" \
             ./scripts/package_release.sh --version "$REL_VER" --build-dir build_release \
               --output-dir dist --skip-self-test --allow-missing-cuda-driver
