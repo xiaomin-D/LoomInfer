@@ -12,24 +12,27 @@
 
 namespace loom::runtime {
 
-/* Parsed lightweight zero-dependency Loom TOML configuration ([engine], [shuttle], [qwen4], [dsv41], [hy4]).
- * Precedence everywhere is strictly: CLI > Environment Variables > TOML > Auto. */
+/* Parsed zero-dependency Loom TOML configuration:
+ *   [engine], [shuttle], [qwen4], [dsv41], [hy4], [overrides].
+ * Precedence everywhere is strictly: CLI > Environment Variables > TOML > Built-in Auto Defaults.
+ * Unknown sections, unknown keys, duplicate keys, and type/range violations fail fast. */
 struct LoomTomlConfig {
   std::string source_path;
   std::optional<int32_t> device_id;
   std::optional<uint32_t> cpu_compute_cores;
   std::optional<uint64_t> pinned_budget_bytes;
   std::optional<uint32_t> max_layers;
-  std::optional<bool> enable_trace;
 
-  /* Mapped LOOM_* fallback values consulted by runtime::env_* when OS env var is unset. */
+  /* Mapped canonical LOOM_* fallback values consulted when the corresponding OS env var is unset. */
   std::unordered_map<std::string, std::string> env_defaults;
-  /* Ordered (section.key, display_value, mapped_env_name, override_envs) tuples for clean startup logging. */
+  /* Validated internal override key/value pairs from the optional [overrides] section. */
+  std::unordered_map<std::string, std::string> internal_overrides;
+
+  /* Ordered (section.key, display_value, mapped_env_name) tuples for concise startup logging. */
   struct EntrySummary {
     std::string qualified_key;
     std::string value;
     std::string env_name;
-    std::vector<std::string> override_envs;
   };
   std::vector<EntrySummary> entries;
 
@@ -43,7 +46,7 @@ struct LoomTomlConfig {
 /* Thread-safe lookup of active TOML fallback for `env_name` (used by env_util.hpp). */
 bool lookup_active_toml_env(const char* env_name, std::string& out_val);
 
-/* RAII guard binding a parsed LoomTomlConfig to the active config stack (zero global setenv pollution!). */
+/* RAII guard binding a parsed LoomTomlConfig to the active config stack (zero global setenv pollution). */
 class ScopedTomlConfig {
  public:
   ScopedTomlConfig() = default;

@@ -302,13 +302,14 @@ int main(int argc, char** argv) {
         return 2;
       }
       cfg.device_id = dev;
-      ::setenv("LOOM_CUDA_DEVICE", val, 1);
+      cfg.set_flags |= LOOM_CFG_HAS_DEVICE_ID;
     } else if (std::strcmp(flag, "--max-layers") == 0) {
       if (!require_val(i, flag, val)) return 2;
       if (!parse_u32_checked(val, cfg.max_layers_override)) {
         std::fprintf(stderr, "[loom-verify] invalid --max-layers: '%s' (expected unsigned integer)\n", val);
         return 2;
       }
+      cfg.set_flags |= LOOM_CFG_HAS_MAX_LAYERS;
       max_layers_explicit = true;
     } else if (std::strcmp(flag, "--pinned-budget-gib") == 0) {
       if (!require_val(i, flag, val)) return 2;
@@ -320,12 +321,14 @@ int main(int argc, char** argv) {
         return 2;
       }
       cfg.pinned_budget_bytes = gib * kGiB;
+      cfg.set_flags |= LOOM_CFG_HAS_PINNED_BUD;
     } else if (std::strcmp(flag, "--cpu-cores") == 0) {
       if (!require_val(i, flag, val)) return 2;
       if (!parse_u32_checked(val, cfg.cpu_compute_cores)) {
         std::fprintf(stderr, "[loom-verify] invalid --cpu-cores: '%s' (expected unsigned integer)\n", val);
         return 2;
       }
+      cfg.set_flags |= LOOM_CFG_HAS_CPU_CORES;
       cpu_cores_explicit = true;
     } else if (std::strcmp(flag, "--prompt-tokens") == 0) {
       if (!require_val(i, flag, val)) return 2;
@@ -381,9 +384,11 @@ int main(int argc, char** argv) {
         return 2;
       }
       dflash2_dir_arg = val;
-      ::setenv("LOOM_DFLASH2_DIR", val, 1);
+      cfg.draft_model_dir = val;
+      cfg.set_flags |= LOOM_CFG_HAS_DRAFT_DIR;
     } else if (std::strcmp(flag, "--no-warmup") == 0) {
-      ::setenv("LOOM_AUTO_WARMUP", "0", 1);
+      cfg.auto_warmup = false;
+      cfg.set_flags |= LOOM_CFG_HAS_AUTO_WARMUP;
     } else if (std::strcmp(flag, "--temperature") == 0) {
       if (!require_val(i, flag, val)) return 2;
       if (!parse_f32_checked(val, cli_sampling.temperature) || cli_sampling.temperature < 0.0f) {
@@ -504,11 +509,22 @@ int main(int argc, char** argv) {
     cli_sampling.seed = 42ULL;
   }
 
-  if (!cfg.dummy_weights && !max_layers_explicit) {
-    cfg.max_layers_override = 0; /* Load full model unless --max-layers was explicitly passed. */
-  }
-  if (!cfg.dummy_weights && !cpu_cores_explicit) {
-    cfg.cpu_compute_cores = 0; /* Auto-detect optimal physical compute cores (e.g. 14c on 16-core CPU). */
+  if (cfg.dummy_weights) {
+    if (!max_layers_explicit) {
+      cfg.max_layers_override = 2;
+      cfg.set_flags |= LOOM_CFG_HAS_MAX_LAYERS;
+    }
+    if (!cpu_cores_explicit) {
+      cfg.cpu_compute_cores = 4;
+      cfg.set_flags |= LOOM_CFG_HAS_CPU_CORES;
+    }
+  } else {
+    if (!max_layers_explicit) {
+      cfg.max_layers_override = 0; /* Load full model unless --max-layers was explicitly passed. */
+    }
+    if (!cpu_cores_explicit) {
+      cfg.cpu_compute_cores = 0; /* Auto-detect optimal physical compute cores. */
+    }
   }
   if (gen_steps > 0 && prompt_tokens.empty()) {
     prompt_tokens = {100, 101, 102, 103, 104, 105};
@@ -516,7 +532,7 @@ int main(int argc, char** argv) {
 
   LoomEngineHandle engine = nullptr;
   LoomModelCapabilities caps{};
-  LoomStatus st = loom_engine_init_v2(&cfg, &engine, &caps);
+  LoomStatus st = loom_engine_init(&cfg, &engine, &caps);
   if (st != LOOM_OK) {
     const char* detail = loom_last_error();
     std::fprintf(stderr, "[loom-verify] engine init failed: %s (%d)%s%s\n",
@@ -552,16 +568,6 @@ int main(int argc, char** argv) {
       return 1;
     }
 
-    const uint32_t cu_seqlens[2] = {0u, static_cast<uint32_t>(ptoks.size())};
-    const uint32_t pos_offsets[1] = {0u};
-    LoomPrefillBatchDesc pbatch{};
-    pbatch.num_seqs = 1;
-    pbatch.seq_ids = &seq_id;
-    pbatch.cu_seqlens = cu_seqlens;
-    pbatch.pos_offsets = pos_offsets;
-    pbatch.total_tokens = static_cast<uint32_t>(ptoks.size());
-    pbatch.token_ids = ptoks.data();
-
     LoomSamplingParams sampling = cli_sampling;
     const bool collect_lp = (out_decode_logprobs != nullptr);
     if (collect_lp) {
@@ -570,15 +576,40 @@ int main(int argc, char** argv) {
       sampling.top_logprobs = LOOM_MAX_TOP_LOGPROBS;
     }
 
-    int32_t first_tok = -1;
+    const uint32_t out_stride = caps.max_draft_k + 1;
+    std::vector<int32_t> accepted_buf(out_stride, 0);
+    std::vector<LoomTokenLogprob> logprob_buf(collect_lp ? out_stride : 0u);
+    uint32_t accepted_count = 0;
+
+    LoomUnifiedSeqDesc pseq{};
+    pseq.seq_id = seq_id;
+    pseq.token_offset = 0u;
+    pseq.num_tokens = static_cast<uint32_t>(ptoks.size());
+    pseq.pos_offset = 0u;
+    pseq.draft_k = 0u;
+    pseq.is_prefill_chunk = true;
+    pseq.emit_next_token = true;
+    pseq.sampling = sampling;
+    LoomUnifiedBatchDesc pbatch{};
+    pbatch.num_seqs = 1;
+    pbatch.seqs = &pseq;
+    pbatch.total_input_tokens = static_cast<uint32_t>(ptoks.size());
+    pbatch.token_ids = ptoks.data();
+    LoomStepOutput pout{};
+    pout.num_seqs = 1;
+    pout.accepted_counts = &accepted_count;
+    pout.accepted_tokens = accepted_buf.data();
+    pout.token_logprobs = collect_lp ? logprob_buf.data() : nullptr;
+
     const auto tp0 = std::chrono::steady_clock::now();
-    rst = loom_step_prefill(engine, &pbatch, &sampling, &first_tok);
+    rst = loom_step_unified(engine, &pbatch, &pout);
     const auto tp1 = std::chrono::steady_clock::now();
-    if (rst != LOOM_OK) {
+    if (rst != LOOM_OK || accepted_count == 0u) {
       std::fprintf(stderr, "[loom-verify][%s] prefill failed: %s (%d): %s\n",
                    tag, loom_status_name(rst), static_cast<int>(rst), loom_last_error());
       return 1;
     }
+    const int32_t first_tok = accepted_buf[0];
     const double prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
 
     std::vector<int32_t> generated;
@@ -586,10 +617,7 @@ int main(int argc, char** argv) {
       generated.push_back(first_tok);
     }
 
-    const uint32_t out_stride = caps.max_draft_k + 1;
-    std::vector<int32_t> accepted_buf(out_stride, 0);
-    std::vector<LoomTokenLogprob> logprob_buf(collect_lp ? out_stride : 0u);
-    uint32_t accepted_count = 0;
+    uint32_t cur_pos = static_cast<uint32_t>(ptoks.size());
     uint32_t draft_k = draft_k_val;
 
     double decode_total_ms = 0.0;
@@ -611,12 +639,20 @@ int main(int argc, char** argv) {
         have_mid = true;
       }
 
-      LoomDecodeBatchDesc dbatch{};
+      LoomUnifiedSeqDesc dseq{};
+      dseq.seq_id = seq_id;
+      dseq.token_offset = 0u;
+      dseq.num_tokens = 1u;
+      dseq.pos_offset = cur_pos;
+      dseq.draft_k = draft_k;
+      dseq.is_prefill_chunk = false;
+      dseq.emit_next_token = true;
+      dseq.sampling = sampling;
+      LoomUnifiedBatchDesc dbatch{};
       dbatch.num_seqs = 1;
-      dbatch.seq_ids = &seq_id;
-      dbatch.last_token_ids = &cur_tok;
-      dbatch.draft_k = &draft_k;
-      dbatch.sampling = &sampling;
+      dbatch.seqs = &dseq;
+      dbatch.total_input_tokens = 1u;
+      dbatch.token_ids = &cur_tok;
 
       LoomStepOutput out{};
       out.num_seqs = 1;
@@ -625,7 +661,7 @@ int main(int argc, char** argv) {
       out.token_logprobs = collect_lp ? logprob_buf.data() : nullptr;
 
       const auto td0 = std::chrono::steady_clock::now();
-      rst = loom_step_decode_verify(engine, &dbatch, &out);
+      rst = loom_step_unified(engine, &dbatch, &out);
       const auto td1 = std::chrono::steady_clock::now();
       if (rst != LOOM_OK) {
         std::fprintf(stderr, "[loom-verify][%s] decode step %zu failed: %s (%d): %s\n",
@@ -643,6 +679,7 @@ int main(int argc, char** argv) {
       step_acc.push_back(accepted_count);
       decode_total_ms += dt;
       decode_accepted_raw += accepted_count;
+      cur_pos += accepted_count;
 
       for (uint32_t j = 0; j < accepted_count && generated.size() < target_gen_tokens; ++j) {
         generated.push_back(accepted_buf[j]);
@@ -780,6 +817,7 @@ int main(int argc, char** argv) {
     LoomSamplingParams sampling = cli_sampling;
     const uint32_t out_stride = caps.max_draft_k + 1u;
 
+    std::vector<uint32_t> cur_pos(B, 0u);
     for (uint32_t b = 0; b < B; ++b) {
       seq_ids[b] = base_seq_id + b;
       uint32_t matched = 0;
@@ -788,150 +826,179 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[loom-verify][%s] seq_create(%u) failed: %d\n", tag, b, static_cast<int>(rst));
         return 1;
       }
-      /* Seq 0 keeps base_prompt verbatim (for 0-ULP parity); seqs 1..B-1 vary tokens & length! */
+      /* Seq 0 keeps base_prompt verbatim (for 0-ULP parity); seqs 1..B-1 vary tokens & length. */
       std::vector<int32_t> p = base_prompt;
       if (b > 0) {
         for (size_t k = 0; k < p.size(); ++k) {
           p[k] = static_cast<int32_t>((static_cast<uint64_t>(std::max(1, p[k])) + b * 17u + k * 3u) %
                                       std::max<uint32_t>(caps.vocab_size, 1000u));
         }
-        /* Give distinct lengths across sequences to exercise heterogeneous KV / ratio-2 parity! */
         for (uint32_t extra = 0; extra < (b % 3u); ++extra) {
           p.push_back(static_cast<int32_t>((500u + b * 31u + extra * 7u) % std::max<uint32_t>(caps.vocab_size, 1000u)));
         }
       }
-      const uint32_t cu[2] = {0u, static_cast<uint32_t>(p.size())};
-      const uint32_t po[1] = {0u};
-      LoomPrefillBatchDesc pbatch{};
+      uint32_t ac_pre = 0;
+      std::vector<int32_t> pre_buf(out_stride, 0);
+      LoomUnifiedSeqDesc pseq{};
+      pseq.seq_id = seq_ids[b];
+      pseq.token_offset = 0u;
+      pseq.num_tokens = static_cast<uint32_t>(p.size());
+      pseq.pos_offset = 0u;
+      pseq.draft_k = 0u;
+      pseq.is_prefill_chunk = true;
+      pseq.emit_next_token = true;
+      pseq.sampling = sampling;
+      LoomUnifiedBatchDesc pbatch{};
       pbatch.num_seqs = 1;
-      pbatch.seq_ids = &seq_ids[b];
-      pbatch.cu_seqlens = cu;
-      pbatch.pos_offsets = po;
-      pbatch.total_tokens = static_cast<uint32_t>(p.size());
+      pbatch.seqs = &pseq;
+      pbatch.total_input_tokens = static_cast<uint32_t>(p.size());
       pbatch.token_ids = p.data();
-      int32_t first_tok = -1;
-      rst = loom_step_prefill(engine, &pbatch, &sampling, &first_tok);
-      if (rst != LOOM_OK) {
+      LoomStepOutput pout{};
+      pout.num_seqs = 1;
+      pout.accepted_counts = &ac_pre;
+      pout.accepted_tokens = pre_buf.data();
+      rst = loom_step_unified(engine, &pbatch, &pout);
+      if (rst != LOOM_OK || ac_pre == 0u) {
         std::fprintf(stderr, "[loom-verify][%s] prefill(%u) failed: %d\n", tag, b, static_cast<int>(rst));
         return 1;
       }
-      cur_toks[b] = first_tok;
-      seq_gens[b].push_back(first_tok);
+      cur_toks[b] = pre_buf[0];
+      cur_pos[b] = static_cast<uint32_t>(p.size());
+      seq_gens[b].push_back(pre_buf[0]);
     }
 
-    std::vector<uint32_t> draft_ks(B, 0u);
-    std::vector<LoomSamplingParams> samplings(B, sampling);
-    std::vector<uint32_t> acc_counts(B, 0u);
-    std::vector<int32_t> acc_toks(static_cast<size_t>(B) * out_stride, 0);
+      std::vector<uint32_t> acc_counts(B, 0u);
+      std::vector<int32_t> acc_toks(static_cast<size_t>(B) * out_stride, 0);
+      std::vector<LoomUnifiedSeqDesc> dseqs(B);
 
-    LoomTelemetrySnapshot snap_b0{}, snap_bmid{}, snap_bend{};
-    loom_get_telemetry(engine, &snap_b0);
-    double total_ms = 0.0;
-    double warm_ms = 0.0;
-    uint32_t total_toks = 0;
-    uint32_t warm_toks = 0;
-    const uint32_t mid_step = decode_steps / 2u;
+      LoomTelemetrySnapshot snap_b0{}, snap_bmid{}, snap_bend{};
+      loom_get_telemetry(engine, &snap_b0);
+      double total_ms = 0.0;
+      double warm_ms = 0.0;
+      uint32_t total_toks = 0;
+      uint32_t warm_toks = 0;
+      const uint32_t mid_step = decode_steps / 2u;
 
-    for (uint32_t step = 0; step < decode_steps; ++step) {
-      if (step == mid_step) loom_get_telemetry(engine, &snap_bmid);
-      LoomDecodeBatchDesc dbatch{};
-      dbatch.num_seqs = B;
-      dbatch.seq_ids = seq_ids.data();
-      dbatch.last_token_ids = cur_toks.data();
-      dbatch.draft_k = draft_ks.data();
-      dbatch.sampling = samplings.data();
-
-      LoomStepOutput out{};
-      out.num_seqs = B;
-      out.accepted_counts = acc_counts.data();
-      out.accepted_tokens = acc_toks.data();
-
-      const auto t0 = std::chrono::steady_clock::now();
-      LoomStatus rst = loom_step_decode_verify(engine, &dbatch, &out);
-      const auto t1 = std::chrono::steady_clock::now();
-      if (rst != LOOM_OK) {
-        std::fprintf(stderr, "[loom-verify][%s] B=%u decode step %u failed: %d\n",
-                     tag, B, step, static_cast<int>(rst));
-        return 1;
-      }
-      const double dt = std::chrono::duration<double, std::milli>(t1 - t0).count();
-      total_ms += dt;
-      uint32_t step_emitted = 0;
-      for (uint32_t b = 0; b < B; ++b) {
-        const uint32_t ac = acc_counts[b];
-        step_emitted += ac;
-        for (uint32_t j = 0; j < ac; ++j) {
-          const int32_t tok = acc_toks[static_cast<size_t>(b) * out_stride + j];
-          seq_gens[b].push_back(tok);
-          cur_toks[b] = tok;
+      for (uint32_t step = 0; step < decode_steps; ++step) {
+        if (step == mid_step) loom_get_telemetry(engine, &snap_bmid);
+        for (uint32_t b = 0; b < B; ++b) {
+          dseqs[b] = LoomUnifiedSeqDesc{};
+          dseqs[b].seq_id = seq_ids[b];
+          dseqs[b].token_offset = b;
+          dseqs[b].num_tokens = 1u;
+          dseqs[b].pos_offset = cur_pos[b];
+          dseqs[b].draft_k = 0u;
+          dseqs[b].is_prefill_chunk = false;
+          dseqs[b].emit_next_token = true;
+          dseqs[b].sampling = sampling;
         }
-      }
-      total_toks += step_emitted;
-      if (step >= mid_step) {
-        warm_ms += dt;
-        warm_toks += step_emitted;
-      }
-    }
+        LoomUnifiedBatchDesc dbatch{};
+        dbatch.num_seqs = B;
+        dbatch.seqs = dseqs.data();
+        dbatch.total_input_tokens = B;
+        dbatch.token_ids = cur_toks.data();
 
-    loom_get_telemetry(engine, &snap_bend);
-    const uint64_t dh = snap_bend.gpu_expert_hits - snap_b0.gpu_expert_hits;
-    const uint64_t dm = snap_bend.gpu_expert_misses - snap_b0.gpu_expert_misses;
-    const double hit_pct = (dh + dm > 0) ? (100.0 * static_cast<double>(dh) / static_cast<double>(dh + dm)) : 0.0;
-    const uint64_t wh = snap_bend.gpu_expert_hits - snap_bmid.gpu_expert_hits;
-    const uint64_t wm = snap_bend.gpu_expert_misses - snap_bmid.gpu_expert_misses;
-    const double warm_hit_pct = (wh + wm > 0) ? (100.0 * static_cast<double>(wh) / static_cast<double>(wh + wm)) : hit_pct;
-    const double agg_tps = (total_ms > 0.0) ? (1000.0 * static_cast<double>(total_toks) / total_ms) : 0.0;
-    const double warm_agg_tps = (warm_ms > 0.0) ? (1000.0 * static_cast<double>(warm_toks) / warm_ms) : 0.0;
-    std::printf("[loom-verify][%s] Batched Decode B=%u (%u steps, %u tok): %.1f ms/step | "
-                "agg=%.2f tok/s (per-user=%.2f tok/s, hit=%.1f%%) | "
-                "warm(steps %u..%u): agg=%.2f tok/s (per-user=%.2f tok/s, hit=%.1f%%) | peak VRAM=%.2f GiB\n",
-                tag, B, decode_steps, total_toks,
-                (decode_steps > 0) ? (total_ms / static_cast<double>(decode_steps)) : 0.0,
-                agg_tps, agg_tps / static_cast<double>(B), hit_pct,
-                mid_step, decode_steps > 0 ? decode_steps - 1 : 0,
-                warm_agg_tps, warm_agg_tps / static_cast<double>(B), warm_hit_pct,
-                static_cast<double>(snap_bend.vram_used_bytes) / (1024.0 * 1024.0 * 1024.0));
-
-    /* Optional B -> 1 speculative recovery verification on seq 0! */
-    if (drain_to_b1_recovery) {
-      for (uint32_t b = 1; b < B; ++b) {
-        loom_seq_release(engine, seq_ids[b], false);
-      }
-      const uint32_t spec_k = draft_k_explicit ? cli_draft_k : std::max<uint32_t>(1u, caps.max_draft_k);
-      uint32_t rec_steps = 0;
-      uint32_t rec_acc_total = 0;
-      double rec_ms = 0.0;
-      const size_t target_len = seq_gens[0].size() + decode_steps;
-      std::vector<uint32_t> rec_per_step_acc;
-      while (seq_gens[0].size() < target_len) {
-        uint32_t ac = 0;
-        LoomDecodeBatchDesc db{};
-        db.num_seqs = 1;
-        db.seq_ids = &seq_ids[0];
-        db.last_token_ids = &cur_toks[0];
-        db.draft_k = &spec_k;
-        db.sampling = &sampling;
         LoomStepOutput out{};
-        out.num_seqs = 1;
-        out.accepted_counts = &ac;
+        out.num_seqs = B;
+        out.accepted_counts = acc_counts.data();
         out.accepted_tokens = acc_toks.data();
+
         const auto t0 = std::chrono::steady_clock::now();
-        LoomStatus rst = loom_step_decode_verify(engine, &db, &out);
+        LoomStatus rst = loom_step_unified(engine, &dbatch, &out);
         const auto t1 = std::chrono::steady_clock::now();
-        if (rst != LOOM_OK || ac == 0) {
-          std::fprintf(stderr, "[loom-verify][%s] B->1 recovery step failed: %d (ac=%u)\n",
-                       tag, static_cast<int>(rst), ac);
+        if (rst != LOOM_OK) {
+          std::fprintf(stderr, "[loom-verify][%s] B=%u decode step %u failed: %d\n",
+                       tag, B, step, static_cast<int>(rst));
           return 1;
         }
-        rec_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-        ++rec_steps;
-        rec_acc_total += ac;
-        rec_per_step_acc.push_back(ac);
-        for (uint32_t j = 0; j < ac && seq_gens[0].size() < target_len; ++j) {
-          seq_gens[0].push_back(acc_toks[j]);
+        const double dt = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        total_ms += dt;
+        uint32_t step_emitted = 0;
+        for (uint32_t b = 0; b < B; ++b) {
+          const uint32_t ac = acc_counts[b];
+          step_emitted += ac;
+          cur_pos[b] += ac;
+          for (uint32_t j = 0; j < ac; ++j) {
+            const int32_t tok = acc_toks[static_cast<size_t>(b) * out_stride + j];
+            seq_gens[b].push_back(tok);
+            cur_toks[b] = tok;
+          }
         }
-        cur_toks[0] = acc_toks[ac - 1];
+        total_toks += step_emitted;
+        if (step >= mid_step) {
+          warm_ms += dt;
+          warm_toks += step_emitted;
+        }
       }
+
+      loom_get_telemetry(engine, &snap_bend);
+      const uint64_t dh = snap_bend.gpu_expert_hits - snap_b0.gpu_expert_hits;
+      const uint64_t dm = snap_bend.gpu_expert_misses - snap_b0.gpu_expert_misses;
+      const double hit_pct = (dh + dm > 0) ? (100.0 * static_cast<double>(dh) / static_cast<double>(dh + dm)) : 0.0;
+      const uint64_t wh = snap_bend.gpu_expert_hits - snap_bmid.gpu_expert_hits;
+      const uint64_t wm = snap_bend.gpu_expert_misses - snap_bmid.gpu_expert_misses;
+      const double warm_hit_pct = (wh + wm > 0) ? (100.0 * static_cast<double>(wh) / static_cast<double>(wh + wm)) : hit_pct;
+      const double agg_tps = (total_ms > 0.0) ? (1000.0 * static_cast<double>(total_toks) / total_ms) : 0.0;
+      const double warm_agg_tps = (warm_ms > 0.0) ? (1000.0 * static_cast<double>(warm_toks) / warm_ms) : 0.0;
+      std::printf("[loom-verify][%s] Batched Decode B=%u (%u steps, %u tok): %.1f ms/step | "
+                  "agg=%.2f tok/s (per-user=%.2f tok/s, hit=%.1f%%) | "
+                  "warm(steps %u..%u): agg=%.2f tok/s (per-user=%.2f tok/s, hit=%.1f%%) | peak VRAM=%.2f GiB\n",
+                  tag, B, decode_steps, total_toks,
+                  (decode_steps > 0) ? (total_ms / static_cast<double>(decode_steps)) : 0.0,
+                  agg_tps, agg_tps / static_cast<double>(B), hit_pct,
+                  mid_step, decode_steps > 0 ? decode_steps - 1 : 0,
+                  warm_agg_tps, warm_agg_tps / static_cast<double>(B), warm_hit_pct,
+                  static_cast<double>(snap_bend.vram_used_bytes) / (1024.0 * 1024.0 * 1024.0));
+
+      /* Optional B -> 1 speculative recovery verification on seq 0. */
+      if (drain_to_b1_recovery) {
+        for (uint32_t b = 1; b < B; ++b) {
+          loom_seq_release(engine, seq_ids[b], false);
+        }
+        const uint32_t spec_k = draft_k_explicit ? cli_draft_k : std::max<uint32_t>(1u, caps.max_draft_k);
+        uint32_t rec_steps = 0;
+        uint32_t rec_acc_total = 0;
+        double rec_ms = 0.0;
+        const size_t target_len = seq_gens[0].size() + decode_steps;
+        std::vector<uint32_t> rec_per_step_acc;
+        while (seq_gens[0].size() < target_len) {
+          uint32_t ac = 0;
+          LoomUnifiedSeqDesc rseq{};
+          rseq.seq_id = seq_ids[0];
+          rseq.token_offset = 0u;
+          rseq.num_tokens = 1u;
+          rseq.pos_offset = cur_pos[0];
+          rseq.draft_k = spec_k;
+          rseq.is_prefill_chunk = false;
+          rseq.emit_next_token = true;
+          rseq.sampling = sampling;
+          LoomUnifiedBatchDesc db{};
+          db.num_seqs = 1;
+          db.seqs = &rseq;
+          db.total_input_tokens = 1u;
+          db.token_ids = &cur_toks[0];
+          LoomStepOutput out{};
+          out.num_seqs = 1;
+          out.accepted_counts = &ac;
+          out.accepted_tokens = acc_toks.data();
+          const auto t0 = std::chrono::steady_clock::now();
+          LoomStatus rst = loom_step_unified(engine, &db, &out);
+          const auto t1 = std::chrono::steady_clock::now();
+          if (rst != LOOM_OK || ac == 0) {
+            std::fprintf(stderr, "[loom-verify][%s] B->1 recovery step failed: %d (ac=%u)\n",
+                         tag, static_cast<int>(rst), ac);
+            return 1;
+          }
+          rec_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+          ++rec_steps;
+          rec_acc_total += ac;
+          cur_pos[0] += ac;
+          rec_per_step_acc.push_back(ac);
+          for (uint32_t j = 0; j < ac && seq_gens[0].size() < target_len; ++j) {
+            seq_gens[0].push_back(acc_toks[j]);
+          }
+          cur_toks[0] = acc_toks[ac - 1];
+        }
       const double rec_g = static_cast<double>(rec_acc_total) / static_cast<double>(std::max(1u, rec_steps));
       const double rec_tps = (rec_ms > 0.0) ? (1000.0 * static_cast<double>(rec_acc_total) / rec_ms) : 0.0;
       std::printf("[loom-verify][%s] B=%u->B=1 Spec Recovery (draft_k=%u): %u acc in %u steps "

@@ -830,11 +830,11 @@ LoomStatus Dsv41FlashModel::load(const LoomEngineConfig& cfg) {
     path_b_min_t_ = *tc.path_b_min_t;
   }
   bool explicit_tier_spec = false;
-  if (tc.tier_spec.has_value()) {
-    tier_spec_enabled_ = *tc.tier_spec;
-    explicit_tier_spec = true;
-  } else if (tc.dsv41_tier_spec.has_value()) {
+  if (tc.dsv41_tier_spec.has_value()) {
     tier_spec_enabled_ = *tc.dsv41_tier_spec;
+    explicit_tier_spec = true;
+  } else if (tc.tier_spec.has_value()) {
+    tier_spec_enabled_ = *tc.tier_spec;
     explicit_tier_spec = true;
   }
   if (tc.spec_cache_isolation.has_value()) {
@@ -858,9 +858,7 @@ LoomStatus Dsv41FlashModel::load(const LoomEngineConfig& cfg) {
     /* If static threshold is explicitly requested without LOOM_TIER_SPEC=1, honor static pruning! */
     if (!explicit_tier_spec) tier_spec_enabled_ = false;
   }
-  if (!tc.expert_profile.empty()) {
-    expert_profile_path_ = tc.expert_profile;
-  } else if (!tc.shuttle_profile.empty()) {
+  if (!tc.shuttle_profile.empty()) {
     expert_profile_path_ = tc.shuttle_profile;
   }
   if (tc.profile || tc.dsv41_profile) {
@@ -927,7 +925,7 @@ LoomStatus Dsv41FlashModel::load(const LoomEngineConfig& cfg) {
   shuttle_.calibrate_buses(copy_stream_);
 
   /* 2. Open safetensors shards & plan L2/L3 MXFP4 expert tiering. */
-  const bool skip_mtp_env = tc.dsv41_disable_dspark;
+  const bool skip_mtp_env = !tc.dsv41_dspark;
   const bool force_mtp_env = tc.dsv41_force_mtp;
   const bool want_mtp = ((active_num_layers_ == cfg_.num_hidden_layers) || force_mtp_env) &&
                         (cfg_.num_nextn_predict_layers > 0) && !skip_mtp_env;
@@ -945,7 +943,7 @@ LoomStatus Dsv41FlashModel::load(const LoomEngineConfig& cfg) {
       cfg_.dspark_target_layer_ids[i] = active_num_layers_ - static_cast<uint32_t>(nt - i);
     }
   }
-  const bool skip_engram_env = tc.skip_engram;
+  const bool skip_engram_env = !tc.engram;
 
   blocks::LoaderOptions lopts{};
   lopts.skip_vision = true;
@@ -1237,7 +1235,7 @@ LoomStatus Dsv41FlashModel::load(const LoomEngineConfig& cfg) {
     }
   }
 
-  /* Optional legacy 3-Tier Startup Hotness Prewarm fallback via LOOM_L3_CACHE_DIR or LOOM_EXPERT_PROFILE! */
+  /* Optional startup hotness prewarm fallback via LOOM_L3_CACHE_DIR or LOOM_HOTSET_PATH. */
   if (expert_profile_path_.empty() && !shuttle_.hw().l3_cache_dir.empty()) {
     expert_profile_path_ = shuttle_.hw().l3_cache_dir + "/shuttle_experts.prof";
   }

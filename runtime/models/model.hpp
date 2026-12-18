@@ -15,6 +15,26 @@
 #include <unordered_map>
 #include <vector>
 
+/* Internal model-layer ragged batch helpers (public C11 ABI exposes only loom_step_unified). */
+struct LoomPrefillBatchDesc {
+  uint32_t num_seqs;
+  const uint64_t* seq_ids;       /* [num_seqs] */
+  const uint32_t* cu_seqlens;    /* [num_seqs + 1] cumulative token offsets */
+  const uint32_t* pos_offsets;   /* [num_seqs] starting KV position per seq */
+  uint32_t total_tokens;
+  const int32_t* token_ids;      /* [total_tokens] */
+  const uint64_t* engram_hashes; /* Optional [total_tokens * engram_n_hashes], NULL if !has_engram */
+};
+
+struct LoomDecodeBatchDesc {
+  uint32_t num_seqs;
+  const uint64_t* seq_ids;            /* [num_seqs] */
+  const int32_t* last_token_ids;      /* [num_seqs] */
+  const uint32_t* draft_k;            /* [num_seqs] adaptive K per seq (0 = no draft) */
+  const uint64_t* engram_last_hashes; /* Optional [num_seqs * engram_n_hashes] */
+  const LoomSamplingParams* sampling; /* [num_seqs] */
+};
+
 namespace loom {
 
 /*

@@ -567,9 +567,10 @@ void test_gpu_expert_cache_shuttle_m5b() {
   EXPECT_TRUE(shuttle_hr > 0.50);
 
   /* --- Part B: end_step_promote_async with done_event + is_prefill=true Bulk Fill & Topic Swap --- */
-  ::setenv("LOOM_CACHE_PROMOTE_FILL", "3", 1);
-  ::setenv("LOOM_CACHE_PROMOTE_K", "2", 1);
-  ::setenv("LOOM_CACHE_PREFILL_SWAP", "10", 1);
+  const char* prev_overrides_raw = std::getenv("LOOM_OVERRIDES");
+  const bool had_prev_overrides = (prev_overrides_raw != nullptr);
+  const std::string prev_overrides = had_prev_overrides ? std::string(prev_overrides_raw) : std::string();
+  ::setenv("LOOM_OVERRIDES", "cache_promote_fill=3,cache_promote_k=2,cache_prefill_swap=10", 1);
 
   {
     /* Verify decode (is_prefill=false) respects small default_promote_fill=3 */
@@ -621,9 +622,11 @@ void test_gpu_expert_cache_shuttle_m5b() {
   EXPECT_EQ(cache.resident_count_for_layer(1), 8u);
   EXPECT_EQ(cache.resident_count_for_layer(0), 2u);
 
-  ::unsetenv("LOOM_CACHE_PROMOTE_FILL");
-  ::unsetenv("LOOM_CACHE_PROMOTE_K");
-  ::unsetenv("LOOM_CACHE_PREFILL_SWAP");
+  if (had_prev_overrides) {
+    ::setenv("LOOM_OVERRIDES", prev_overrides.c_str(), 1);
+  } else {
+    ::unsetenv("LOOM_OVERRIDES");
+  }
 
   /* --- Part C: Warm-Profile Save / Preload Round-Trip --- */
   const std::string missing_path = "/tmp/loom_nonexistent_hotness_profile_xyz.bin";

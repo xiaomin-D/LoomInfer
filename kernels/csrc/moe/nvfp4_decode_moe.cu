@@ -1706,7 +1706,7 @@ GemvActScratch& gemv_act_scratch() {
 }
 
 inline bool sm120_fp4_tc_decode_enabled() {
-  if (!loom::kernels::kernel_env_enabled_unless_zero("LOOM_SM120_FP4_TC_DECODE")) {
+  if (!loom::kernels::kernel_knob_bool(loom::kernels::KernelKnob::kSm120Fp4TcDecode)) {
     return false;
   }
   int dev = 0;

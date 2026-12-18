@@ -140,18 +140,15 @@ Bf16SplitkScratch& bf16_splitk_scratch() {
 }
 
 bool bf16_tc_env_enabled() {
-  static const bool enabled = loom::kernels::kernel_env_enabled_unless_zero("LOOM_BF16_TC_DECODE");
-  return enabled;
+  return loom::kernels::kernel_knob_bool(loom::kernels::KernelKnob::kBf16TcDecode);
 }
 
 bool bf16_tc_lmhead_enabled() {
-  static const bool enabled = loom::kernels::kernel_env_enabled_if_one("LOOM_BF16_TC_LMHEAD");
-  return enabled;
+  return loom::kernels::kernel_knob_bool(loom::kernels::KernelKnob::kBf16TcLmhead);
 }
 
 bool bf16_tc_gsk_enabled() {
-  static const bool enabled = loom::kernels::kernel_env_enabled_unless_zero("LOOM_BF16_TC_GSK");
-  return enabled;
+  return loom::kernels::kernel_knob_bool(loom::kernels::KernelKnob::kBf16TcGsk);
 }
 
 bool bf16_tc_decode_enabled() {

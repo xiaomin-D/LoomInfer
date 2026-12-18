@@ -81,8 +81,6 @@ LoomStatus upload_bf16_from(const blocks::SafetensorsLoader& ldr,
 std::string resolve_dflash2_dir(const std::string& target_model_dir) {
   const auto tc = runtime::current_tuning_config();
   if (!tc.dflash2_dir.empty()) return tc.dflash2_dir;
-  if (!tc.qwen4_dflash2_dir.empty()) return tc.qwen4_dflash2_dir;
-  if (!tc.draft_model_dir.empty()) return tc.draft_model_dir;
   namespace fs = std::filesystem;
   std::error_code ec;
   auto strip_trailing_sep = [](const fs::path& in) -> fs::path {
@@ -125,8 +123,8 @@ LoomStatus Qwen4FlashModel::init_dflash2_drafter(const std::string& target_model
     return LOOM_OK;
   }
   const auto tc = runtime::current_tuning_config();
-  if (tc.disable_dflash2 || tc.qwen4_disable_dflash2) {
-    std::fprintf(stderr, "[Loom][Qwen4][DFlash2] Disabled via LOOM_DISABLE_DFLASH2\n");
+  if (!tc.qwen4_dflash2) {
+    std::fprintf(stderr, "[Loom][Qwen4][DFlash2] Disabled via LOOM_QWEN4_DFLASH2=0\n");
     return LOOM_OK;
   }
   if (tc.qwen4_mtp_verbose) {

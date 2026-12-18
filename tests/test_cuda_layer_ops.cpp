@@ -1812,11 +1812,11 @@ void run_dfly2_drafter_graph_test_and_bench(int32_t nl, int32_t d_dim, int32_t i
     /* Reload BF16 Drafter (LOOM_DFLY2_FP8=0) for exact apples-to-apples VRAM & speed delta */
     drafter.reset();
     EXPECT_EQ(vram, 0ULL);
-    setenv("LOOM_DFLY2_FP8", "0", 1);
+    setenv("LOOM_OVERRIDES", "dfly2_fp8=0", 1);
     EXPECT_EQ(drafter.load(loader, dcfg, &vram), LOOM_OK);
     bench_mode("BF16 + Graph + F32  lm_head", "1", nullptr, nullptr, nullptr);
     bench_mode("BF16 + Graph + BF16 lm_head", "1", d_lm_bf16.ptr, nullptr, nullptr);
-    unsetenv("LOOM_DFLY2_FP8");
+    unsetenv("LOOM_OVERRIDES");
     unsetenv("LOOM_CUDA_GRAPH");
   }
 
@@ -2324,7 +2324,7 @@ void test_m6_fp8_w8a16_and_broadcast() {
 
     uint64_t vram_bf16 = 0, vram_fp8 = 0;
     loom::blocks::DFly2Drafter drafter;
-    setenv("LOOM_DFLY2_FP8", "0", 1);
+    setenv("LOOM_OVERRIDES", "dfly2_fp8=0", 1);
     EXPECT_EQ(drafter.load(loader, dcfg, &vram_bf16), LOOM_OK);
     EXPECT_TRUE(!drafter.using_fp8());
     drafter.reset();
@@ -2335,7 +2335,7 @@ void test_m6_fp8_w8a16_and_broadcast() {
     drafter.reset();
     EXPECT_EQ(vram_bf16, 0ULL);
 
-    unsetenv("LOOM_DFLY2_FP8"); /* Default = FP8 ON */
+    unsetenv("LOOM_OVERRIDES"); /* Default = FP8 ON */
     EXPECT_EQ(drafter.load(loader, dcfg, &vram_fp8), LOOM_OK);
     EXPECT_TRUE(drafter.using_fp8());
     const uint64_t fp8_peak = drafter.vram_bytes();

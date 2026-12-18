@@ -2485,8 +2485,7 @@ struct MoeCommonScratch {
 };
 
 static inline bool qwen4_allow_moe_w4a4() {
-  static const bool allow = loom::kernels::kernel_env_nonzero("LOOM_QWEN4_MOE_W4A4", true);
-  return allow;
+  return loom::kernels::kernel_knob_bool(loom::kernels::KernelKnob::kQwen4MoeW4A4);
 }
 
 static inline bool prepare_moe_common_scratch(
@@ -2968,7 +2967,7 @@ int32_t run_fp8_moe_dev_impl(void* stream, const void* x_bf16, const LoomFp8Expe
   auto& sc = qwen4_scratch();
   maybe_count_expert_hits(cu_stream, topk_ids_dev, num_tokens, top_k, num_experts_total, expert_hits_dev);
 
-  static const bool allow_fp8_moe_bf16tc = loom::kernels::kernel_env_nonzero("LOOM_QWEN4_FP8_MOE_TC", true);
+  const bool allow_fp8_moe_bf16tc = loom::kernels::kernel_knob_bool(loom::kernels::KernelKnob::kQwen4Fp8MoeTc);
   const bool use_fp8_bf16tc_small =
       (allow_fp8_moe_bf16tc && !is_g32 && scale_block_m == 128 && scale_block_k == 128 &&
        num_tokens <= 8 && top_k <= 8 && num_experts_total <= 512 &&

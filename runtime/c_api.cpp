@@ -27,7 +27,7 @@
 #include <string>
 #include <vector>
 
-/* Complete compile-time C ABI layout firewall mirroring server/ffi/src/lib.rs. */
+/* Complete compile-time C ABI layout firewall mirroring server/ffi. */
 static_assert(sizeof(LoomStatus) == 4 && alignof(LoomStatus) == 4, "LoomStatus ABI mismatch");
 static_assert(LOOM_OK == 0 && LOOM_ERR_INVALID_ARG == -1 && LOOM_ERR_OOM_VRAM == -2 &&
                   LOOM_ERR_OOM_HOST == -3 && LOOM_ERR_IO == -4 && LOOM_ERR_CUDA == -5 &&
@@ -51,25 +51,31 @@ static_assert(offsetof(LoomModelCapabilities, num_layers) == 0 &&
                   offsetof(LoomModelCapabilities, max_draft_k) == 40 &&
                   offsetof(LoomModelCapabilities, supports_stream_mem_ops) == 44,
               "LoomModelCapabilities offset mismatch");
-static_assert(sizeof(LoomEngineConfig) == 56 && alignof(LoomEngineConfig) == 8, "LoomEngineConfig ABI mismatch");
-static_assert(offsetof(LoomEngineConfig, hf_model_dir) == 0 &&
-                  offsetof(LoomEngineConfig, config_toml_path) == 8 &&
-                  offsetof(LoomEngineConfig, max_layers_override) == 16 &&
-                  offsetof(LoomEngineConfig, dummy_weights) == 20 &&
-                  offsetof(LoomEngineConfig, enable_trace) == 21 &&
-                  offsetof(LoomEngineConfig, cpu_compute_cores) == 24 &&
-                  offsetof(LoomEngineConfig, pinned_budget_bytes) == 32 &&
-                  offsetof(LoomEngineConfig, device_id) == 40 &&
-                  offsetof(LoomEngineConfig, reserved_pad) == 44 &&
-                  offsetof(LoomEngineConfig, struct_size) == 48 &&
-                  offsetof(LoomEngineConfig, reserved_abi_pad) == 52,
+static_assert(sizeof(LoomConfigOverride) == 16 && alignof(LoomConfigOverride) == 8,
+              "LoomConfigOverride ABI mismatch");
+static_assert(offsetof(LoomConfigOverride, key) == 0 && offsetof(LoomConfigOverride, value) == 8,
+              "LoomConfigOverride offset mismatch");
+static_assert(sizeof(LoomEngineConfig) == 96 && alignof(LoomEngineConfig) == 8,
+              "LoomEngineConfig ABI mismatch");
+static_assert(offsetof(LoomEngineConfig, struct_size) == 0 &&
+                  offsetof(LoomEngineConfig, set_flags) == 4 &&
+                  offsetof(LoomEngineConfig, hf_model_dir) == 8 &&
+                  offsetof(LoomEngineConfig, config_toml_path) == 16 &&
+                  offsetof(LoomEngineConfig, dense_quant) == 24 &&
+                  offsetof(LoomEngineConfig, draft_model_dir) == 32 &&
+                  offsetof(LoomEngineConfig, pinned_budget_bytes) == 40 &&
+                  offsetof(LoomEngineConfig, vram_budget_gib) == 48 &&
+                  offsetof(LoomEngineConfig, ram_budget_gib) == 56 &&
+                  offsetof(LoomEngineConfig, device_id) == 64 &&
+                  offsetof(LoomEngineConfig, cpu_compute_cores) == 68 &&
+                  offsetof(LoomEngineConfig, max_layers_override) == 72 &&
+                  offsetof(LoomEngineConfig, dummy_weights) == 76 &&
+                  offsetof(LoomEngineConfig, auto_warmup) == 77 &&
+                  offsetof(LoomEngineConfig, reserved_pad) == 78 &&
+                  offsetof(LoomEngineConfig, overrides) == 80 &&
+                  offsetof(LoomEngineConfig, num_overrides) == 88 &&
+                  offsetof(LoomEngineConfig, reserved_abi_pad) == 92,
               "LoomEngineConfig offset mismatch");
-static_assert(sizeof(LoomPrefillBatchDesc) == 56 && alignof(LoomPrefillBatchDesc) == 8,
-              "LoomPrefillBatchDesc ABI mismatch");
-static_assert(offsetof(LoomPrefillBatchDesc, total_tokens) == 32 &&
-                  offsetof(LoomPrefillBatchDesc, token_ids) == 40 &&
-                  offsetof(LoomPrefillBatchDesc, engram_hashes) == 48,
-              "LoomPrefillBatchDesc offset mismatch");
 static_assert(sizeof(LoomLogprobEntry) == 8 && alignof(LoomLogprobEntry) == 4, "LoomLogprobEntry ABI mismatch");
 static_assert(sizeof(LoomTokenLogprob) == 176 && alignof(LoomTokenLogprob) == 4, "LoomTokenLogprob ABI mismatch");
 static_assert(offsetof(LoomTokenLogprob, token_id) == 0 &&
@@ -91,9 +97,6 @@ static_assert(offsetof(LoomSamplingParams, temperature) == 0 &&
                   offsetof(LoomSamplingParams, top_logprobs) == 40 &&
                   offsetof(LoomSamplingParams, return_logprobs) == 44,
               "LoomSamplingParams offset mismatch");
-static_assert(sizeof(LoomDecodeBatchDesc) == 48 && alignof(LoomDecodeBatchDesc) == 8,
-              "LoomDecodeBatchDesc ABI mismatch");
-static_assert(offsetof(LoomDecodeBatchDesc, sampling) == 40, "LoomDecodeBatchDesc offset mismatch");
 static_assert(sizeof(LoomStepOutput) == 32 && alignof(LoomStepOutput) == 8, "LoomStepOutput ABI mismatch");
 static_assert(offsetof(LoomStepOutput, accepted_tokens) == 16 &&
                   offsetof(LoomStepOutput, token_logprobs) == 24,
@@ -216,18 +219,6 @@ inline bool validate_token_ids(const int32_t* token_ids, uint32_t count, uint32_
     }
   }
   return true;
-}
-
-inline bool has_duplicate_seq_ids(const uint64_t* seq_ids, uint32_t count) {
-  for (uint32_t i = 0u; i < count; ++i) {
-    for (uint32_t j = i + 1u; j < count; ++j) {
-      if (seq_ids[i] == seq_ids[j]) {
-        set_last_errorf("duplicate seq_id %llu in batch", static_cast<unsigned long long>(seq_ids[i]));
-        return true;
-      }
-    }
-  }
-  return false;
 }
 
 inline bool validate_sampling_params(const LoomSamplingParams& sp) {
@@ -361,43 +352,61 @@ struct LoomEngine {
   }
 
   ~LoomEngine() {
+    if (!owns_process_slot) {
+      return;
+    }
     bind_device();
     model.reset();
+    (void)loom_device_set_kernel_config(nullptr);
     scoped_tuning.reset();
     scoped_toml.reset();
     if (cpu_pool) {
       loom_cpu_pool_destroy(cpu_pool);
       cpu_pool = nullptr;
     }
-    if (owns_process_slot) {
-      bind_device();
-      (void)loom_cuda_release_scratch();
-      owns_process_slot = false;
-      /* Release the process-wide single-engine slot LAST, after full GPU/CPU teardown completes. */
-      g_engine_active.store(false, std::memory_order_release);
-    }
+    bind_device();
+    (void)loom_cuda_release_scratch();
+    owns_process_slot = false;
+    /* Release the process-wide single-engine slot LAST, after full GPU/CPU teardown completes. */
+    g_engine_active.store(false, std::memory_order_release);
   }
 };
 
-/* Shared internal init body operating strictly on a sanitized, fully copied LoomEngineConfig
- * (v1 callers never have offsets >= 48 read from their input pointer!). */
-static LoomStatus engine_init_sanitized(const LoomEngineConfig& in_cfg,
-                                        LoomEngineHandle* out_handle,
-                                        LoomModelCapabilities* out_caps) {
+static LoomStatus engine_init_impl(const LoomEngineConfig& in_cfg,
+                                   LoomEngineHandle* out_handle,
+                                   LoomModelCapabilities* out_caps) {
+  if (in_cfg.struct_size != sizeof(LoomEngineConfig)) {
+    set_last_errorf("LoomEngineConfig.struct_size mismatch: got %u, expected %zu",
+                    in_cfg.struct_size, sizeof(LoomEngineConfig));
+    return LOOM_ERR_INVALID_ARG;
+  }
+  if (in_cfg.reserved_pad[0] != 0u || in_cfg.reserved_pad[1] != 0u) {
+    set_last_errorf("LoomEngineConfig.reserved_pad must be 0 (got [%u, %u])",
+                    in_cfg.reserved_pad[0], in_cfg.reserved_pad[1]);
+    return LOOM_ERR_INVALID_ARG;
+  }
+  if (in_cfg.reserved_abi_pad != 0u) {
+    set_last_errorf("LoomEngineConfig.reserved_abi_pad must be 0 (got %u)", in_cfg.reserved_abi_pad);
+    return LOOM_ERR_INVALID_ARG;
+  }
+  if ((in_cfg.set_flags & ~LOOM_CFG_ALL_VALID_MASK) != 0u) {
+    set_last_errorf("LoomEngineConfig.set_flags contains unknown bits: 0x%x", in_cfg.set_flags);
+    return LOOM_ERR_INVALID_ARG;
+  }
+  if (in_cfg.num_overrides > 0u && !in_cfg.overrides) {
+    set_last_error("LoomEngineConfig.overrides must be non-NULL when num_overrides > 0");
+    return LOOM_ERR_INVALID_ARG;
+  }
   if (!in_cfg.dummy_weights && (!in_cfg.hf_model_dir || in_cfg.hf_model_dir[0] == '\0')) {
     set_last_error("hf_model_dir must be non-empty when dummy_weights is false");
     return LOOM_ERR_INVALID_ARG;
   }
-  if (in_cfg.device_id < 0) {
+  if ((in_cfg.set_flags & LOOM_CFG_HAS_DEVICE_ID) != 0u && in_cfg.device_id < 0) {
     set_last_errorf("invalid device_id %d (expected >= 0)", in_cfg.device_id);
     return LOOM_ERR_INVALID_ARG;
   }
-  if (in_cfg.reserved_pad != 0u) {
-    set_last_errorf("LoomEngineConfig.reserved_pad must be 0 (got %u)", in_cfg.reserved_pad);
-    return LOOM_ERR_INVALID_ARG;
-  }
 
-  /* Allocate handle shell first so CAS + owns_process_slot=true is strictly noexcept! */
+  /* Allocate handle shell first so CAS + owns_process_slot=true is strictly noexcept. */
   auto engine = std::make_unique<LoomEngine>();
   bool expected_inactive = false;
   if (!g_engine_active.compare_exchange_strong(expected_inactive, true, std::memory_order_acq_rel)) {
@@ -406,11 +415,11 @@ static LoomStatus engine_init_sanitized(const LoomEngineConfig& in_cfg,
         "(call loom_engine_shutdown before initializing another engine)");
     return LOOM_ERR_CAPACITY;
   }
-  /* RAII ownership ensures g_engine_active is ALWAYS released on any early error or exception! */
+  /* RAII ownership ensures g_engine_active is ALWAYS released on any early error or exception. */
   engine->owns_process_slot = true;
 
   /* Validate model directory & architecture early before spinning up GPU/CPU pools.
-   * Synthetic test aliases ("mock", "dummy") are strictly forbidden for real checkpoints! */
+   * Synthetic test aliases ("mock", "dummy") are strictly forbidden for real checkpoints. */
   std::string arch = "mock";
   if (!in_cfg.dummy_weights) {
     LoomStatus ast = detect_hf_arch(in_cfg.hf_model_dir, arch);
@@ -426,7 +435,7 @@ static LoomStatus engine_init_sanitized(const LoomEngineConfig& in_cfg,
     }
   }
 
-  /* 1. Optional TOML config file (strict precedence: CLI > Env > TOML > Auto). */
+  /* 1. Optional TOML config file + fail-fast TuningConfig resolution (CLI > Env > TOML > Default). */
   loom::runtime::LoomTomlConfig toml_cfg{};
   const bool has_toml = (in_cfg.config_toml_path && in_cfg.config_toml_path[0] != '\0');
   if (has_toml) {
@@ -440,28 +449,35 @@ static LoomStatus engine_init_sanitized(const LoomEngineConfig& in_cfg,
     toml_cfg.log_summary();
     engine->scoped_toml = loom::runtime::ScopedTomlConfig(toml_cfg);
   }
-  engine->tuning = loom::runtime::TuningConfig::from_env_and_toml(has_toml ? &toml_cfg : nullptr);
+  {
+    std::string tune_err;
+    if (!loom::runtime::TuningConfig::parse(&in_cfg, has_toml ? &toml_cfg : nullptr, engine->tuning, tune_err)) {
+      set_last_errorf("invalid configuration: %s", tune_err.c_str());
+      std::fprintf(stderr, "[Loom][Config] ERROR: %s\n", tune_err.c_str());
+      return LOOM_ERR_INVALID_ARG;
+    }
+  }
   engine->scoped_tuning = loom::runtime::ScopedTuningConfig(engine->tuning);
+  if (loom_device_set_kernel_config(&engine->tuning.kernel_cfg) != 0) {
+    set_last_error("failed to apply LoomKernelConfig (runtime/kernels ABI struct_size mismatch)");
+    return LOOM_ERR_INVALID_ARG;
+  }
 
+  /* Resolve scalar engine fields using explicit set_flags (unset fields default to 0 before TOML fallback). */
   LoomEngineConfig effective_cfg = in_cfg;
-  if (effective_cfg.max_layers_override == 0u && toml_cfg.max_layers.has_value()) {
-    effective_cfg.max_layers_override = *toml_cfg.max_layers;
+  const uint32_t flags = in_cfg.set_flags;
+  if ((flags & LOOM_CFG_HAS_MAX_LAYERS) == 0u) {
+    effective_cfg.max_layers_override = toml_cfg.max_layers.value_or(0u);
   }
-  if (effective_cfg.cpu_compute_cores == 0u && toml_cfg.cpu_compute_cores.has_value()) {
-    effective_cfg.cpu_compute_cores = *toml_cfg.cpu_compute_cores;
+  if ((flags & LOOM_CFG_HAS_CPU_CORES) == 0u) {
+    effective_cfg.cpu_compute_cores = toml_cfg.cpu_compute_cores.value_or(0u);
   }
-  if (effective_cfg.pinned_budget_bytes == 0ULL && toml_cfg.pinned_budget_bytes.has_value()) {
-    effective_cfg.pinned_budget_bytes = *toml_cfg.pinned_budget_bytes;
-  }
-  if (!effective_cfg.enable_trace && toml_cfg.enable_trace.has_value()) {
-    effective_cfg.enable_trace = *toml_cfg.enable_trace;
+  if ((flags & LOOM_CFG_HAS_PINNED_BUD) == 0u) {
+    effective_cfg.pinned_budget_bytes = toml_cfg.pinned_budget_bytes.value_or(0u);
   }
 
-  /* 2. GPU device selection (CLI device_id > Env LOOM_CUDA_DEVICE > TOML [engine].device_id > 0). */
-  int32_t selected_dev = effective_cfg.device_id;
-  if (selected_dev == 0) {
-    selected_dev = engine->tuning.cuda_device;
-  }
+  /* 2. GPU device selection (CLI HAS_DEVICE_ID > Env LOOM_CUDA_DEVICE > TOML engine.device_id > 0). */
+  const int32_t selected_dev = engine->tuning.cuda_device;
   if (selected_dev < 0) {
     set_last_errorf("invalid resolved GPU device_id %d (expected >= 0)", selected_dev);
     return LOOM_ERR_INVALID_ARG;
@@ -489,17 +505,23 @@ static LoomStatus engine_init_sanitized(const LoomEngineConfig& in_cfg,
                engine->gpu_info.can_use_stream_mem_ops ? 1 : 0);
 
   /* Auto-pin distinct physical cores for internal CPU MoE workers, leaving core 0 (and 1 OS core
-   * on >=16-core hosts) unpinned for the driver/OS. NEVER silently pin the caller's thread unless
-   * explicitly opted in via LOOM_PIN_DRIVER_THREAD=1! */
-  const std::vector<uint32_t> phys_cores = loom::pal::detect_physical_core_ids();
+   * on >=16-core hosts) unpinned for the driver/OS. Caller thread affinity is only changed when
+   * explicitly opted in via LOOM_PIN_DRIVER_THREAD=1. */
+  std::vector<uint32_t> phys_cores = loom::pal::detect_physical_core_ids();
+  if (phys_cores.empty()) {
+    phys_cores.push_back(0u);
+  }
+  const uint32_t max_phys_cores = static_cast<uint32_t>(phys_cores.size());
   const uint32_t auto_cores =
       (phys_cores.size() >= 16u)
-          ? std::min<uint32_t>(static_cast<uint32_t>(phys_cores.size() - 2u), 14u)
-          : ((phys_cores.size() > 1u) ? static_cast<uint32_t>(phys_cores.size() - 1u) : 1u);
-  uint32_t n_cores = effective_cfg.cpu_compute_cores > 0 ? effective_cfg.cpu_compute_cores : auto_cores;
+          ? std::min<uint32_t>(max_phys_cores - 2u, 14u)
+          : ((phys_cores.size() > 1u) ? (max_phys_cores - 1u) : 1u);
+  const uint32_t n_cores = effective_cfg.cpu_compute_cores > 0u
+                               ? std::clamp<uint32_t>(effective_cfg.cpu_compute_cores, 1u, max_phys_cores)
+                               : auto_cores;
   std::vector<uint32_t> core_ids;
   core_ids.reserve(n_cores);
-  const size_t start_idx = (phys_cores.size() > n_cores) ? 1 : 0;
+  const size_t start_idx = (phys_cores.size() > n_cores) ? 1u : 0u;
   for (uint32_t i = 0; i < n_cores; ++i) {
     core_ids.push_back(phys_cores[(start_idx + i) % phys_cores.size()]);
   }
@@ -546,12 +568,7 @@ static LoomStatus engine_init_sanitized(const LoomEngineConfig& in_cfg,
   engine->effective_config.vram_budget_gib = engine->tuning.vram_budget_gib.value_or(0.0);
   engine->effective_config.ram_budget_gib = engine->tuning.ram_budget_gib.value_or(0.0);
   {
-    std::string dq;
-    for (char ch : engine->tuning.qwen4_dense_quant) {
-      if (!std::isspace(static_cast<unsigned char>(ch))) {
-        dq.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
-      }
-    }
+    std::string dq = engine->tuning.qwen4_dense_quant;
     if (dq.empty()) dq = "auto";
     std::snprintf(engine->effective_config.dense_quant, sizeof(engine->effective_config.dense_quant),
                   "%s", dq.c_str());
@@ -581,47 +598,17 @@ LoomStatus loom_engine_init(const LoomEngineConfig* cfg,
       set_last_error("cfg, out_handle, and out_caps must be non-NULL");
       return LOOM_ERR_INVALID_ARG;
     }
-    /* Binary-compatible v1 path: copy ONLY the 48-byte v1 prefix (offsets 0..47) and NEVER read
-     * v2 tail fields (struct_size / reserved_abi_pad) so legacy v1 callers have zero OOB reads! */
-    constexpr size_t kEngineConfigV1Bytes = offsetof(LoomEngineConfig, struct_size);
-    static_assert(kEngineConfigV1Bytes == 48, "LoomEngineConfig v1 prefix must stay exactly 48 bytes");
-    LoomEngineConfig sanitized{};
-    std::memcpy(&sanitized, cfg, kEngineConfigV1Bytes);
-    sanitized.struct_size = static_cast<uint32_t>(sizeof(LoomEngineConfig));
-    sanitized.reserved_abi_pad = 0u;
-    return engine_init_sanitized(sanitized, out_handle, out_caps);
-  });
-}
-
-LoomStatus loom_engine_init_v2(const LoomEngineConfig* cfg,
-                               LoomEngineHandle* out_handle,
-                               LoomModelCapabilities* out_caps) {
-  return loom_ffi_guard("loom_engine_init_v2", [&]() -> LoomStatus {
-    if (!cfg || !out_handle || !out_caps) {
-      set_last_error("cfg, out_handle, and out_caps must be non-NULL");
-      return LOOM_ERR_INVALID_ARG;
-    }
-    if (cfg->struct_size != sizeof(LoomEngineConfig)) {
-      set_last_errorf(
-          "LoomEngineConfig.struct_size mismatch: got %u, expected %zu "
-          "(use loom_engine_init for unversioned v1 structs)",
-          cfg->struct_size, sizeof(LoomEngineConfig));
-      return LOOM_ERR_INVALID_ARG;
-    }
-    if (cfg->reserved_abi_pad != 0u) {
-      set_last_errorf("LoomEngineConfig.reserved_abi_pad must be 0 (got %u)", cfg->reserved_abi_pad);
-      return LOOM_ERR_INVALID_ARG;
-    }
-    return engine_init_sanitized(*cfg, out_handle, out_caps);
+    return engine_init_impl(*cfg, out_handle, out_caps);
   });
 }
 
 void loom_engine_shutdown(LoomEngineHandle handle) {
   try {
     delete handle;
+  } catch (const std::exception& e) {
+    set_last_errorf("loom_engine_shutdown: %s", e.what());
   } catch (...) {
-    /* Never unwind across the C ABI boundary on shutdown. */
-    g_engine_active.store(false, std::memory_order_release);
+    set_last_error("loom_engine_shutdown: unknown C++ exception");
   }
 }
 
@@ -691,97 +678,6 @@ LoomStatus loom_seq_set_logit_mask(LoomEngineHandle handle,
   });
 }
 
-LoomStatus loom_step_prefill(LoomEngineHandle handle,
-                             const LoomPrefillBatchDesc* batch,
-                             const LoomSamplingParams* sampling,
-                             int32_t* out_first_tokens) {
-  return loom_ffi_guard("loom_step_prefill", [&]() -> LoomStatus {
-    if (!handle || !handle->model || !batch || !sampling) {
-      set_last_error("handle, batch, and sampling must be non-NULL");
-      return LOOM_ERR_INVALID_ARG;
-    }
-    if (!validate_sampling_params(*sampling)) return LOOM_ERR_INVALID_ARG;
-    if (batch->num_seqs == 0u) {
-      if (batch->total_tokens != 0u) {
-        set_last_error("total_tokens must be 0 when num_seqs == 0");
-        return LOOM_ERR_INVALID_ARG;
-      }
-      return LOOM_OK;
-    }
-    if (!out_first_tokens || !batch->seq_ids || !batch->cu_seqlens || !batch->pos_offsets) {
-      set_last_error("prefill batch descriptor arrays and out_first_tokens must be non-NULL");
-      return LOOM_ERR_INVALID_ARG;
-    }
-    if (batch->total_tokens > 0u && !batch->token_ids) {
-      set_last_error("token_ids must be non-NULL when total_tokens > 0");
-      return LOOM_ERR_INVALID_ARG;
-    }
-    if (batch->cu_seqlens[0] != 0u) {
-      set_last_error("cu_seqlens[0] must be 0");
-      return LOOM_ERR_INVALID_ARG;
-    }
-    for (uint32_t i = 0; i < batch->num_seqs; ++i) {
-      if (batch->cu_seqlens[i + 1] < batch->cu_seqlens[i]) {
-        set_last_error("cu_seqlens must be non-decreasing");
-        return LOOM_ERR_INVALID_ARG;
-      }
-    }
-    if (batch->cu_seqlens[batch->num_seqs] != batch->total_tokens) {
-      set_last_error("cu_seqlens[num_seqs] must equal total_tokens");
-      return LOOM_ERR_INVALID_ARG;
-    }
-    if (has_duplicate_seq_ids(batch->seq_ids, batch->num_seqs)) return LOOM_ERR_INVALID_ARG;
-    const uint32_t vocab_size = handle->model->capabilities().vocab_size;
-    if (!validate_token_ids(batch->token_ids, batch->total_tokens, vocab_size)) {
-      return LOOM_ERR_INVALID_ARG;
-    }
-    handle->bind_device();
-    handle->maybe_pin_driver_thread();
-    handle->model->clear_last_error_detail();
-    const LoomStatus st = handle->model->prefill_chunk(*batch, *sampling, out_first_tokens);
-    if (st != LOOM_OK && handle->model->last_error_detail()[0] != '\0') {
-      set_last_error(handle->model->last_error_detail());
-    }
-    return st;
-  });
-}
-
-LoomStatus loom_step_decode_verify(LoomEngineHandle handle,
-                                   const LoomDecodeBatchDesc* batch,
-                                   LoomStepOutput* out_tokens) {
-  return loom_ffi_guard("loom_step_decode_verify", [&]() -> LoomStatus {
-    if (!handle || !handle->model || !batch || !out_tokens) {
-      set_last_error("handle, batch, and out_tokens must be non-NULL");
-      return LOOM_ERR_INVALID_ARG;
-    }
-    if (batch->num_seqs == 0u) {
-      out_tokens->num_seqs = 0u;
-      return LOOM_OK;
-    }
-    if (!batch->seq_ids || !batch->last_token_ids || !batch->sampling ||
-        !out_tokens->accepted_counts || !out_tokens->accepted_tokens) {
-      set_last_error("decode batch descriptor arrays and out_tokens buffers must be non-NULL");
-      return LOOM_ERR_INVALID_ARG;
-    }
-    if (has_duplicate_seq_ids(batch->seq_ids, batch->num_seqs)) return LOOM_ERR_INVALID_ARG;
-    const uint32_t vocab_size = handle->model->capabilities().vocab_size;
-    if (!validate_token_ids(batch->last_token_ids, batch->num_seqs, vocab_size)) {
-      return LOOM_ERR_INVALID_ARG;
-    }
-    for (uint32_t s = 0; s < batch->num_seqs; ++s) {
-      if (!validate_sampling_params(batch->sampling[s])) return LOOM_ERR_INVALID_ARG;
-    }
-    handle->bind_device();
-    handle->maybe_pin_driver_thread();
-    handle->model->clear_last_error_detail();
-    const LoomStatus st = handle->model->decode_verify(*batch, out_tokens);
-    if (st != LOOM_OK && handle->model->last_error_detail()[0] != '\0') {
-      set_last_error(handle->model->last_error_detail());
-    }
-    return st;
-  });
-}
-
 LoomStatus loom_step_unified(LoomEngineHandle handle,
                              const LoomUnifiedBatchDesc* batch,
                              LoomStepOutput* out_tokens) {
@@ -798,14 +694,40 @@ LoomStatus loom_step_unified(LoomEngineHandle handle,
       set_last_error("unified batch seqs and out_tokens buffers must be non-NULL");
       return LOOM_ERR_INVALID_ARG;
     }
+    if (out_tokens->num_seqs != batch->num_seqs) {
+      set_last_errorf("out_tokens->num_seqs (%u) does not match batch->num_seqs (%u)",
+                      out_tokens->num_seqs, batch->num_seqs);
+      return LOOM_ERR_INVALID_ARG;
+    }
     if (batch->total_input_tokens > 0u && !batch->token_ids) {
       set_last_error("token_ids must be non-NULL when total_input_tokens > 0");
       return LOOM_ERR_INVALID_ARG;
     }
-    const uint32_t vocab_size = handle->model->capabilities().vocab_size;
+    const LoomModelCapabilities caps = handle->model->capabilities();
+    const uint32_t vocab_size = caps.vocab_size;
     for (uint32_t s = 0; s < batch->num_seqs; ++s) {
       const auto& sd = batch->seqs[s];
       if (!validate_sampling_params(sd.sampling)) return LOOM_ERR_INVALID_ARG;
+      if (sd.is_prefill_chunk) {
+        if (sd.num_tokens == 0u) {
+          set_last_errorf("unified prefill slice %u has num_tokens == 0", s);
+          return LOOM_ERR_INVALID_ARG;
+        }
+        if (sd.draft_k != 0u) {
+          set_last_errorf("unified prefill slice %u has non-zero draft_k (%u)", s, sd.draft_k);
+          return LOOM_ERR_INVALID_ARG;
+        }
+      } else {
+        if (sd.num_tokens != 1u) {
+          set_last_errorf("unified decode slice %u has num_tokens == %u (expected 1)", s, sd.num_tokens);
+          return LOOM_ERR_INVALID_ARG;
+        }
+        if (sd.draft_k > caps.max_draft_k) {
+          set_last_errorf("unified decode slice %u draft_k (%u) exceeds max_draft_k (%u)",
+                          s, sd.draft_k, caps.max_draft_k);
+          return LOOM_ERR_INVALID_ARG;
+        }
+      }
       for (uint32_t j = s + 1u; j < batch->num_seqs; ++j) {
         if (batch->seqs[j].seq_id == sd.seq_id) {
           set_last_errorf("duplicate seq_id %llu in unified batch", static_cast<unsigned long long>(sd.seq_id));

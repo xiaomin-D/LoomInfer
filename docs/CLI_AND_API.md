@@ -39,7 +39,7 @@ loom-server [MODEL_DIR] [OPTIONS]
 ### Environment Variables
 
 - `LOOM_CACHE_DIR=<DIR>`: Override persistent user cache root (default `$XDG_CACHE_HOME/loominfer` or `~/.cache/loominfer`; stores Engram token maps under `engram/` and hot-expert profiles under `hotset/` with `0600` permissions without touching `<model_dir>`, and skips persistence cleanly rather than falling back to `/tmp` when unset).
-- `LOOM_DFLASH2_DIR=<DIR>`: Explicit path to `Qwen4-35B-A3B-Dflash2` drafter directory (set `LOOM_QWEN4_DFLASH2=0`, or legacy `LOOM_DISABLE_DFLASH2=1`, to force built-in `MTP`).
+- `LOOM_DFLASH2_DIR=<DIR>`: Explicit path to `Qwen4-35B-A3B-Dflash2` drafter directory (set `LOOM_QWEN4_DFLASH2=0` to force built-in `MTP`).
 - `LOOM_AUTO_WARMUP=1|0`: Enable/disable cold-start multi-domain prefill self-warmup on tiered MoE models (default `1`; override probe length via `LOOM_WARMUP_TOKENS=128..1024`, default `512`).
 - `LOOM_L3_CACHE_DIR=<DIR>`: Persistent directory for L3 Radix prefix cache.
 - `LOOM_API_KEY=<KEY>`: Default API key when `--api-key` is omitted.

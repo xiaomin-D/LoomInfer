@@ -22,9 +22,6 @@ inline bool pread_exact_fd(pal::FileHandle fd, void* buf, size_t nbytes, uint64_
   return pal::pread_exact(fd, buf, nbytes, offset);
 }
 
-using runtime::env_double_nonneg;
-using runtime::env_double_pos;
-
 }  // namespace loom::memory
 
 #endif /* LOOM_MEMORY_SHUTTLE_IO_UTIL_HPP */

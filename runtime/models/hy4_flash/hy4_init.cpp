@@ -92,7 +92,7 @@ LoomStatus Hy4FlashModel::load(const LoomEngineConfig& cfg) {
   kv_prefetch_enabled_ = tc.kv_prefetch;
   batch_adaptive_k_enabled_ = tc.batch_adaptive_k;
   cuda_graphs_enabled_ = tc.cuda_graph;
-  use_lowbit_kv_ = tc.kv_lowbit.has_value() ? *tc.kv_lowbit : tc.hy4_lowbit_kv;
+  use_lowbit_kv_ = tc.hy4_lowbit_kv;
   use_decode_nvfp4_moe_ = tc.decode_nvfp4_moe;
   use_mxfp8_decode_ = use_fp8_backbone_ && (loom_cuda_has_sm120_mxfp8() != 0);
   profile_enabled_ = tc.profile || tc.hy4_profile;
@@ -103,11 +103,7 @@ LoomStatus Hy4FlashModel::load(const LoomEngineConfig& cfg) {
   if (tc.hy4_dualbus_pct.has_value()) {
     dualbus_pct_ = *tc.hy4_dualbus_pct;
   }
-  if (!tc.expert_profile_path.empty()) {
-    expert_profile_path_ = tc.expert_profile_path;
-  } else if (!tc.expert_profile.empty()) {
-    expert_profile_path_ = tc.expert_profile;
-  } else if (!tc.shuttle_profile.empty()) {
+  if (!tc.shuttle_profile.empty()) {
     expert_profile_path_ = tc.shuttle_profile;
   }
   layer_major_prefill_ = tc.layer_major_prefill;
@@ -260,7 +256,7 @@ LoomStatus Hy4FlashModel::load(const LoomEngineConfig& cfg) {
   if (st != LOOM_OK) return st;
 
   const bool can_load_dfly_precheck =
-      !tc.hy4_disable_dfly2 &&
+      tc.hy4_dfly2 &&
       (cfg_.dfly_num_hidden_layers > 0) &&
       (active_num_layers_ == cfg_.num_hidden_layers) &&
       (static_cast<int32_t>(cfg_.dfly_target_kv_layers.size()) == cfg_.dfly_num_hidden_layers) &&
