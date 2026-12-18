@@ -457,10 +457,9 @@ __global__ void ihc_pre_hc4_vec_kernel(
 }
 
 
-/* M16 Split-D=16 iHC Pre (+ Fused RMSNorm) for Small-M Decode (1 <= M <= 8, hidden_dim >= 1024):
- * Spreads the 384 KiB hc_fn_f32 read across 16..128 SMs in parallel (vs 1..8 SMs!) into a static 4.5 KiB
- * device BSS buffer (zero cudaMalloc -> 100% CUDA Graph capturable!) with deterministic 0..15 reduction
- * -> 100% 0-ULP M=1..8 bit-invariant & ~2.5x faster on RTX 5090! */
+/* Split-D=16 iHC Pre (+ Fused RMSNorm) for small-M decode (1 <= M <= 8, hidden_dim >= 1024):
+ * Spreads the hc_fn_f32 read across SMs into a static device BSS buffer (CUDA Graph capturable)
+ * with deterministic 0..15 reduction for M=1..8 bit-invariant decode on SM120. */
 constexpr int32_t kIhcSplitMaxTokens = 8;
 constexpr int32_t kIhcSplitChunks = 16;
 __device__ float g_ihc_split_partials[kIhcSplitMaxTokens * kIhcSplitChunks * 9];
@@ -1185,7 +1184,7 @@ __global__ void argmax_f32_impl_kernel(
   }
 }
 
-/* M12 Single-pass Top-K (1 <= K <= 4) + exact Softmax probabilities per row [num_rows, vocab_size]. */
+/* Single-pass top-K (1 <= K <= 4) plus exact softmax probabilities per row [num_rows, vocab_size]. */
 __global__ void topk_prob_f32_kernel(
     const float* __restrict__ logits,
     int32_t num_rows,

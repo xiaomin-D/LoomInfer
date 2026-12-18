@@ -986,7 +986,7 @@ LoomStatus SafetensorsLoader::pack_routed_experts(const LoaderOptions& opts) {
     }
     expert_slab_alloc_bytes_ = alloc_bytes;
   } else {
-    /* HorizonVM 3-Tier L2+L3 O_DIRECT Mode: read ONLY tiny F32 scalars (~492 KiB total); defer bulk weights to L3! */
+    /* 3-Tier L2+L3 O_DIRECT mode: read only F32 scalars; defer bulk expert weights to L3. */
     std::vector<CopyOp> scalar_ops;
     scalar_ops.reserve(pending.size() * 6);
     for (const auto& op : copy_ops) {

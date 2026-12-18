@@ -9,9 +9,10 @@ Agent-focused quick reference for working in **LoomInfer**. For full architectur
 | Directory | Responsibility | Boundary Rule |
 | :--- | :--- | :--- |
 | `runtime/` | Shared C++20 core (`c_api.cpp`, `include/loom.h`, `models/`, `memory/shuttle/`, `memory/pal_posix.cpp`, `loader/`, `speculative/`) | No OS `#ifdef` outside `pal_posix.cpp`; no CUDA/CUTLASS/Metal/ObjC headers anywhere |
-| `kernels/` | Hardware backends behind pure-C11 `include/loom_device_ops.h` & `loom_cpu_ops.h` (`csrc/{attention,gemm,moe,elementwise,qwen4,dsv41}/`, `csrc/metal/`, `csrc/cpu/`) | Standalone-buildable (`cmake -S kernels`); never mix CUDA and Metal in one file; keep `csrc/cpu/cuda_ops_stub.cpp` in sync |
-| `server/` | Pure-Rust (`std`-only) control plane (`tokenizer/`, `scheduler/`, `ffi/`, `api/`) | Zero third-party crates; zero `.unwrap()` / `.expect()` outside `#[cfg(test)]` |
-| `tests/` | C++ / Metal / CUDA CTests and Python regression suites | `test_readme_quickstart.py` validates fenced `./bin/loom-server` commands in READMEs |
+| `kernels/` | Hardware backends behind pure-C11 `include/loom_device_ops.h`, optional model extension tables (`loom_ext_{hy4,dsv41,qwen4}.h`), and `loom_cpu_ops.h` (`csrc/{attention,gemm,moe,elementwise,qwen4,dsv41}/`, `csrc/metal/`, `csrc/cpu/`) | Standalone-buildable (`cmake -S kernels`); never mix CUDA and Metal in one file; keep `csrc/cpu/cuda_ops_stub.cpp` in sync with core Layer 1/2 symbols |
+| `server/` | Rust control plane (`common/`, `tokenizer/`, `scheduler/`, `ffi/`, `api/`) built on `axum`, `tokio`, `serde`, `clap`, and `tracing` | No `.unwrap()` / `.expect()` / `env::set_var` outside `#[cfg(test)]`; native BPE & JSON-Schema DFA |
+| `tools/` | Standalone CLI utilities (`tools/loom-verify/main.cpp`), always built independently of `LOOM_BUILD_TESTS` | Links only `libloom_runner` via `runtime/include/loom.h` |
+| `tests/` | C++ / Metal / CUDA CTests (`unit` and `gpu` labels) and Python regression suites | `test_readme_quickstart.py` validates fenced `./bin/loom-server` commands in READMEs |
 | `scripts/` | Build, doctor, serve, bench, API smoke (`smoke_api.sh`), static/cubin audit (`perf_lint.py`), install & release packaging | `perf_lint.py` enforces `docs/TUNING.md` parity with `TuningConfig::registry()` |
 
 ---

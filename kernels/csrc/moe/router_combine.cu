@@ -504,7 +504,7 @@ __global__ void quantize_bf16_to_nvfp4_grouped_kernel(
  * Deterministic scatter-weighted-add (ZERO atomicAdd!) for BOTH small and large `num_rows`:
  * - num_rows <= 512: column-parallel SMEM metadata broadcast (100% bit-exact ascending-row order).
  * - num_rows > 512: 16-stripe token-partitioned warps (32 threads x 16 disjoint `(tok & 15)` stripes ->
- *   768 CTAs at dim=1536 saturating all 170 SM120 SMs with ZERO atomicAdd & 0 extra VRAM!).
+ *   768 CTAs at dim=1536 across SM120 with zero atomicAdd and zero extra VRAM).
  */
 __global__ void scatter_weighted_add_bf16_to_f32_det_kernel(
     const __nv_bfloat16* __restrict__ src,
@@ -565,11 +565,13 @@ __global__ void add_f32_to_bf16_kernel(
 
 
 /*
- * Order-invariant FP64 scatter-weighted-add (ZERO atomicAdd, 53-bit mantissa).
- * M15: Token-parallel SM120 FP64 scatter (`grid = ((dim+31)/32, 8)`, 1 warp = 32 cols x 1 token):
- *   - Spreads FP64 across up to 384 blocks (100% of RTX 5090's 170 SMs' FP64 pipes vs only 6 blocks!).
- *   - Each warp scans ONLY rows belonging to its own `tok == blockIdx.y` in exact ascending `r` order,
- *     with 1 single `double acc` in register and 1 global store -> 10x faster & 100% 0-ULP bit-exact!
+ * Order-invariant FP64 scatter-weighted-add (zero atomicAdd, 53-bit mantissa).
+ * Two dispatch paths controlled by `use_smem`:
+ *   - Fast path (`num_rows <= 512`, `use_smem=true`, `grid = ((dim+31)/32, 8)` or `num_tokens`):
+ *     caches row indices and weights in shared memory; each warp scans rows for `tok == blockIdx.y`
+ *     in ascending `r` order (falling back to `blockIdx.y == 0` over all rows if any `tok >= 8`).
+ *   - Large-row path (`num_rows > 512`, `use_smem=false`, `grid = ((dim+31)/32, 16)`):
+ *     each warp processes token stripe `(tok & (gridDim.y - 1)) == blockIdx.y` in ascending `r` order.
  */
 __global__ void scatter_weighted_add_bf16_to_f64_det_kernel(
     const __nv_bfloat16* __restrict__ src,
@@ -870,7 +872,7 @@ int32_t loom_cuda_scatter_weighted_add_bf16_to_f64(
   if (!src_bf16 || !row_to_token_dev || !inout_acc_f64) return -1;
   const bool use_smem = (num_rows <= 512);
   /* Always 32 threads/block (1 warp per 32 hidden cols) x 8/16 disjoint token stripes -> 384-768 CTAs
-   * saturating all 170 SM120 SMs with ZERO atomicAdd and 100% deterministic ascending-row FP64 order! */
+   * spreading work across SM120 with zero atomicAdd and deterministic ascending-row FP64 order. */
   const uint32_t threads = 32u;
   const dim3 grid(static_cast<uint32_t>((dim + 31) / 32), use_smem ? 8u : 16u, 1u);
   const size_t smem_bytes = use_smem ? (static_cast<size_t>(num_rows) * (sizeof(int32_t) + sizeof(float))) : 0ULL;

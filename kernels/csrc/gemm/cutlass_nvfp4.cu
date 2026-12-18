@@ -442,7 +442,7 @@ constexpr int AlignmentD = 128 / cutlass::sizeof_bits<ElementD>::value; /* 8 x B
 
 using ArchTag = cutlass::arch::Sm120;
 using OperatorClass = cutlass::arch::OpClassBlockScaledTensorOp;
-using ClusterShape = Shape<_1, _1, _1>; /* GeForce RTX 5090 (SM120) requires 1x1x1 cluster */
+using ClusterShape = Shape<_1, _1, _1>; /* SM120 GeForce requires 1x1x1 cluster */
 
 /* ---- Kernel 1a: Decode / Small-M Latency-Optimized (128x128x128 Pingpong) ---- */
 using SingleSmallTileShape = Shape<_128, _128, _128>;

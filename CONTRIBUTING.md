@@ -12,16 +12,16 @@ All pull requests must preserve these engineering invariants:
    - `runtime/include/loom.h` and `kernels/include/*.h` must compile cleanly as strict C11 (`-std=c11 -Wall -Wextra -Werror -pedantic`).
    - Zero OS `#ifdef __APPLE__`/`__linux__`/`_WIN32` and zero CUDA/CUTLASS/Metal/Objective-C headers inside `runtime/` (outside `runtime/memory/pal_posix.cpp`), `runtime/include/`, or `server/`.
    - `kernels/` must remain independently buildable (`cmake -S kernels -B <dir>`) with zero upward dependencies on `runtime/`.
-2. **Zero External Rust Crates & Zero Production Panics**:
-   - `server/` (`loom-ffi`, `loom-tokenizer`, `loom-scheduler`, `loom-server`) has **zero third-party Cargo dependencies** (`std`-only).
-   - No `.unwrap()` or `.expect()` in production Rust code outside `#[cfg(test)]` (enforced by `scripts/perf_lint.py`).
+2. **Curated Rust Control Plane & Zero Production Panics**:
+   - `server/` (`loom-common`, `loom-ffi`, `loom-tokenizer`, `loom-scheduler`, `loom-server`) uses a lean, curated crate set (`axum`, `hyper`, `hyper-util`, `tokio`, `serde`/`serde_json`, `clap`, `tracing`/`tracing-subscriber`) alongside native BPE and JSON-Schema DFA engines.
+   - No `.unwrap()`, `.expect()`, or `env::set_var` in production Rust code outside `#[cfg(test)]` (enforced by `scripts/perf_lint.py`).
    - Must compile cleanly with `RUSTFLAGS="-D warnings"` and `cargo clippy --workspace --all-targets -- -D warnings`.
 3. **Native Precision & Consistency Discipline**:
    - Checkpoint weight & KV precisions remain unchanged by default (`Qwen4-NVFP4`, `Qwen4-FP8`, `DeepSeek-V4.1-Flash` `890 B/tok` compressed KV, `Hy4-Flash-NVFP4` `MXFP8` SWA/DSA + `MXFP4` indexer, target `lm_head` BF16).
    - Speculative decoding (`draft_k > 0` vs `draft_k = 0`), same-host CPU/GPU expert migration, and fixed-seed runs must remain consistent per [Precision](docs/PRECISION.md).
 4. **Zero-Spill CUDA & Zero-Warning Metal Discipline**:
-   - Linux/CUDA builds must pass `python3 scripts/perf_lint.py --cubin-audit build/libloom_cuda_ops.so` with **0 custom kernel stack/local spills** and **0 uninitialized 64-bit uniform-register pairs**.
-   - macOS Metal builds must pass `MTL_DEBUG_LAYER=1 ctest --test-dir build_mac --output-on-failure` with **0 Metal validation warnings** (using runtime MSL compilation without requiring full Xcode).
+   - Linux/CUDA builds must pass `python3 scripts/perf_lint.py --cubin-audit build/libloom_device_ops.so` with **0 custom kernel stack/local spills** and **0 uninitialized 64-bit uniform-register pairs**.
+   - macOS Metal builds must pass `make test-cpp` (`-DLOOM_BUILD_TESTS=ON` with `MTL_DEBUG_LAYER=1 ctest --test-dir build_mac --output-on-failure --no-tests=error`) with **0 Metal validation warnings** (using runtime MSL compilation without requiring full Xcode).
 5. **Clean, Idiomatic, Portable Code**:
    - Keep C++20, CUDA, Metal, and Rust flat, readable, and modular.
    - Never commit build outputs (`build/`, `build_mac/`, `target/`, `dist/`), `.DS_Store`, `._*` AppleDouble files, personal paths, or private LAN IPs.

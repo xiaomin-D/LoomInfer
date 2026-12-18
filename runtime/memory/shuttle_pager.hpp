@@ -25,7 +25,7 @@ namespace loom::memory {
  * Loom Shuttle — ShuttlePaging 3-Tier Heterogeneous Virtual Memory Engine
  * (L1 VRAM <-> L2 Host RAM <-> L3 NVMe SSD).
  *
- * Pure C++20 with ZERO CUDA/CUTLASS headers (strict compile firewall via loom_cuda_ops.h + pal.hpp).
+ * Pure C++20 with ZERO CUDA/CUTLASS headers (strict compile firewall via loom_device_ops.h + pal.hpp).
  *
  * Core Invariant — Unhideable Expected Stall Value per Byte:
  *   Phi(p, tier) = E[ max(0, t_miss(p, tier) - t_hide(H_p)) * lambda_p ] / Size(p)
@@ -330,7 +330,7 @@ class ShuttlePager {
 
   /*
    * Dual-Tier Startup Hotness Prewarm for 3-Tier L3 Mode:
-   *   - Reads persisted profile (`shuttle_experts.prof` or legacy `horizon_experts.prof`), restores
+   *   - Reads persisted profile (`shuttle_experts.prof`), restores
    *     scores into both L1 cache and L2 pager, warms Top-L1 slots via batched O_DIRECT->H2D, and
    *     populates top L2 working-set frames so Token #1 skips cold-boot NVMe storms!
    */

@@ -9,11 +9,13 @@ kernels/
 ├── CMakeLists.txt
 ├── cmake/                      # LoomKernelConfig.cmake package export + Metal shader embedder
 ├── include/                    # Pure-C11 kernel ABI headers (zero CUDA/CUTLASS/Metal leakage)
-│   ├── loom_cuda_ops.h
-│   ├── loom_cpu_ops.h
-│   ├── loom_device_ops.h
-│   ├── loom_ops_core.h
-│   └── loom_runtime.h
+│   ├── loom_runtime.h          #   Layer 1: Backend-agnostic device runtime, streams, events, graphs, caps
+│   ├── loom_ops_core.h         #   Layer 2: Descriptor-driven routed MoE ABI
+│   ├── loom_device_ops.h       #   Layer 2: Backend-neutral shared compute primitives
+│   ├── loom_ext_hy4.h          #   Optional CUDA extension table (Hy4 / MLA / HiSparse / Engram / NVFP4)
+│   ├── loom_ext_dsv41.h        #   Optional CUDA extension table (DSV4.1 / CSA2 / MXFP4 MoE / mHC)
+│   ├── loom_ext_qwen4.h        #   Optional CUDA + Metal 4 extension table (Qwen4 / GDN / QSA / DFlash)
+│   └── loom_cpu_ops.h          #   Portable & runtime-dispatched AVX-512-BF16 CPU MoE + SpinPool
 └── csrc/
     ├── common/                 # Shared device math helpers (`cuda_utils.cuh`) & op dispatch
     ├── attention/              # SWA/MLA BF16 + SM120 FP8-TC low-bit KV (MXFP8/NVFP4/MXFP4)
@@ -34,4 +36,4 @@ cmake --build build_kernels
 cmake --install build_kernels --prefix /usr/local
 ```
 
-Downstream CMake projects consume it via `find_package(LoomKernel REQUIRED)` and link `LoomKernel::cuda_ops` / `LoomKernel::cpu_ops`.
+Downstream CMake projects consume it via `find_package(LoomKernel REQUIRED)` and link `LoomKernel::device_ops` / `LoomKernel::cpu_ops`.

@@ -13,7 +13,7 @@ extern "C" {
 
 /*
  * Portable pure-C CPU Kernel Package ABI (libloom_cpu_ops.so).
- * Targets AMD Ryzen 9 9950X (Zen 5 full-width 512-bit AVX-512) + Dual-CCD SpinPool.
+ * Targets x86_64 AVX-512-BF16 (runtime CPUID dispatched) + Dual-CCD SpinPool.
  */
 
 typedef struct LoomCpuPool* LoomCpuPoolHandle;
@@ -90,7 +90,7 @@ LOOM_CPU_API int32_t loom_cpu_run_nvfp4_experts(LoomCpuPoolHandle pool,
                                                 const LoomCpuExpertTask* tasks,
                                                 uint32_t num_tasks);
 
-/* Execute batch of full fused SwiGLU routed experts (gate/up -> SwiGLU -> down) on 9950X. */
+/* Execute batch of fused SwiGLU routed experts (gate/up -> SwiGLU -> down) on CPU. */
 LOOM_CPU_API int32_t loom_cpu_run_routed_moe_experts(LoomCpuPoolHandle pool,
                                                      const LoomCpuRoutedExpertTask* tasks,
                                                      uint32_t num_tasks);
@@ -116,7 +116,7 @@ LOOM_CPU_API int32_t loom_cpu_reduce_routed_moe_f64(
     LoomCpuPoolHandle pool,
     const LoomCpuRoutedReduceDesc* desc);
 
-/* Pre-Attention Speculative L3 Prefetch into 9950X 64MB L3 Cache (zero accuracy loss). */
+/* Pre-attention speculative L3 cache prefetch for upcoming experts (zero accuracy loss). */
 LOOM_CPU_API void loom_cpu_prefetch_experts_l3(LoomCpuPoolHandle pool,
                                                const void* const* expert_ptrs,
                                                const size_t* expert_bytes,

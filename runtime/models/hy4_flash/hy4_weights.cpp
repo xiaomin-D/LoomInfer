@@ -578,7 +578,7 @@ LoomStatus Hy4FlashModel::upload_backbone_weights(bool reserve_for_dfly) {
     }
 
     /* Pack layer `l`'s quantized/swizzled GPU weights into ONE contiguous 256B-aligned LayerBlob
-     * and hand tier placement (L1 Resident vs L2 2MHP vs L3 NVMe O_DIRECT) to HorizonVM! */
+     * and hand tier placement (L1 Resident vs L2 2MHP vs L3 NVMe O_DIRECT) to ShuttlePager. */
     auto& fields = layer_blob_fields_[l];
     fields.clear();
     size_t cursor = 0;
@@ -606,7 +606,7 @@ LoomStatus Hy4FlashModel::upload_backbone_weights(bool reserve_for_dfly) {
     });
     if (!d2h_ok || loom_cuda_stream_sync(compute_stream_) != 0) return LOOM_ERR_CUDA;
 
-    /* Release per-tensor temporary GPU allocations BEFORE registering LayerBlob in HorizonVM! */
+    /* Release per-tensor temporary GPU allocations before registering LayerBlob in ShuttlePager. */
     for_each_layer_devbuf(lg, [](DevBuf& b) { b.reset(); });
 
     void* perm_l1_ptr = nullptr;

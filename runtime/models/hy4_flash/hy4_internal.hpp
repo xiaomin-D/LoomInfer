@@ -530,7 +530,7 @@ struct GroupedPack {
 
 /*
  * Modular Tencent Hy4-Flash-NVFP4 (HYV4FlashForConditionalGeneration) model engine.
- * Pure C++20 with ZERO CUDA/CUTLASS headers (strict compile firewall via loom_cuda_ops.h + loom_cpu_ops.h).
+ * Pure C++20 with ZERO CUDA/CUTLASS headers (strict compile firewall via loom_device_ops.h + loom_cpu_ops.h).
  */
 class Hy4FlashModel final : public ILoomModel {
  public:

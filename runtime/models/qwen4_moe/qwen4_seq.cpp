@@ -720,7 +720,7 @@ LoomStatus Qwen4FlashModel::migrate_seq_kv_to_contiguous(Qwen4SeqState& seq, int
   }
   const bool reclaim_kv_pool = !other_seq_uses_v2_kv;
 
-  /* When migrating an empty sequence past V2 ShuttleKvPool capacity (e.g., 262K..1M prompt on Mac UMA or RTX 5090),
+  /* When migrating an empty sequence past V2 ShuttleKvPool capacity (e.g. long prompts on UMA or discrete GPU),
    * release the unused paged pool BEFORE allocating contiguous 1M KV so UMA / L1 idx_k_grp gets full memory headroom;
    * restore_reclaimed_kv_pool() cleanly brings V2 pools back once the long-context sequence finishes! */
   if (reclaim_kv_pool && cur_len == 0) {

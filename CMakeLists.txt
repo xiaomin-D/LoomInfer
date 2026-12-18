@@ -20,7 +20,7 @@ if(CCACHE_PROGRAM)
 endif()
 
 option(LOOM_ENABLE_CUDA "Build CUDA SM120 ops via kernels" ON)
-option(LOOM_BUILD_TESTS "Build C++20 / CUDA unit tests and loom-verify" ON)
+option(LOOM_BUILD_TESTS "Build C++20 / CUDA unit tests (off by default so production builds omit test hooks)" OFF)
 set(LOOM_KERNEL_DIR "" CACHE PATH "Path to kernels source directory (optional if LoomKernel is installed)")
 
 # Enable CUDA at top-level scope when available (needed both by kernels and CUDA unit tests)
@@ -233,57 +233,64 @@ if(UNIX AND NOT APPLE)
 endif()
 
 # ==============================================================================
-# Basic Engine Tests & Golden Verifier (`ctest`)
+# Standalone Verifier CLI (`loom-verify`, always built even with LOOM_BUILD_TESTS=OFF)
+# ==============================================================================
+add_executable(loom-verify tools/loom-verify/main.cpp)
+target_compile_definitions(loom-verify PRIVATE LOOM_VERSION_STRING="${PROJECT_VERSION}")
+target_include_directories(loom-verify PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime/include)
+target_link_libraries(loom-verify PRIVATE loom_runner)
+if(UNIX AND NOT APPLE)
+  if(LOOM_CUDA_ENABLED)
+    set(_verify_install_rpath "$ORIGIN/../lib:$ORIGIN:/usr/local/cuda/lib64:/usr/local/cuda/targets/x86_64-linux/lib:/usr/local/cuda-12.9/lib64:/usr/local/cuda-12.8/lib64:/usr/lib/wsl/lib")
+  else()
+    set(_verify_install_rpath "$ORIGIN/../lib:$ORIGIN")
+  endif()
+  if(LOOM_USING_PREBUILT_KERNELS AND LOOM_EXTERNAL_KERNEL_LIB_DIR)
+    set_target_properties(loom-verify PROPERTIES
+      BUILD_WITH_INSTALL_RPATH OFF
+      BUILD_RPATH "${_verify_install_rpath}:${LOOM_EXTERNAL_KERNEL_LIB_DIR}"
+      INSTALL_RPATH "${_verify_install_rpath}"
+    )
+  else()
+    set_target_properties(loom-verify PROPERTIES
+      BUILD_WITH_INSTALL_RPATH ON
+      INSTALL_RPATH "${_verify_install_rpath}"
+    )
+  endif()
+endif()
+
+# ==============================================================================
+# Engine Unit & GPU Tests (`ctest`, gated by LOOM_BUILD_TESTS)
 # ==============================================================================
 if(LOOM_BUILD_TESTS)
   target_compile_definitions(loom_core PUBLIC LOOM_ENABLE_TEST_HOOKS=1)
   target_compile_definitions(loom_runner PRIVATE LOOM_ENABLE_TEST_HOOKS=1)
   enable_testing()
 
-  add_executable(loom-verify tests/verify/main.cpp)
-  target_compile_definitions(loom-verify PRIVATE LOOM_VERSION_STRING="${PROJECT_VERSION}")
-  target_include_directories(loom-verify PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime/include)
-  target_link_libraries(loom-verify PRIVATE loom_runner)
-  if(UNIX AND NOT APPLE)
-    if(LOOM_CUDA_ENABLED)
-      set(_verify_install_rpath "$ORIGIN/../lib:$ORIGIN:/usr/local/cuda/lib64:/usr/local/cuda/targets/x86_64-linux/lib:/usr/local/cuda-12.9/lib64:/usr/local/cuda-12.8/lib64:/usr/lib/wsl/lib")
-    else()
-      set(_verify_install_rpath "$ORIGIN/../lib:$ORIGIN")
-    endif()
-    if(LOOM_USING_PREBUILT_KERNELS AND LOOM_EXTERNAL_KERNEL_LIB_DIR)
-      set_target_properties(loom-verify PROPERTIES
-        BUILD_WITH_INSTALL_RPATH OFF
-        BUILD_RPATH "${_verify_install_rpath}:${LOOM_EXTERNAL_KERNEL_LIB_DIR}"
-        INSTALL_RPATH "${_verify_install_rpath}"
-      )
-    else()
-      set_target_properties(loom-verify PROPERTIES
-        BUILD_WITH_INSTALL_RPATH ON
-        INSTALL_RPATH "${_verify_install_rpath}"
-      )
-    endif()
-  endif()
-
   add_executable(test_safetensors_loader tests/test_safetensors_loader.cpp)
   loom_apply_warnings(test_safetensors_loader)
   target_link_libraries(test_safetensors_loader PRIVATE loom_core)
   add_test(NAME safetensors_loader COMMAND test_safetensors_loader)
+  set_tests_properties(safetensors_loader PROPERTIES LABELS "unit")
 
   add_executable(test_cpu_nvfp4_ops tests/test_cpu_nvfp4_ops.cpp)
   loom_apply_warnings(test_cpu_nvfp4_ops)
   target_link_libraries(test_cpu_nvfp4_ops PRIVATE loom_core)
   add_test(NAME cpu_nvfp4_ops COMMAND test_cpu_nvfp4_ops)
+  set_tests_properties(cpu_nvfp4_ops PROPERTIES LABELS "unit")
 
   add_executable(test_dsv41_ops tests/test_dsv41_ops.cpp runtime/models/dsv41_flash/dsv41_engram.cpp)
   loom_apply_warnings(test_dsv41_ops)
   target_link_libraries(test_dsv41_ops PRIVATE loom_core)
   add_test(NAME dsv41_ops COMMAND test_dsv41_ops)
+  set_tests_properties(dsv41_ops PROPERTIES LABELS "unit")
 
   if(LOOM_CUDA_ENABLED)
     if(CMAKE_CUDA_COMPILER)
       add_executable(test_cuda_nvfp4_gemm tests/test_cuda_nvfp4_gemm.cu)
       target_link_libraries(test_cuda_nvfp4_gemm PRIVATE loom_core)
       add_test(NAME cuda_nvfp4_gemm COMMAND test_cuda_nvfp4_gemm)
+      set_tests_properties(cuda_nvfp4_gemm PROPERTIES LABELS "gpu")
     else()
       message(STATUS "[Loom] Skipping CUDA-compiled test_cuda_nvfp4_gemm.cu (no nvcc; C++ CUDA runtime tests remain enabled)")
     endif()
@@ -292,64 +299,89 @@ if(LOOM_BUILD_TESTS)
     loom_apply_warnings(test_cuda_layer_ops)
     target_link_libraries(test_cuda_layer_ops PRIVATE loom_core)
     add_test(NAME cuda_layer_ops COMMAND test_cuda_layer_ops)
+    set_tests_properties(cuda_layer_ops PROPERTIES LABELS "gpu")
 
     add_executable(test_m3_heterogeneous tests/test_m3_heterogeneous.cpp)
     loom_apply_warnings(test_m3_heterogeneous)
     target_link_libraries(test_m3_heterogeneous PRIVATE loom_core)
     add_test(NAME m3_heterogeneous COMMAND test_m3_heterogeneous)
+    set_tests_properties(m3_heterogeneous PROPERTIES LABELS "gpu")
 
     add_executable(test_dfly2_speculative tests/test_dfly2_speculative.cpp)
     loom_apply_warnings(test_dfly2_speculative)
     target_link_libraries(test_dfly2_speculative PRIVATE loom_runner loom_core)
     add_test(NAME dfly2_speculative COMMAND test_dfly2_speculative)
+    set_tests_properties(dfly2_speculative PROPERTIES LABELS "gpu")
   endif()
 
   add_executable(test_shuttle_paging tests/test_shuttle_paging.cpp)
   loom_apply_warnings(test_shuttle_paging)
   target_link_libraries(test_shuttle_paging PRIVATE loom_core)
   add_test(NAME shuttle_paging COMMAND test_shuttle_paging)
+  set_tests_properties(shuttle_paging PROPERTIES LABELS "unit")
+
+  add_executable(test_shuttle_safety tests/test_shuttle_safety.cpp)
+  loom_apply_warnings(test_shuttle_safety)
+  target_link_libraries(test_shuttle_safety PRIVATE loom_core)
+  add_test(NAME shuttle_safety COMMAND test_shuttle_safety)
+  set_tests_properties(shuttle_safety PROPERTIES LABELS "unit")
 
   add_executable(test_sampler_config_capi tests/test_sampler_config_capi.cpp)
   loom_apply_warnings(test_sampler_config_capi)
   target_link_libraries(test_sampler_config_capi PRIVATE loom_runner loom_core)
   add_test(NAME sampler_config_capi COMMAND test_sampler_config_capi)
+  set_tests_properties(sampler_config_capi PROPERTIES LABELS "unit")
 
   add_executable(test_spec_controller tests/test_spec_controller.cpp)
   loom_apply_warnings(test_spec_controller)
   target_link_libraries(test_spec_controller PRIVATE loom_core)
   add_test(NAME spec_controller COMMAND test_spec_controller)
+  set_tests_properties(spec_controller PROPERTIES LABELS "unit")
 
   add_executable(test_workspace_arena tests/test_workspace_arena.cpp)
   loom_apply_warnings(test_workspace_arena)
   target_link_libraries(test_workspace_arena PRIVATE loom_core)
   add_test(NAME workspace_arena COMMAND test_workspace_arena)
+  set_tests_properties(workspace_arena PROPERTIES LABELS "unit")
 
   add_executable(test_kv_prefix_cache tests/test_kv_prefix_cache.cpp)
   loom_apply_warnings(test_kv_prefix_cache)
   target_link_libraries(test_kv_prefix_cache PRIVATE loom_core)
   add_test(NAME kv_prefix_cache COMMAND test_kv_prefix_cache)
+  set_tests_properties(kv_prefix_cache PROPERTIES LABELS "unit")
 
   add_executable(test_moe_executor tests/test_moe_executor.cpp)
   loom_apply_warnings(test_moe_executor)
   target_link_libraries(test_moe_executor PRIVATE loom_core)
   add_test(NAME moe_executor COMMAND test_moe_executor)
+  set_tests_properties(moe_executor PROPERTIES LABELS "unit")
 
   add_executable(test_spec_step tests/test_spec_step.cpp)
   loom_apply_warnings(test_spec_step)
   target_link_libraries(test_spec_step PRIVATE loom_core)
   add_test(NAME spec_step COMMAND test_spec_step)
+  set_tests_properties(spec_step PROPERTIES LABELS "unit")
 
   if(LOOM_CUDA_ENABLED OR LOOM_METAL_ENABLED)
     add_executable(test_shuttle_kv_pool tests/test_shuttle_kv_pool.cpp)
     loom_apply_warnings(test_shuttle_kv_pool)
     target_link_libraries(test_shuttle_kv_pool PRIVATE loom_core)
     add_test(NAME shuttle_kv_pool COMMAND test_shuttle_kv_pool)
+    set_tests_properties(shuttle_kv_pool PROPERTIES LABELS "gpu")
 
-    add_executable(test_device_qwen4_ops tests/test_device_qwen4_ops.cpp)
-    loom_apply_warnings(test_device_qwen4_ops)
-    target_link_libraries(test_device_qwen4_ops PRIVATE loom_core)
-    add_test(NAME device_qwen4_ops COMMAND test_device_qwen4_ops)
+    foreach(_q4_suite
+        qwen4_core_ops
+        qwen4_prefill_paged_ops
+        qwen4_edge_cases
+        qwen4_fused_prep_ops)
+      add_executable(test_${_q4_suite} tests/test_${_q4_suite}.cpp)
+      loom_apply_warnings(test_${_q4_suite})
+      target_link_libraries(test_${_q4_suite} PRIVATE loom_core)
+      add_test(NAME ${_q4_suite} COMMAND test_${_q4_suite})
+      set_tests_properties(${_q4_suite} PROPERTIES LABELS "gpu")
+    endforeach()
   endif()
 
   add_test(NAME loom_verify_smoke COMMAND loom-verify)
+  set_tests_properties(loom_verify_smoke PROPERTIES LABELS "unit")
 endif()

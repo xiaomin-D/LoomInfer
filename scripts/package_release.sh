@@ -181,7 +181,7 @@ if [ "${DO_BUILD}" -eq 1 ]; then
   if [ "${LOOM_OS}" != "Darwin" ] && ! command -v nvcc >/dev/null 2>&1 && [ -x /usr/local/cuda/bin/nvcc ]; then
     export PATH="/usr/local/cuda/bin:${PATH}"
   fi
-  CMAKE_FLAGS=(-DCMAKE_BUILD_TYPE=Release)
+  CMAKE_FLAGS=(-DCMAKE_BUILD_TYPE=Release -DLOOM_BUILD_TESTS=OFF)
   if [ "${LOOM_OS}" = "Darwin" ]; then
     CMAKE_FLAGS+=(-DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOS_DEPLOY_TARGET}")
   fi

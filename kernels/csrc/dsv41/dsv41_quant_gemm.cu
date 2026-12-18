@@ -649,7 +649,7 @@ namespace {
  *     an exact integer in [-11010048, +11010048] (< 2^24) -> __float2int_rn(q * 1024.0f) is exact!
  *   - Summing 8 exact int32s yields the exact 32-element dot product in [-88M, +88M] (< 2^27),
  *     combined with power-of-2 scale 2^(sw+sa-264) in 1 single FP64 FMA per 32 elements! */
-/* Zero-FP64 Double-Single (48-bit mantissa) exact accumulation on RTX 5090 (avoids 1/64-rate FP64 pipe!):
+/* Zero-FP64 Double-Single (48-bit mantissa) exact accumulation on SM120 (avoids 1/64-rate FP64 pipe):
  *   - Every exact 32-element dot product |dg_i32| <= 88,080,384 (< 2^27) splits losslessly into
  *     lo_i = dg & 0xFF (8 bits) and hi_i = dg - lo_i (<= 19 significant bits), both 100% exact in FP32.
  *   - Scaling by exact power-of-2 2^(sw + sa - 264) only adjusts exponent bits (0 rounding).
@@ -2487,7 +2487,7 @@ int32_t loom_dsv41_mxfp4_moe_assigns_bf16_ex(
   auto launch_exact_pair = [&](int32_t max_g_cnt, auto&& launch_gu_fused, auto&& launch_gu_unfused,
                                auto&& launch_dn) -> int32_t {
     if (num_groups == 1) {
-      /* ng=1: 16 rows/CTA (144 CTAs) x kTW parallel token warps fills 85% of 170 SMs; down 32 rows/CTA (160 CTAs)! */
+      /* ng=1: 16 rows/CTA (144 CTAs) x kTW parallel token warps for SM120 occupancy; down 32 rows/CTA (160 CTAs). */
       auto run_ng1 = [&]<int kTW>() -> int32_t {
         const dim3 gu_grid(static_cast<uint32_t>((inter_dim + 15) / 16), 1u);
         launch_gu_unfused.template operator()<kTW, 1>(gu_grid, kTW * 32);
@@ -2525,7 +2525,7 @@ int32_t loom_dsv41_mxfp4_moe_assigns_bf16_ex(
           static_cast<uint32_t>((num_groups <= 2) ? ((hidden_dim + 15) / 16) : ((hidden_dim + 63) / 64)),
           static_cast<uint32_t>(num_groups));
       if (num_groups == 1) {
-        /* 16 rows/CTA (144 CTAs) x 4-way Split-K (128T, 36.8 KB SMEM) saturates 170 SMs on ng=1 Dual-Bus waves! */
+        /* 16 rows/CTA (144 CTAs) x 4-way Split-K (128T, 36.8 KB SMEM) for SM120 occupancy on ng=1 Dual-Bus waves. */
         const dim3 gu_grid_u(static_cast<uint32_t>((inter_dim + 15) / 16), 1u);
         launch_gu_unfused.template operator()<kFp64, 1, 4>(gu_grid_u, 128);
         const int32_t qrc = loom_dsv41_act_quant_mxfp8(stream, scratch_mid_bf16, num_assigns, inter_dim,

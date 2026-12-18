@@ -105,7 +105,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 </picture>
 </div>
 
-引擎启动时自动探测 PCIe H2D/D2H、主机内存与 NVMe 直读带宽，在显存、锁页内存与 NVMe 之间动态编排热点专家、KV Cache 与查表层，并通过纯 C11 ABI 边界隔离 Rust 服务层与 C++20 算子内核 —— 详见 [架构设计](docs/ARCHITECTURE.md) 与 [请求生命周期](docs/REQUEST_FLOW.md)。
+针对分层卸载模型（Hy4 与 DeepSeek），引擎启动时自动探测显存 D2D、PCIe H2D、主机内存与 NVMe 直读带宽，在显存、锁页内存与 NVMe 之间动态编排热点专家、KV Cache 与查表层，并通过纯 C11 ABI 边界隔离 Rust 服务层与 C++20 算子内核 —— 详见 [架构设计](docs/ARCHITECTURE.md) 与 [请求生命周期](docs/REQUEST_FLOW.md)。
 
 ---
 

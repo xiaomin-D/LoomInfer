@@ -439,9 +439,9 @@ inline cudaError_t launch_gemm_fp8_w8a16_small_m(
 }
 
 
-/* M16 Fused Dual-Output Row-Wise FP8 W8A16 Small-M Kernel (e.g. q_a_proj [1024,3072] + kv_a_proj [576,3072]):
- * Launches blocks1 + blocks2 in ONE kernel (200 CTAs -> saturates all 170 SM120 SMs, eliminates 42 launches/step),
- * keeping shared input `a` hot in L2 while executing bit-for-bit identical arithmetic to 2 separate calls (0-ULP!). */
+/* Fused dual-output row-wise FP8 W8A16 small-M kernel (e.g. q_a_proj + kv_a_proj):
+ * Launches both projections in one kernel so shared input `a` stays in L2 while executing
+ * bit-identical arithmetic to two separate calls. */
 template <int kM>
 __launch_bounds__(128, (kM <= 6 ? 6 : 4))
 __global__ void gemm_fp8_w8a16_dual_small_m_kernel(
@@ -990,8 +990,8 @@ int32_t loom_cuda_gemm_fp8_w8a16_bf16(
   }
 
   if (dequant_scratch_bf16_opt) {
-    /* M15 SM120 Native cublasLt FP8 TensorCore Prefill Fast Path (~400-460 TFLOPS, 2.2x faster than dequant+BF16!).
-     * Strictly Prefill-only (M >= 64, beta == 0) so Decode M <= 8 stays 100% W8A16 0-ULP SPEC-EXACT! */
+    /* SM120 native cublasLt FP8 TensorCore prefill fast path.
+     * Prefill-only (M >= 64, beta == 0) so decode M <= 8 stays on the W8A16 path. */
     const size_t scratch_avail = static_cast<size_t>(n) * static_cast<size_t>(k) * 2ULL;
     const size_t scratch_need =
         ((static_cast<size_t>(m) * static_cast<size_t>(k) + 63ULL) & ~63ULL) + static_cast<size_t>(m) * sizeof(float);

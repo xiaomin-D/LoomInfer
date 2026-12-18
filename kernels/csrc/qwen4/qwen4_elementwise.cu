@@ -928,7 +928,7 @@ __device__ __forceinline__ void q4_load_hc4_wsf_hn(
   hn11 = (tm1 < t_end && (!kCheckD || r1 < D)) ? __bfloat162float(__ldg(h_norm + (static_cast<size_t>(t0 + tm1) * 4 + c) * D + r1)) : 0.0f;
 }
 
-/* Sprint 7 SM120 FP8-G32 HC up+mix for LR == 256, HC == 4, T = 1..32 (0-ULP bit-exact, 0 spills!):
+/* SM120 FP8-G32 HC up+mix for LR == 256, HC == 4, T = 1..32 (0-ULP bit-exact, 0 spills):
  *   - Vectorized uint4 scale loads (16B vs 8x2B), 100% coalesced 32B BF16 epilogue
  *   - Optional fused 16-way split-K reduction hidden behind up_fp8 cp.async latency (-81 launches/step!) */
 template <bool kFromSplitK16>
@@ -1323,7 +1323,7 @@ __global__ void hc_splitk16_silu_reduce_bf16_kernel(
 }
 
 /* SM80+/SM120 Wave-Balanced Register-Direct Native BF16 TC HC up+mix for LR == 256, HC == 4, T = 1..32 (0-ULP T=1..8!):
- *   - grid = (D/4, ceil(T/8)) = 512 CTAs for D=2048 -> 3.01 waves on 170 SMs (zero wave quantization!), 1 KB SMEM!
+ *   - grid = (D/4, ceil(T/8)) = 512 CTAs for D=2048 -> balanced SM waves, 1 KB SMEM.
  *   - 16-row MMA tile maps 4 HC slices x 4 D columns; 2 warps = k_half (0..1), ZERO weight SMEM, ZERO cp.async! */
 template <bool kPreSilu>
 __launch_bounds__(64, 16)

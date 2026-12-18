@@ -53,7 +53,7 @@ class KvPrefixCache {
     int32_t tokens[kBlockTokens]{};
     std::vector<uint8_t> payload;
     bool in_l2 = true;     /* false when payload was spilled to L3 NVMe (metadata stays in Radix tree) */
-    int64_t l3_slot = -1;  /* >=0 when persisted in HorizonVM L3 NVMe store */
+    int64_t l3_slot = -1;  /* >=0 when persisted in Shuttle L3 NVMe store */
     uint32_t payload_crc32 = 0;
   };
 
@@ -237,7 +237,7 @@ class KvPrefixCache {
   }
 
   /*
-   * Enable HorizonVM L3 NVMe persistent backing for Radix Prefix blocks.
+   * Enable Shuttle L3 NVMe persistent backing for Radix Prefix blocks.
    * Cold evicted blocks keep their 128B Radix index in RAM while spilling payloads to NVMe,
    * AND cached prefixes survive full engine restarts with layout-fingerprint + CRC32 validation!
    */
@@ -257,7 +257,19 @@ class KvPrefixCache {
     if (!dir_existed) {
       pal::set_dir_mode_private(l3_dir);
     }
-    l3_path_ = l3_dir + "/horizon_prefix_l3.bin";
+    l3_path_ = l3_dir + "/shuttle_prefix_l3.bin";
+    {
+      const std::string legacy_path = l3_dir + "/horizon_prefix_l3.bin";
+      std::error_code f_ec;
+      if (!std::filesystem::exists(l3_path_, f_ec) &&
+          std::filesystem::exists(legacy_path, f_ec)) {
+        std::fprintf(stderr,
+                     "[Loom][RadixCache] DEPRECATED: opening legacy v0.1.0 L3 cache '%s' "
+                     "(new caches use '%s'); rename it to silence this warning.\n",
+                     legacy_path.c_str(), l3_path_.c_str());
+        l3_path_ = legacy_path;
+      }
+    }
 
     l3_record_stride_ = (sizeof(L3SlotHeader) + layout_.total_payload_bytes + 4095ULL) & ~4095ULL;
     l3_capacity_slots_ = l3_budget_bytes / l3_record_stride_;
@@ -772,7 +784,7 @@ class KvPrefixCache {
   uint64_t total_tokens_saved_ = 0;
   std::unordered_map<uint64_t, std::unique_ptr<Block>> nodes_;
 
-  /* HorizonVM L3 NVMe persistent prefix state */
+  /* Shuttle L3 NVMe persistent prefix state */
   bool l3_enabled_ = false;
   std::string l3_path_;
   pal::FileHandle l3_fd_ = pal::kInvalidFileHandle;

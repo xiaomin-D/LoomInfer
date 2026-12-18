@@ -25,9 +25,9 @@
 #include <vector>
 
 /*
- * Pure C++20 GPU Layer Ops Unit Test Suite (ZERO <cuda_runtime.h> / <cuda_bf16.h> / CUTLASS headers!).
- * Proves the strict C11 compile firewall in loom_cuda_ops.h works end-to-end while verifying every M2 GPU op
- * on live RTX 5090 hardware against independent CPU FP64/FP32 references + Zen 5 AVX-512 cross-checks.
+ * Pure C++20 GPU Layer Ops Unit Test Suite (no CUDA/CUTLASS headers).
+ * Exercises the loom_device_ops.h ABI and model extension tables against
+ * independent CPU FP64/FP32 reference implementations.
  */
 
 namespace {

@@ -2,7 +2,7 @@
 
 [Documentation](README.md) · [Request lifecycle](REQUEST_FLOW.md)
 
-LoomInfer provides a pure-Rust, zero-external-crate HTTP/1.1 Keep-Alive + SSE server (`loom-server`) exposing OpenAI-compatible (`Chat Completions`, `Completions`, `Responses`) and Anthropic-compatible (`Messages`) endpoints alongside built-in telemetry routes.
+LoomInfer provides an async Rust HTTP/1.1 + SSE server (`loom-server`, built on `axum` and `tokio`) exposing OpenAI-compatible (`Chat Completions`, `Completions`, `Responses`) and Anthropic-compatible (`Messages`) endpoints alongside structured telemetry routes.
 
 ---
 
@@ -18,7 +18,7 @@ loom-server [MODEL_DIR] [OPTIONS]
 | `--dummy-weights` | `false` | Fast `<1s` synthetic-weights mode (`0` disk I/O) for API testing |
 | `--config <FILE>` | *(none)* | Load TOML configuration file (strict precedence: **`CLI > Env > TOML > Auto`**) |
 | `--device <N>` | `0` (`LOOM_CUDA_DEVICE`) | GPU device index to run on |
-| `--served-model-name <NAME>` | directory basename | Model ID advertised on `/v1/models` and `/health` |
+| `--served-model-name <NAME>` / `--model-id <NAME>` | directory basename | Model ID advertised on `/v1/models` and `/health` |
 | `--draft-k <auto\|N>` | `auto` | Speculative draft depth (`auto` = model max; `0` = disable; `0..=16`) |
 | `--dflash2-dir <DIR>` | auto sibling `../Qwen4-35B-A3B-Dflash2` | Optional `RadixArk/Qwen4-35B-A3B-Dflash2` drafter directory (`LOOM_DFLASH2_DIR`); automatically falls back to built-in Qwen4 `MTP` when absent |
 | `--no-warmup` | `false` | Disable automatic cold-start multi-domain prefill self-warmup on tiered MoE models (`LOOM_AUTO_WARMUP=0`; default `512` tokens, clamped `128..1024`) |
@@ -28,18 +28,21 @@ loom-server [MODEL_DIR] [OPTIONS]
 | `--cpu-cores <N>` | `0` (auto) | Physical CPU cores for MoE SpinPool |
 | `--pinned-budget-gib <N>` | `0` (auto) | Host pinned RAM cap in GiB |
 | `--max-layers <N>` | `0` (all) | Truncate model layers (debug only) |
-| `--chunk-size <N>` | `16384` | Max pure-prefill chunk size in tokens |
-| `--max-connections <N>` | `256` | Max concurrent HTTP connections (with Keep-Alive pressure shedding) |
+| `--chunk-size <N>` / `--prefill-chunk-size <N>` | `16384` | Max pure-prefill chunk size in tokens |
+| `--max-connections <N>` | `256` | Max concurrent open TCP / in-flight HTTP connections (excess sockets shed with `503`) |
 | `--host <ADDR>` / `--port <PORT>` | `127.0.0.1:8080` | HTTP bind host and port |
 | `--api-key <KEY>` | `LOOM_API_KEY` | Optional constant-time Bearer / `x-api-key` authentication on `/v1/*`, `/metrics`, `/system`, and `/hardware` (checked before `100 Continue` and before reading body; `/` and `/health` remain open for liveness probes) |
 | `--cors-allow-origin <ORIGINS>` | *(off by default)* (`LOOM_CORS_ALLOW_ORIGIN`) | Explicit comma-separated (or repeatable) browser CORS `Origin` allowlist (e.g. `http://localhost:5173`). Disabled by default so arbitrary web pages cannot call a local server. |
 | `--allowed-hosts <HOSTS>` | loopback + `--host` (`LOOM_ALLOWED_HOSTS`) | Extra comma-separated hostnames allowed in the HTTP `Host` header (anti-DNS-rebinding; unexpected `Host` returns `403 Forbidden`) |
+| `--log-format <text\|json>` | `text` | Structured log output format via `tracing-subscriber` |
+| `--override <KEY=VAL>` | *(repeatable)* | Pass a validated internal runtime/kernel override directly through `LoomEngineConfig.overrides[]` (highest precedence, zero process-env mutation) |
 | `-V`, `--version` / `-h`, `--help` | — | Print version or help message |
 
 ### Environment Variables
 
-- `LOOM_CACHE_DIR=<DIR>`: Override persistent user cache root (default `$XDG_CACHE_HOME/loominfer` or `~/.cache/loominfer`; stores Engram token maps under `engram/` and hot-expert profiles under `hotset/` with `0600` permissions without touching `<model_dir>`, and skips persistence cleanly rather than falling back to `/tmp` when unset).
+- `LOOM_CACHE_DIR=<DIR>`: Override persistent user cache root (default `$XDG_CACHE_HOME/loominfer` or `~/.cache/loominfer`; stores `0600` Engram v2 maps under `engram/` and hotset profiles under `hotset/` without touching `<model_dir>`, and skips persistence cleanly rather than falling back to `/tmp` when unset).
 - `LOOM_DFLASH2_DIR=<DIR>`: Explicit path to `Qwen4-35B-A3B-Dflash2` drafter directory (set `LOOM_QWEN4_DFLASH2=0` to force built-in `MTP`).
+- `LOOM_OVERRIDES=<K=V,...>`: Comma-separated validated internal algorithm/kernel overrides (see [Tuning & Configuration](TUNING.md)).
 - `LOOM_AUTO_WARMUP=1|0`: Enable/disable cold-start multi-domain prefill self-warmup on tiered MoE models (default `1`; override probe length via `LOOM_WARMUP_TOKENS=128..1024`, default `512`).
 - `LOOM_L3_CACHE_DIR=<DIR>`: Persistent directory for L3 Radix prefix cache.
 - `LOOM_API_KEY=<KEY>`: Default API key when `--api-key` is omitted.
@@ -145,6 +148,71 @@ curl --noproxy '*' http://127.0.0.1:8080/v1/messages \
   -H 'Content-Type: application/json' \
   -H 'anthropic-version: 2023-06-01' \
   -d '{"model":"Qwen4-35B-A3B-NVFP4","messages":[{"role":"user","content":"Hello!"}],"max_tokens":128}'
+```
+
+### Wire Response & Error Formats
+
+Non-streaming OpenAI Chat Completions (`POST /v1/chat/completions`, `stream: false`):
+
+```json
+{
+  "id": "chatcmpl-1a2b3c4d",
+  "object": "chat.completion",
+  "created": 1760000000,
+  "model": "Qwen4-35B-A3B-NVFP4",
+  "choices": [
+    {
+      "index": 0,
+      "message": { "role": "assistant", "content": "Hello!" },
+      "logprobs": null,
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 12,
+    "completion_tokens": 2,
+    "total_tokens": 14,
+    "prompt_tokens_details": { "cached_tokens": 0 },
+    "completion_tokens_details": { "reasoning_tokens": 0 }
+  }
+}
+```
+
+Streaming OpenAI Chat Completions SSE (`stream: true`):
+
+```text
+data: {"id":"chatcmpl-1a2b3c4d","object":"chat.completion.chunk","created":1760000000,"model":"Qwen4-35B-A3B-NVFP4","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-1a2b3c4d","object":"chat.completion.chunk","created":1760000000,"model":"Qwen4-35B-A3B-NVFP4","choices":[{"index":0,"delta":{"content":"Hello!"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-1a2b3c4d","object":"chat.completion.chunk","created":1760000000,"model":"Qwen4-35B-A3B-NVFP4","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+```
+
+OpenAI error envelope (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/models`):
+
+```json
+{
+  "error": {
+    "message": "'max_tokens' must be >= 1",
+    "type": "invalid_request_error",
+    "param": null,
+    "code": null
+  }
+}
+```
+
+Anthropic error envelope (`/v1/messages`):
+
+```json
+{
+  "type": "error",
+  "error": {
+    "type": "invalid_request_error",
+    "message": "max_tokens is required"
+  }
+}
 ```
 
 ---

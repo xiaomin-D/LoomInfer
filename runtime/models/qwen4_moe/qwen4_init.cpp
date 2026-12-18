@@ -1219,7 +1219,7 @@ LoomStatus Qwen4FlashModel::bind_nvfp4_experts() {
                                 (vram_used_bytes_ + slab_bytes + post_reserve <= l1_budget);
 
     if (fits_full_vram) {
-      /* Discrete CUDA Flagship (e.g. RTX 5090 32GB): upload full expert slab contiguously to VRAM! */
+      /* Discrete high-VRAM CUDA GPU: upload full expert slab contiguously to VRAM. */
       if (!d_expert_slab_.alloc(static_cast<size_t>(slab_bytes), &vram_used_bytes_)) {
         std::fprintf(stderr, "[Loom][Qwen4] ERROR: Failed to allocate %.2f GiB GPU VRAM for %s experts\n",
                      static_cast<double>(slab_bytes) / (1024.0 * 1024.0 * 1024.0), moe_tag.c_str());
@@ -1922,8 +1922,8 @@ LoomStatus Qwen4FlashModel::ensure_qsa_cache_capacity(Qwen4QsaSeqCache& c, int32
   /* ShuttleKV Tiering (Discrete GPUs):
    *   - Compressed indexer group keys (idx_k_grp, only 640 MiB at 1M ctx!) ALWAYS stay in L1 VRAM for GDDR7-speed top-2048 scoring!
    *   - Ring-buffered raw indexer keys (idx_k_raw, only 10 MiB total across 10 layers!) stay in L1 VRAM!
-   *   - K/V/SF stay in L1 VRAM while headroom allows (<=512K on 32GB RTX 5090), then transparently tier to L2 Mapped Host-Pinned RAM
-   *     (sparse top-2048 reads only 21 MiB/step over PCIe 5.0 -> true 1,048,576 context on a single 32GB GPU!). */
+   *   - K/V/SF stay in L1 VRAM while headroom allows, then transparently tier to L2 mapped host-pinned RAM
+   *     (sparse top-2048 reads only a small slice per step over PCIe, enabling 1M context on a single GPU). */
   bool use_host_kv = (!unified_memory_ && (force_shuttle_kv_ || force_host_kv || c.kv_host_mapped));
   if (!unified_memory_ && !use_host_kv) {
     uint64_t free_vram = 0, total_vram = 0;
@@ -2372,7 +2372,7 @@ LoomStatus Qwen4FlashModel::load(const LoomEngineConfig& cfg) {
       tc.qwen4_sm120_mxfp8;
   dense_proj_quant_ = sm120_mxfp8_active_ ? Qwen4DenseQuant::kRowFP8 : dense_quant_;
   /* Group-32 FP8 E4M3 QSA KV Cache + FP8 Attention (decoupled from dense weights: 1.88x smaller KV, ~2x decode KV BW,
-   * fits full 1M context in 14.1 GiB on both 48 GiB Mac UMA and RTX 5090; opt out with LOOM_QWEN4_KV_FP8=0 for BF16 KV). */
+   * fits long contexts in compact memory on both UMA and discrete GPUs; opt out with LOOM_QWEN4_KV_FP8=0 for BF16 KV). */
   qsa_kv_fp8_ = tc.qwen4_kv_fp8 && ((cfg_.head_dim & 31u) == 0u);
 
   /* Run ShuttlePaging hardware profile calibration (auto-selects 2-Tier UMA vs 3-Tier Discrete). */

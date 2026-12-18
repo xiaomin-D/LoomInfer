@@ -1682,7 +1682,7 @@ __global__ void hisparse_update_slot_map_gpu_kernel(
 }  // namespace
 
 /* ============================================================================
- * 5. Pure-C Exported Entry Points (loom_cuda_ops.h)
+ * 5. Internal CUDA Entry Points (wired via LoomExtHy4Ops)
  * ============================================================================ */
 
 extern "C" {

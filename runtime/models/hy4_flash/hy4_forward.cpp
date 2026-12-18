@@ -628,7 +628,7 @@ LoomStatus Hy4FlashModel::decode_verify(const LoomDecodeBatchDesc& batch,
     });
     if (spec_st != LOOM_OK) return spec_st;
 
-    /* 6. Zero-Bubble Pure Copy-Engine Async Shuttle Promotion (HorizonVM 3-tier L2/L3 resolver!). */
+    /* 6. Async copy-engine shuttle promotion (3-tier L2/L3 resolver). */
     const uint64_t t_pr0 = profile_enabled_ ? pal::monotonic_ns() : 0;
     const uint32_t n_prom = launch_async_promote(/*is_prefill=*/false, 0u, 256u);
     const double prom_ms = profile_enabled_ ? (static_cast<double>(pal::monotonic_ns() - t_pr0) / 1e6) : 0.0;

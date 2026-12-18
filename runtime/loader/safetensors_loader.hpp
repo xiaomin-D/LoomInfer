@@ -148,7 +148,7 @@ struct LoaderOptions {
   uint32_t max_layers_override = 0;   /* 0 = all layers; N = skip {model.}layers.{L>=N}.* */
   uint32_t mtp_expert_layer_base = UINT32_MAX; /* If != UINT32_MAX, pack mtp.{M}.ffn.experts.* under layer_id = base + M */
   uint64_t pinned_budget_bytes = 0;   /* 0 = unlimited; else cap pinned bytes (or hard slab cap if !allow_partial_pinning) */
-  uint64_t expert_ram_budget_bytes = 0; /* 0 = unlimited (full L2 slab); >0 & < total -> HorizonVM L3 O_DIRECT mode */
+  uint64_t expert_ram_budget_bytes = 0; /* 0 = unlimited (full L2 slab); >0 & < total -> L3 O_DIRECT mode */
 };
 
 struct LoaderStats {
@@ -182,7 +182,7 @@ struct LoaderStats {
  *   3. Keep Engram embedding shards zero-copy mmap'd (MADV_RANDOM) with zero host RAM copy.
  *   4. Pack scattered ModelOpt NVFP4 routed expert tensors (gate/up/down weight + E4M3 scale + F32
  *      weight_scale_2 / input_scale) into a contiguous 2MB-HugePage pinned host slab for single-DMA
- *      PCIe 5.0 transfers and sequential 9950X AVX-512 Decode reads.
+ *      PCIe transfers and sequential AVX-512 decode reads.
  */
 class SafetensorsLoader {
  public:
@@ -225,7 +225,7 @@ class SafetensorsLoader {
   const std::vector<PackedExpertSlot>& packed_experts() const { return packed_experts_; }
   const PackedExpertSlot* find_packed_expert(uint32_t layer_id, uint32_t expert_id) const;
 
-  /* HorizonVM L3 NVMe tiered expert accessors (active when total experts exceed expert_ram_budget_bytes). */
+  /* L3 NVMe tiered expert accessors (active when total experts exceed expert_ram_budget_bytes). */
   bool is_experts_l3_tiered() const { return stats_.experts_l3_tiered; }
   uint64_t l3_expert_slot_bytes() const { return stats_.l3_expert_slot_bytes; }
   const std::vector<ExpertL3Source>& expert_l3_sources() const { return expert_l3_sources_; }

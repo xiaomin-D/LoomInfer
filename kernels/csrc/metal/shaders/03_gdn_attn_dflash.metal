@@ -766,7 +766,7 @@ kernel void gqa_attn_fp8_gqa2_k(
  * 3b. Metal 4 GQA-8 Split-K Long-Context Decode Attention (D == 256, Hq == Hkv * 8)
  *
  * Cuts KV DRAM traffic 4x vs gqa2 (loads each K/V row ONCE into threadgroup memory
- * for all 8 Q heads!) and scales TG occupancy from 8 -> 32..256 TGs across M5 Pro!
+ * for all 8 Q heads) and scales threadgroup occupancy from 8 to 32..256 TGs on Apple Silicon.
  * Deterministic ascending split-K merge guarantees 100% 0-ULP T=1 == T=8 parity.
  * ============================================================================ */
 struct GqaSplitKParams {

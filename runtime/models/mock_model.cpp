@@ -313,7 +313,7 @@ class MockModel final : public ILoomModel {
       }
     }
 #else
-    const char* fi = nullptr;
+    [[maybe_unused]] const char* fi = nullptr;
 #endif
 
     for (uint32_t i = 0; i < B; ++i) {

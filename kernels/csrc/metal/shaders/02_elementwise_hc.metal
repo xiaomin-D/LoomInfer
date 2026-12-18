@@ -619,7 +619,7 @@ inline void hc_up_mix_fp8_tm_impl(
 
     /* Coalesced 16-lane-per-row FP8 E4M3 up+mix (2 rows/SG = 8 rows/TG = 256 TGs, native half4 FMA -> FP32 accum!):
      * Lanes 0..15 read row d (256B contiguous) and lanes 16..31 read row d+1 (256B contiguous) = 512B/SG load.
-     * 100% 0-ULP bit-exact T=1..8 with 2x higher GPU grid occupancy on Apple M5 Pro! */
+     * 0-ULP bit-exact for T=1..8 with higher GPU grid occupancy on Apple Silicon Metal 4. */
     int half_sg = int(simd_lane >> 4);
     int lane16 = int(simd_lane & 15u);
     int d = int(tgid) * 8 + int(simd_id) * 2 + half_sg;
