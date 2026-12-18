@@ -198,17 +198,24 @@ if [ "${DUMMY}" -eq 0 ]; then
   fi
   MODEL_NAME="${SERVED_NAME:-$(basename "${MODEL_DIR}")}"
 
-  # DeepSeek-V4.1-Flash: enable default L3 cache (Engram token map is generated natively in C++20, zero Python!).
+  # DeepSeek-V4.1-Flash: enable default L3 cache under the unified loominfer cache root.
   if loom_prepare_dsv41_model "${MODEL_DIR}"; then
     if [ -z "${L3_CACHE_DIR}" ]; then
-      L3_CACHE_DIR="${HOME}/.cache/loom_l3"
-      mkdir -p "${L3_CACHE_DIR}"
+      CACHE_ROOT="${LOOM_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME}/.cache}/loominfer}"
+      L3_CACHE_DIR="${CACHE_ROOT}/shuttle_l3"
+      if [ ! -d "${L3_CACHE_DIR}" ]; then
+        mkdir -p "${L3_CACHE_DIR}"
+        chmod 0700 "${L3_CACHE_DIR}"
+      fi
     fi
   fi
 fi
 
 if [ -n "${L3_CACHE_DIR}" ]; then
-  mkdir -p "${L3_CACHE_DIR}"
+  if [ ! -d "${L3_CACHE_DIR}" ]; then
+    mkdir -p "${L3_CACHE_DIR}"
+    chmod 0700 "${L3_CACHE_DIR}"
+  fi
   export LOOM_L3_CACHE_DIR="${L3_CACHE_DIR}"
 fi
 

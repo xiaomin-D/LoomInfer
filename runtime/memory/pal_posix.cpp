@@ -138,12 +138,25 @@ FileHandle open_readwrite(const std::string& path, bool truncate) {
   return kInvalidFileHandle;
 }
 
+FileHandle open_readwrite_exclusive(const std::string& path) {
+  int flags = O_CREAT | O_EXCL | O_RDWR;
+#ifdef O_NOFOLLOW
+  flags |= O_NOFOLLOW;
+#endif
+  const int fd = ::open(path.c_str(), flags, 0600);
+  if (fd >= 0) {
+    (void)::fchmod(fd, 0600);
+    return static_cast<FileHandle>(fd);
+  }
+  return kInvalidFileHandle;
+}
+
 FileHandle open_readonly_direct(const std::string& path) {
 #if defined(__linux__) && defined(O_DIRECT)
-  int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+  int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_NOFOLLOW);
   if (fd >= 0) return static_cast<FileHandle>(fd);
 #elif defined(__APPLE__) && defined(F_NOCACHE)
-  int fd = ::open(path.c_str(), O_RDONLY);
+  int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW);
   if (fd >= 0) {
     ::fcntl(fd, F_NOCACHE, 1);
   #ifdef F_RDAHEAD
@@ -154,6 +167,15 @@ FileHandle open_readonly_direct(const std::string& path) {
 #endif
   (void)path;
   return kInvalidFileHandle;
+}
+
+bool same_file(FileHandle a, FileHandle b) {
+  const int fa = to_posix_fd(a);
+  const int fb = to_posix_fd(b);
+  if (fa < 0 || fb < 0) return false;
+  struct stat sa{}, sb{};
+  if (::fstat(fa, &sa) != 0 || ::fstat(fb, &sb) != 0) return false;
+  return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
 }
 
 void close_file(FileHandle fd) {

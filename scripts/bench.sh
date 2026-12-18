@@ -156,7 +156,10 @@ fi
 [ -n "${VRAM_BUDGET}" ] && export LOOM_VRAM_BUDGET_GIB="${VRAM_BUDGET}"
 [ -n "${RAM_BUDGET}" ] && export LOOM_RAM_BUDGET_GIB="${RAM_BUDGET}"
 if [ -n "${L3_CACHE_DIR}" ]; then
-  mkdir -p "${L3_CACHE_DIR}"
+  if [ ! -d "${L3_CACHE_DIR}" ]; then
+    mkdir -p "${L3_CACHE_DIR}"
+    chmod 0700 "${L3_CACHE_DIR}"
+  fi
   export LOOM_L3_CACHE_DIR="${L3_CACHE_DIR}"
 fi
 if [ "${LOOM_OS}" = "Darwin" ]; then

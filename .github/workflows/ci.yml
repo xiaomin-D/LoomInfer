@@ -32,7 +32,7 @@ jobs:
       - name: Python syntax check
         run: PYTHONPYCACHEPREFIX=/tmp/loom_pycache python3 -m py_compile scripts/*.py tests/*.py
 
-      - name: Repository hygiene (zero legacy symbols & AppleDouble files)
+      - name: Repository hygiene & doc links
         run: |
           BAD_LEGACY="dm""tp"
           BAD_OLD="stra""ta|stra""tum"
@@ -48,9 +48,11 @@ jobs:
             echo "ERROR: AppleDouble ._* file found!" >&2
             exit 1
           fi
+          python3 scripts/perf_lint.py --self-test
+          python3 scripts/perf_lint.py --doc-links-only
 
   macos-arm64-metal:
-    name: macOS ARM64 (Metal 4 + Rust + Smoke)
+    name: macOS ARM64 (Metal MSL 3.1 + Rust + Smoke)
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -67,17 +69,17 @@ jobs:
 
       - name: Configure & build C++/Metal runtime
         run: |
-          cmake -S . -B build_mac -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B build_mac -G Ninja -DCMAKE_BUILD_TYPE=Release -DLOOM_BUILD_TESTS=ON
           cmake --build build_mac -j "$(sysctl -n hw.ncpu)"
 
       - name: Run C++/Metal CTest (MTL_DEBUG_LAYER=1)
-        run: DYLD_LIBRARY_PATH="$PWD/build_mac" MTL_DEBUG_LAYER=1 ctest --test-dir build_mac --output-on-failure
+        run: DYLD_LIBRARY_PATH="$PWD/build_mac" MTL_DEBUG_LAYER=1 ctest --test-dir build_mac --output-on-failure --no-tests=error
 
       - name: Rust clippy & workspace tests
         run: |
-          LOOM_BUILD_DIR="$PWD/build_mac" cargo clippy --workspace --all-targets -- -D warnings
-          DYLD_LIBRARY_PATH="$PWD/build_mac" LOOM_BUILD_DIR="$PWD/build_mac" RUSTFLAGS="-D warnings" cargo test --workspace
-          LOOM_BUILD_DIR="$PWD/build_mac" RUSTFLAGS="-D warnings" cargo build --release --workspace
+          LOOM_BUILD_DIR="$PWD/build_mac" cargo clippy --locked --workspace --all-targets -- -D warnings
+          DYLD_LIBRARY_PATH="$PWD/build_mac" LOOM_BUILD_DIR="$PWD/build_mac" RUSTFLAGS="-D warnings" cargo test --locked --workspace
+          LOOM_BUILD_DIR="$PWD/build_mac" RUSTFLAGS="-D warnings" cargo build --release --locked --workspace
 
       - name: Live 8-point HTTP/SSE API compliance smoke test
         run: ./scripts/smoke_api.sh --no-auto-build
@@ -120,17 +122,17 @@ jobs:
 
       - name: Configure & build CPU-only C++ runtime
         run: |
-          cmake -S . -B build_cpu -G Ninja -DCMAKE_BUILD_TYPE=Release -DLOOM_ENABLE_CUDA=OFF -DLOOM_NATIVE_CPU=OFF
+          cmake -S . -B build_cpu -G Ninja -DCMAKE_BUILD_TYPE=Release -DLOOM_BUILD_TESTS=ON -DLOOM_ENABLE_CUDA=OFF -DLOOM_NATIVE_CPU=OFF
           cmake --build build_cpu -j "$(nproc)"
 
       - name: Run C++ CTest
-        run: ctest --test-dir build_cpu --output-on-failure
+        run: ctest --test-dir build_cpu --output-on-failure --no-tests=error
 
       - name: Rust clippy & workspace tests
         run: |
-          LOOM_BUILD_DIR="$PWD/build_cpu" cargo clippy --workspace --all-targets -- -D warnings
-          LOOM_BUILD_DIR="$PWD/build_cpu" RUSTFLAGS="-D warnings" cargo test --workspace
-          LOOM_BUILD_DIR="$PWD/build_cpu" RUSTFLAGS="-D warnings" cargo build --release --workspace
+          LOOM_BUILD_DIR="$PWD/build_cpu" cargo clippy --locked --workspace --all-targets -- -D warnings
+          LOOM_BUILD_DIR="$PWD/build_cpu" RUSTFLAGS="-D warnings" cargo test --locked --workspace
+          LOOM_BUILD_DIR="$PWD/build_cpu" RUSTFLAGS="-D warnings" cargo build --release --locked --workspace
 
       - name: Live 8-point HTTP/SSE API compliance smoke test
         run: LOOM_BUILD_DIR="$PWD/build_cpu" ./scripts/smoke_api.sh --no-auto-build
@@ -173,16 +175,32 @@ jobs:
           sudo ln -sfn /usr/local/cuda-12.9 /usr/local/cuda
           echo "/usr/local/cuda-12.9/bin" >> "$GITHUB_PATH"
 
-      - name: Checkout CUTLASS 4.0 headers
+      - name: Cache CUTLASS 4.0 headers
+        id: cache-cutlass
+        uses: actions/cache@v4
+        with:
+          path: kernels/third_party/cutlass
+          key: cutlass-b995f933179c22d3fe0d871c3a53d11e4681950f
+
+      - name: Checkout CUTLASS 4.0 headers (pinned SHA)
         run: |
-          git clone --depth 1 --branch v4.0.0 https://github.com/NVIDIA/cutlass.git kernels/third_party/cutlass
+          EXPECTED_SHA=b995f933179c22d3fe0d871c3a53d11e4681950f
+          CUR_SHA="$(git -C kernels/third_party/cutlass rev-parse HEAD 2>/dev/null || true)"
+          if [ "${CUR_SHA}" != "${EXPECTED_SHA}" ]; then
+            rm -rf kernels/third_party/cutlass
+            git init kernels/third_party/cutlass
+            git -C kernels/third_party/cutlass remote add origin https://github.com/NVIDIA/cutlass.git
+            git -C kernels/third_party/cutlass fetch --depth 1 origin "${EXPECTED_SHA}"
+            git -C kernels/third_party/cutlass checkout --detach FETCH_HEAD
+          fi
+          test "$(git -C kernels/third_party/cutlass rev-parse HEAD)" = "${EXPECTED_SHA}"
 
       - name: Build CUDA SM120 runtime & run 0-spill cubin-audit
         run: |
           mkdir -p /tmp/cuda_stub_link
           ln -sf /usr/local/cuda-12.9/lib64/stubs/libcuda.so /tmp/cuda_stub_link/libcuda.so.1
           cmake -S . -B build_cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DLOOM_ENABLE_CUDA=ON -DLOOM_NATIVE_CPU=OFF -DCMAKE_CUDA_ARCHITECTURES=120a \
+            -DLOOM_BUILD_TESTS=ON -DLOOM_ENABLE_CUDA=ON -DLOOM_NATIVE_CPU=OFF -DCMAKE_CUDA_ARCHITECTURES=120a \
             -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath-link,/tmp/cuda_stub_link"
           cmake --build build_cuda -j "$(nproc)"
           python3 scripts/perf_lint.py --cubin-audit build_cuda/libloom_cuda_ops.so

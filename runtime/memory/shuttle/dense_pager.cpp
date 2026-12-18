@@ -1,12 +1,16 @@
 #include "memory/shuttle_pager.hpp"
+#include "memory/cache_paths.hpp"
 #include "memory/shuttle/shuttle_io_util.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <thread>
+#include <vector>
 
 namespace loom::memory {
 
@@ -59,8 +63,9 @@ bool ShuttlePager::register_dense_layer(uint32_t layer_id,
     chosen = Tier::kL2HostRam;
   } else if (prefer_spill_dsa_first_ && !is_swa &&
              (stats_.layers_l1_bytes + blob_bytes > l1_layer_budget_ ||
-              (l1_layer_budget_ > 0 && stats_.layers_l1_bytes + (num_layers - layer_id) * (95ULL * 1024 * 1024) >
-                                           l1_layer_budget_))) {
+              (l1_layer_budget_ > 0 &&
+               stats_.layers_l1_bytes + static_cast<uint64_t>(num_layers - layer_id) * blob_bytes >
+                   l1_layer_budget_))) {
     chosen = Tier::kL2HostRam;
   } else if (stats_.layers_l1_bytes + blob_bytes > l1_layer_budget_) {
     chosen = Tier::kL2HostRam;
@@ -103,20 +108,58 @@ bool ShuttlePager::register_dense_layer(uint32_t layer_id,
   }
 
   if (!pal::is_valid_file(l3_layers_wr_fd_)) {
-    std::string dir = hw_.l3_cache_dir.empty() ? pal::temp_dir() : hw_.l3_cache_dir;
+    std::string dir = hw_.l3_cache_dir;
+    if (dir.empty()) {
+      const std::string root = loom_cache_root();
+      if (root.empty()) {
+        std::fprintf(stderr,
+                     "[Loom][Shuttle] ERROR: L3 layer spill requires LOOM_L3_CACHE_DIR or a writable cache root\n");
+        return false;
+      }
+      dir = root + "/shuttle_l3";
+    }
+    static std::atomic<uint64_t> g_l3_spill_seq{0};
+    const std::string probe_path = dir + "/.loom_spill_probe";
+    if (!ensure_cache_parent_dir(probe_path)) {
+      std::fprintf(stderr, "[Loom][Shuttle] ERROR: Failed to create private L3 spill directory %s\n",
+                   dir.c_str());
+      l3_layers_path_.clear();
+      return false;
+    }
+    const unsigned long long pid = static_cast<unsigned long long>(pal::current_pid());
+    const unsigned long long nonce = static_cast<unsigned long long>(pal::monotonic_ns());
+    l3_layers_wr_fd_ = pal::kInvalidFileHandle;
+    for (int attempt = 0; attempt < 64; ++attempt) {
+      const uint64_t seq = g_l3_spill_seq.fetch_add(1u, std::memory_order_relaxed);
+      char fname[160];
+      std::snprintf(fname, sizeof(fname), "/shuttle_layers_l3_%llu_%llu_%llu.bin",
+                    pid, nonce, static_cast<unsigned long long>(seq));
+      l3_layers_path_ = dir + fname;
+      l3_layers_wr_fd_ = pal::open_readwrite_exclusive(l3_layers_path_);
+      if (pal::is_valid_file(l3_layers_wr_fd_)) {
+        break;
+      }
+    }
     std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    char fname[128];
-    std::snprintf(fname, sizeof(fname), "/shuttle_layers_l3_%llu.bin",
-                  static_cast<unsigned long long>(pal::current_pid()));
-    l3_layers_path_ = dir + fname;
-    l3_layers_wr_fd_ = pal::open_readwrite(l3_layers_path_, /*truncate=*/true);
     if (!pal::is_valid_file(l3_layers_wr_fd_)) {
       std::fprintf(stderr, "[Loom][Shuttle] ERROR: Failed to create L3 layer spill file %s\n",
                    l3_layers_path_.c_str());
+      l3_layers_path_.clear();
       return false;
     }
     l3_layers_direct_fd_ = pal::open_readonly_direct(l3_layers_path_);
+    if (pal::is_valid_file(l3_layers_direct_fd_) &&
+        !pal::same_file(l3_layers_wr_fd_, l3_layers_direct_fd_)) {
+      pal::close_file(l3_layers_direct_fd_);
+      l3_layers_direct_fd_ = pal::kInvalidFileHandle;
+    }
+    /* Unlink immediately after opening both handles so the OS reclaims spill storage even on crash.
+     * Keep l3_layers_path_ when remove() fails (e.g. WSL2 DrvFS/NFS busy open fd) so reset() retries
+     * deletion after closing the descriptors. */
+    std::filesystem::remove(l3_layers_path_, ec);
+    if (!ec) {
+      l3_layers_path_.clear();
+    }
     l3_layers_cursor_ = 0;
   }
 

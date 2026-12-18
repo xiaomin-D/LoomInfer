@@ -169,7 +169,7 @@ fi
 HOME_PHYS="$(normalize_path "${HOME}")"
 case "${PREFIX}" in
   /|/usr|/usr/local|/opt|/tmp|/private/tmp|/var|/private/var|/etc|/private/etc|/bin|/sbin|"${HOME}"|"${HOME}/.local"|"${HOME_PHYS}"|"${HOME_PHYS}/.local")
-    echo "[loominfer-install] ERROR: Refusing unsafe --prefix '${PREFIX}' (use a dedicated directory such as ~/.local/loominfer)." >&2
+    echo "[loom-install] ERROR: Refusing unsafe --prefix '${PREFIX}' (use a dedicated directory such as ~/.local/loominfer)." >&2
     exit 2
     ;;
 esac
@@ -192,8 +192,8 @@ is_replaceable_existing_target() {
   fi
   if [ -n "${existing_entries}" ]; then
     if [ ! -f "${target}/bin/loom-server" ] || [ ! -d "${target}/lib" ]; then
-      echo "[loominfer-install] ERROR: Refusing to overwrite non-empty non-LoomInfer directory '${label}'." >&2
-      echo "[loominfer-install]        Pass a dedicated directory (e.g. --prefix \"${label}/loominfer\")." >&2
+      echo "[loom-install] ERROR: Refusing to overwrite non-empty non-LoomInfer directory '${label}'." >&2
+      echo "[loom-install]        Pass a dedicated directory (e.g. --prefix \"${label}/loominfer\")." >&2
       return 1
     fi
   fi
@@ -214,7 +214,7 @@ has_nvidia_cuda_env() {
     || [ -x /usr/lib/wsl/lib/nvidia-smi ] \
     || [ -e /dev/nvidia0 ] \
     || [ -f /usr/local/cuda/lib64/libcudart.so.12 ] \
-    || [ -f /usr/local/cuda-12.9/lib64/libcudart.so.12 ]
+    || compgen -G "/usr/local/cuda-12.*/lib64/libcudart.so.12" >/dev/null 2>&1
 }
 
 OS_RAW="$(uname -s)"
@@ -547,7 +547,7 @@ if [ -n "${FROM_DIR}" ]; then
       }
     ' || true)"
     if [ -z "${MATCH}" ]; then
-      echo "[loominfer-install] ERROR: No loominfer-*-${PLATFORM}.tar.gz found in ${FROM_DIR}" >&2
+      echo "[loom-install] ERROR: No loominfer-*-${PLATFORM}.tar.gz found in ${FROM_DIR}" >&2
       exit 1
     fi
     TARBALL="$(basename "${MATCH}")"

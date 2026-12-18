@@ -222,7 +222,7 @@ if [ "${DO_BUILD}" -eq 1 ]; then
   LOOM_RELEASE_RPATH="${RELEASE_RPATH_MODE}" \
   CARGO_TARGET_DIR="${PKG_CARGO_TARGET}" \
   RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-D warnings" \
-    cargo build --release --bin loom-server --manifest-path "${LOOM_ROOT}/Cargo.toml"
+    cargo build --release --locked --bin loom-server --manifest-path "${LOOM_ROOT}/Cargo.toml"
   SERVER_SRC_BIN="${PKG_CARGO_TARGET}/release/loom-server"
 elif [ -x "${PKG_CARGO_TARGET}/release/loom-server" ]; then
   SERVER_SRC_BIN="${PKG_CARGO_TARGET}/release/loom-server"
@@ -293,7 +293,7 @@ done
 cp "${LOOM_ROOT}/loom.toml.example" "${PKG_DIR}/loom.toml.example"
 cp "${LOOM_ROOT}/README.md" "${PKG_DIR}/README.md"
 cp "${LOOM_ROOT}/LICENSE" "${PKG_DIR}/LICENSE"
-for opt_root_doc in README_zh.md CONTRIBUTING.md AGENTS.md; do
+for opt_root_doc in README_zh.md CONTRIBUTING.md; do
   if [ -f "${LOOM_ROOT}/${opt_root_doc}" ]; then
     cp "${LOOM_ROOT}/${opt_root_doc}" "${PKG_DIR}/${opt_root_doc}"
     chmod 644 "${PKG_DIR}/${opt_root_doc}"
@@ -353,214 +353,12 @@ if [ -n "${forbidden_staged}" ]; then
   exit 1
 fi
 
-# Verify ALL relative markdown/HTML/reference-style links (including docs/*.md and assets/*)
-# across all staged top-level *.md (README.md, README_zh.md, CONTRIBUTING.md, ...) and docs/*.md
-# resolve to existing files inside the tarball (ignoring fenced code blocks, inline code, and external URLs).
+# Verify all relative markdown/HTML/reference-style links inside the staged package.
 if ! command -v python3 >/dev/null 2>&1; then
   echo "[package] ERROR: python3 is required to verify staged documentation and asset links." >&2
   exit 1
 fi
-python3 - "${PKG_DIR}" <<'PY'
-import pathlib
-import re
-import sys
-import urllib.parse
-
-pkg_root = pathlib.Path(sys.argv[1]).resolve()
-md_files = sorted(p for p in pkg_root.glob("*.md") if p.is_file())
-docs_dir = pkg_root / "docs"
-if docs_dir.is_dir():
-    md_files.extend(sorted(p for p in docs_dir.glob("*.md") if p.is_file()))
-
-
-def strip_fenced_code_blocks(text: str) -> str:
-    out = []
-    fence_char = None
-    fence_len = 0
-    for line in text.splitlines():
-        m = re.match(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$", line)
-        if m:
-            run = m.group(1)
-            rest = m.group(2)
-            if fence_char is None:
-                # CommonMark: info string for backtick fences cannot contain backticks.
-                if run[0] == "~" or "`" not in rest:
-                    fence_char = run[0]
-                    fence_len = len(run)
-                    out.append("")
-                    continue
-            elif run[0] == fence_char and len(run) >= fence_len and rest.strip() == "":
-                fence_char = None
-                fence_len = 0
-                out.append("")
-                continue
-        if fence_char is None:
-            out.append(line)
-        else:
-            out.append("")
-    return "\n".join(out)
-
-
-def strip_inline_code_and_html_code(text: str) -> str:
-    # Strip CommonMark backtick inline code spans first (matching exact backtick run lengths)
-    # so literal `<code>` tags inside backticks cannot swallow text before a later `</code>`.
-    out = []
-    i = 0
-    n = len(text)
-    while i < n:
-        if text[i] == "`":
-            j = i
-            while j < n and text[j] == "`":
-                j += 1
-            run = text[i:j]
-            k = text.find(run, j)
-            while k != -1:
-                before_ok = (k == 0 or text[k - 1] != "`")
-                after_ok = (k + len(run) == n or text[k + len(run)] != "`")
-                if before_ok and after_ok:
-                    break
-                k = text.find(run, k + 1)
-            if k != -1:
-                i = k + len(run)
-                continue
-            out.append(run)
-            i = j
-        else:
-            out.append(text[i])
-            i += 1
-    stripped = "".join(out)
-    # Then strip HTML <pre>...</pre> and <code>...</code> blocks.
-    return re.sub(r"<(pre|code)\b[^>]*>.*?</\1>", "", stripped, flags=re.IGNORECASE | re.DOTALL)
-
-
-def extract_markdown_targets(text: str):
-    # Scan every `](...)` destination (handles nested `[![alt](img)](doc)` cleanly).
-    targets = []
-    i = 0
-    n = len(text)
-    while i < n - 1:
-        if text[i] == "]" and text[i + 1] == "(":
-            # Skip escaped `\](`.
-            bs = 0
-            p = i - 1
-            while p >= 0 and text[p] == "\\":
-                bs += 1
-                p -= 1
-            if bs % 2 == 1:
-                i += 2
-                continue
-            j = i + 2
-            while j < n and text[j] in " \t":
-                j += 1
-            if j >= n:
-                break
-            if text[j] == "<":
-                end = text.find(">", j + 1)
-                if end != -1:
-                    targets.append(text[j + 1 : end])
-                    i = end + 1
-                    continue
-            depth = 1
-            start = j
-            while j < n and depth > 0:
-                ch = text[j]
-                if ch == "\n":
-                    break
-                if ch == "\\" and j + 1 < n:
-                    j += 2
-                    continue
-                if ch == "(":
-                    depth += 1
-                elif ch == ")":
-                    depth -= 1
-                    if depth == 0:
-                        break
-                j += 1
-            if depth == 0:
-                raw = text[start:j].strip()
-                if raw:
-                    dest = raw.split()[0]
-                    targets.append(dest)
-                i = j + 1
-                continue
-        i += 1
-    return targets
-
-
-def extract_html_targets(text: str):
-    targets = []
-    for m in re.finditer(r"""\b(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)')""", text, re.IGNORECASE):
-        val = m.group(1) if m.group(1) is not None else m.group(2)
-        if val is not None:
-            targets.append(val.strip())
-    for m in re.finditer(r"""\bsrcset\s*=\s*(?:"([^"]*)"|'([^']*)')""", text, re.IGNORECASE):
-        val = m.group(1) if m.group(1) is not None else m.group(2)
-        if val is not None:
-            for item in val.split(","):
-                cand = item.strip().split()[0] if item.strip() else ""
-                if cand:
-                    targets.append(cand)
-    return targets
-
-
-def extract_ref_link_targets(text: str):
-    # Parse Markdown reference-style link definitions outside code fences, e.g.:
-    #   [fig]: assets/diagram.svg "Optional title"
-    #   [doc]: <docs/ARCH.md#sec>
-    targets = []
-    for line in text.splitlines():
-        m = re.match(r"^[ \t]*\[[^\]\n]+\]:[ \t]*(?:<([^>\n]+)>|([^\s]+))", line)
-        if m:
-            val = m.group(1) if m.group(1) is not None else m.group(2)
-            if val:
-                targets.append(val.strip())
-    return targets
-
-
-scheme_re = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
-errors = []
-checked = 0
-
-for md_file in md_files:
-    rel_src = md_file.relative_to(pkg_root).as_posix()
-    raw_text = md_file.read_text(encoding="utf-8")
-    no_fences = strip_fenced_code_blocks(raw_text)
-    cleaned = strip_inline_code_and_html_code(no_fences)
-    raw_targets = (
-        extract_markdown_targets(cleaned)
-        + extract_html_targets(cleaned)
-        + extract_ref_link_targets(cleaned)
-    )
-    for raw in raw_targets:
-        if not raw or raw.startswith("#") or raw.startswith("//") or scheme_re.match(raw):
-            continue
-        path_part = raw.split("#", 1)[0].split("?", 1)[0].strip()
-        if not path_part:
-            continue
-        path_part = urllib.parse.unquote(path_part)
-        if path_part.startswith("/"):
-            errors.append(f"{rel_src}: absolute link '{raw}' is not relocatable inside release tarball")
-            continue
-        resolved = (md_file.parent / path_part).resolve()
-        try:
-            resolved.relative_to(pkg_root)
-        except ValueError:
-            errors.append(f"{rel_src}: relative link '{raw}' escapes release package root")
-            continue
-        checked += 1
-        if not resolved.is_file():
-            errors.append(
-                f"{rel_src}: relative link '{raw}' -> '{resolved.relative_to(pkg_root).as_posix()}' is missing from staged package"
-            )
-
-if errors:
-    print("[package] ERROR: Broken documentation/asset link(s) detected in staged package:", file=sys.stderr)
-    for err in errors:
-        print(f"  - {err}", file=sys.stderr)
-    sys.exit(1)
-
-print(f"[package] Verified {checked} relative doc/asset link(s) across {len(md_files)} staged markdown file(s).")
-PY
+python3 "${LOOM_ROOT}/scripts/perf_lint.py" --doc-links-only --root "${PKG_DIR}"
 
 echo "[package] Patching & auditing dynamic library paths for ${PLATFORM}..."
 if [ "${LOOM_OS}" = "Darwin" ]; then

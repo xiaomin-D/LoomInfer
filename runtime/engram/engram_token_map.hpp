@@ -32,7 +32,7 @@ bool load_engram_token_map_file(const std::string& path,
                                 TokenMapResult& out);
 
 /* Generate compressed Engram token map natively in pure C++20 from <model_dir>/tokenizer.json
- * (zero Python runtime). Matches build_dsv41_engram_map.py byte-for-byte. */
+ * (zero Python runtime). */
 bool build_engram_token_map_from_model_dir(const std::string& model_dir,
                                            uint32_t min_vocab_size,
                                            TokenMapResult& out,

@@ -5,7 +5,7 @@ use std::env;
 use std::path::Path;
 use std::process;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct CliConfig {
     pub(crate) model_dir: String,
     pub(crate) config_toml_path: Option<String>,
@@ -28,6 +28,34 @@ pub(crate) struct CliConfig {
     pub(crate) max_connections: usize,
     pub(crate) host: String,
     pub(crate) port: u16,
+}
+
+impl std::fmt::Debug for CliConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CliConfig")
+            .field("model_dir", &self.model_dir)
+            .field("config_toml_path", &self.config_toml_path)
+            .field("device_id", &self.device_id)
+            .field("served_model_name", &self.served_model_name)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("cors_allow_origins", &self.cors_allow_origins)
+            .field("allowed_hosts", &self.allowed_hosts)
+            .field("dummy_weights", &self.dummy_weights)
+            .field("max_layers", &self.max_layers)
+            .field("cpu_cores", &self.cpu_cores)
+            .field("pinned_budget_gib", &self.pinned_budget_gib)
+            .field("draft_k", &self.draft_k)
+            .field("dflash2_dir", &self.dflash2_dir)
+            .field("no_warmup", &self.no_warmup)
+            .field("dense_quant", &self.dense_quant)
+            .field("vram_budget_gib", &self.vram_budget_gib)
+            .field("ram_budget_gib", &self.ram_budget_gib)
+            .field("prefill_chunk_size", &self.prefill_chunk_size)
+            .field("max_connections", &self.max_connections)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .finish()
+    }
 }
 
 fn parse_csv_env(var_name: &str) -> Vec<String> {

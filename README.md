@@ -136,7 +136,7 @@ make doctor && make build && make serve-dummy
 - **[Architecture](docs/ARCHITECTURE.md) & [Request Flow](docs/REQUEST_FLOW.md)** — `ShuttlePaging`, C11 ABI, and execution pipeline
 - **[CLI & API Reference](docs/CLI_AND_API.md) & [Config Example](loom.toml.example)** — Flags, endpoints, and `loom.toml`
 - **[Benchmarks](docs/BENCHMARKS.md), [Precision](docs/PRECISION.md) & [Tuning](docs/TUNING.md)** — Measurements, consistency rules, and configuration reference
-- **[Contributing](CONTRIBUTING.md) & [Agent Guide](AGENTS.md)** — Development workflow, quality gates, and coding-agent conventions
+- **[Contributing](CONTRIBUTING.md)** — Development workflow, quality gates, and PR checklist
 
 ## License
 
