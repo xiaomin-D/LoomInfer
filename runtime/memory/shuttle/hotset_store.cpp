@@ -8,6 +8,7 @@
 #include <limits>
 
 #include "memory/pal.hpp"
+#include "runtime/checksum.hpp"
 
 namespace loom::memory {
 
@@ -16,25 +17,12 @@ namespace {
 constexpr double kEmaAlpha = 0.999; /* Half-life ~693 committed decode tokens (cross-prompt Zipfian core) */
 constexpr double kRenormThresh = 1e12;
 
-uint32_t crc32_update_bytes(uint32_t crc, const uint8_t* p, size_t n) {
-  uint32_t c = ~crc;
-  for (size_t i = 0; i < n; ++i) {
-    c ^= static_cast<uint32_t>(p[i]);
-    for (int b = 0; b < 8; ++b) {
-      const uint32_t mask = static_cast<uint32_t>(-static_cast<int32_t>(c & 1u));
-      c = (c >> 1) ^ (0xEDB88320u & mask);
-    }
-  }
-  return ~c;
-}
-
 }  // namespace
 
 constexpr char HotSetTracker::kMagic[8];
 
 uint32_t HotSetTracker::compute_crc32(const void* data, size_t bytes, uint32_t seed) {
-  if (!data || bytes == 0) return seed;
-  return crc32_update_bytes(seed, static_cast<const uint8_t*>(data), bytes);
+  return loom::runtime::crc32_update(seed, data, bytes);
 }
 
 void HotSetTracker::init(uint32_t num_layers, uint32_t num_experts, std::string path, bool enabled) {

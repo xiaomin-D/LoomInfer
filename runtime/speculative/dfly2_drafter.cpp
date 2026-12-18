@@ -2,6 +2,7 @@
 
 #include "runtime/env_util.hpp"
 #include "runtime/gpu_types.hpp"
+#include "runtime/graph_runner.hpp"
 #include "runtime/tuning_config.hpp"
 
 #include <algorithm>
@@ -466,32 +467,32 @@ LoomStatus DFly2Drafter::run_draft_pipeline(void* stream,
         loom_cuda_graph_destroy(slot.exec);
         slot.exec = nullptr;
       }
-      if (loom_cuda_graph_begin_capture(stream) == 0) {
-        const LoomStatus cap_body_st = enqueue_drafter_body(
-            stream, K, anchor_pos, d_target_hidden_bf16, d_embed_tokens_bf16,
-            d_lm_head_f32, d_lm_head_bf16, lm_head_fp8_u8, lm_head_fp8_scales,
-            target_hisparse, sparse_hist_topk_dev, use_mxfp8_kv,
-            /*use_dev_hist_len=*/true, &cur_hist_kvc_, &cur_hist_kpe_, &cur_hist_slots_, &cur_hist_cap_,
-            tree_mode);
-        void* new_exec = nullptr;
-        const int32_t end_rc = loom_cuda_graph_end_capture(stream, &new_exec);
-        if (cap_body_st == LOOM_OK && end_rc == 0 && new_exec != nullptr) {
-          slot.exec = new_exec;
-          slot.lowbit_mxfp8 = use_mxfp8_kv;
-          slot.target_hidden = d_target_hidden_bf16;
-          slot.embed_tokens = d_embed_tokens_bf16;
-          slot.lm_head_f32 = d_lm_head_f32;
-          slot.lm_head_bf16 = d_lm_head_bf16;
-          slot.lm_head_fp8_u8 = lm_head_fp8_u8;
-          slot.lm_head_fp8_scales = lm_head_fp8_scales;
-          slot.hist_kvc = cur_hist_kvc_;
-          slot.hist_kpe = cur_hist_kpe_;
-          slot.hist_slots = cur_hist_slots_;
-          slot.hist_cap = cur_hist_cap_;
-          ++graph_captures_;
-        } else {
-          if (new_exec) loom_cuda_graph_destroy(new_exec);
-        }
+      void* new_exec = nullptr;
+      const bool captured = runtime::capture_graph_guarded(
+          stream,
+          [&]() {
+            return enqueue_drafter_body(
+                stream, K, anchor_pos, d_target_hidden_bf16, d_embed_tokens_bf16,
+                d_lm_head_f32, d_lm_head_bf16, lm_head_fp8_u8, lm_head_fp8_scales,
+                target_hisparse, sparse_hist_topk_dev, use_mxfp8_kv,
+                /*use_dev_hist_len=*/true, &cur_hist_kvc_, &cur_hist_kpe_, &cur_hist_slots_, &cur_hist_cap_,
+                tree_mode);
+          },
+          new_exec);
+      if (captured) {
+        slot.exec = new_exec;
+        slot.lowbit_mxfp8 = use_mxfp8_kv;
+        slot.target_hidden = d_target_hidden_bf16;
+        slot.embed_tokens = d_embed_tokens_bf16;
+        slot.lm_head_f32 = d_lm_head_f32;
+        slot.lm_head_bf16 = d_lm_head_bf16;
+        slot.lm_head_fp8_u8 = lm_head_fp8_u8;
+        slot.lm_head_fp8_scales = lm_head_fp8_scales;
+        slot.hist_kvc = cur_hist_kvc_;
+        slot.hist_kpe = cur_hist_kpe_;
+        slot.hist_slots = cur_hist_slots_;
+        slot.hist_cap = cur_hist_cap_;
+        ++graph_captures_;
       }
     }
 

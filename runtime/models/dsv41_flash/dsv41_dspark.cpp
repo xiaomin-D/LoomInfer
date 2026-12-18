@@ -556,23 +556,14 @@ LoomStatus Dsv41FlashModel::dspark_draft_block(Dsv41SequenceState& seq,
       if (!ge.valid_for(d_h_hc_.ptr, d_router_pkt_.ptr, mtp_pkt_key,
                         seq.dspark_last_main_hidden.ptr, seq.mtp_window_kv[m].ptr, B)) {
         ge.reset();
-        if (loom_cuda_graph_begin_capture(compute_stream_) == 0) {
-          LoomStatus cap_st = emit_mtp_pre_moe(/*use_aux_dag=*/true);
-          void* captured_exec = nullptr;
-          const int32_t end_rc = loom_cuda_graph_end_capture(compute_stream_, &captured_exec);
-          if (cap_st == LOOM_OK && end_rc == 0 && captured_exec != nullptr) {
-            ge.graph.exec = captured_exec;
-            ge.h_hc_ptr = d_h_hc_.ptr;
-            ge.router_pkt_ptr = d_router_pkt_.ptr;
-            ge.h_router_pkt_ptr = mtp_pkt_key;
-            ge.idx_scores_ptr = seq.dspark_last_main_hidden.ptr;
-            ge.aux_ptr = seq.mtp_window_kv[m].ptr;
-            ge.scores_stride = B;
-          } else {
-            if (captured_exec) loom_cuda_graph_destroy(captured_exec);
-            cuda_graphs_enabled_ = false;
-            use_mtp_graph = false;
-          }
+        if (runtime::capture_graph_guarded(compute_stream_, [&]() { return emit_mtp_pre_moe(/*use_aux_dag=*/true); },
+                                           ge.graph)) {
+          ge.h_hc_ptr = d_h_hc_.ptr;
+          ge.router_pkt_ptr = d_router_pkt_.ptr;
+          ge.h_router_pkt_ptr = mtp_pkt_key;
+          ge.idx_scores_ptr = seq.dspark_last_main_hidden.ptr;
+          ge.aux_ptr = seq.mtp_window_kv[m].ptr;
+          ge.scores_stride = B;
         } else {
           cuda_graphs_enabled_ = false;
           use_mtp_graph = false;
@@ -652,22 +643,13 @@ LoomStatus Dsv41FlashModel::dspark_draft_block(Dsv41SequenceState& seq,
     if (!tg.valid_for(d_h_hc_.ptr, d_draft_out_.ptr, tail_host_key,
                       d_logits_f32_.ptr, d_markov_emb_.ptr, B)) {
       tg.reset();
-      if (loom_cuda_graph_begin_capture(compute_stream_) == 0) {
-        LoomStatus cap_st = emit_mtp_tail();
-        void* captured_exec = nullptr;
-        const int32_t end_rc = loom_cuda_graph_end_capture(compute_stream_, &captured_exec);
-        if (cap_st == LOOM_OK && end_rc == 0 && captured_exec != nullptr) {
-          tg.graph.exec = captured_exec;
-          tg.h_hc_ptr = d_h_hc_.ptr;
-          tg.router_pkt_ptr = d_draft_out_.ptr;
-          tg.h_router_pkt_ptr = tail_host_key;
-          tg.idx_scores_ptr = d_logits_f32_.ptr;
-          tg.aux_ptr = d_markov_emb_.ptr;
-          tg.scores_stride = B;
-        } else {
-          if (captured_exec) loom_cuda_graph_destroy(captured_exec);
-          cuda_graphs_enabled_ = false;
-        }
+      if (runtime::capture_graph_guarded(compute_stream_, emit_mtp_tail, tg.graph)) {
+        tg.h_hc_ptr = d_h_hc_.ptr;
+        tg.router_pkt_ptr = d_draft_out_.ptr;
+        tg.h_router_pkt_ptr = tail_host_key;
+        tg.idx_scores_ptr = d_logits_f32_.ptr;
+        tg.aux_ptr = d_markov_emb_.ptr;
+        tg.scores_stride = B;
       } else {
         cuda_graphs_enabled_ = false;
       }

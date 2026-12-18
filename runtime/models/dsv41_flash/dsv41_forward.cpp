@@ -299,85 +299,82 @@ LoomStatus Dsv41FlashModel::run_backbone_forward(Dsv41SequenceState& seq,
       if (!ge.valid_for(d_h_hc_.ptr, d_router_pkt_.ptr, pkt_host_key,
                         d_idx_scores_.ptr, staged_ptr, ws_max_comp_len_)) {
         ge.reset();
-        if (loom_cuda_graph_begin_capture(compute_stream_) == 0) {
-          const bool use_aux_dag = (aux_stream_ != nullptr && ev_graph_fork_[0] != nullptr &&
-                                    ev_graph_fork_[1] != nullptr && ev_graph_join_[0] != nullptr &&
-                                    ev_graph_join_[1] != nullptr && d_qr_fp8_.ptr != nullptr &&
-                                    d_qr_ue8m0_.ptr != nullptr);
-          LoomStatus cap_st = (capture_dspark_hidden && n_targets > 0)
-                                  ? capture_dspark_target_hidden(l, T)
-                                  : LOOM_OK;
-          bool aux_unjoined = false;
-          if (cap_st == LOOM_OK) {
-            if (use_aux_dag) {
-              if (loom_cuda_event_record(ev_graph_fork_[0], compute_stream_) != 0 ||
-                  loom_cuda_stream_wait_event(aux_stream_, ev_graph_fork_[0]) != 0) {
-                cap_st = LOOM_ERR_CUDA;
-              } else {
-                aux_unjoined = true;
-                if (loom_dsv41_hc_mixes(aux_stream_, d_h_hc_.ptr,
-                                        static_cast<const float*>(layer.hc_attn_fn.ptr),
-                                        static_cast<const float*>(layer.hc_attn_scale.ptr),
-                                        static_cast<const float*>(layer.hc_attn_base.ptr),
-                                        T, HC, D, cfg_.rms_norm_eps,
-                                        static_cast<int32_t>(cfg_.hc_sinkhorn_iters), cfg_.hc_eps,
-                                        static_cast<float*>(d_hc_mixes_.ptr),
-                                        static_cast<float*>(d_hc_pre_next_.ptr),
-                                        static_cast<float*>(d_hc_post_.ptr),
-                                        static_cast<float*>(d_hc_comb_.ptr)) != 0 ||
-                    loom_dsv41_hc_pre_rmsnorm_bf16(compute_stream_, d_h_hc_.ptr,
-                                                   static_cast<const float*>(d_hc_pre_.ptr), layer.attn_norm.ptr,
-                                                   T, HC, D, cfg_.rms_norm_eps, nullptr, d_sub_norm_.ptr,
-                                                   d_act_fp8_.ptr, d_act_ue8m0_.ptr) != 0) {
-                  cap_st = LOOM_ERR_CUDA;
+        const bool captured_ok = runtime::capture_graph_guarded(
+            compute_stream_,
+            [&]() -> LoomStatus {
+              const bool use_aux_dag = (aux_stream_ != nullptr && ev_graph_fork_[0] != nullptr &&
+                                        ev_graph_fork_[1] != nullptr && ev_graph_join_[0] != nullptr &&
+                                        ev_graph_join_[1] != nullptr && d_qr_fp8_.ptr != nullptr &&
+                                        d_qr_ue8m0_.ptr != nullptr);
+              LoomStatus cap_st = (capture_dspark_hidden && n_targets > 0)
+                                      ? capture_dspark_target_hidden(l, T)
+                                      : LOOM_OK;
+              bool aux_unjoined = false;
+              if (cap_st == LOOM_OK) {
+                if (use_aux_dag) {
+                  if (loom_cuda_event_record(ev_graph_fork_[0], compute_stream_) != 0 ||
+                      loom_cuda_stream_wait_event(aux_stream_, ev_graph_fork_[0]) != 0) {
+                    cap_st = LOOM_ERR_CUDA;
+                  } else {
+                    aux_unjoined = true;
+                    if (loom_dsv41_hc_mixes(aux_stream_, d_h_hc_.ptr,
+                                            static_cast<const float*>(layer.hc_attn_fn.ptr),
+                                            static_cast<const float*>(layer.hc_attn_scale.ptr),
+                                            static_cast<const float*>(layer.hc_attn_base.ptr),
+                                            T, HC, D, cfg_.rms_norm_eps,
+                                            static_cast<int32_t>(cfg_.hc_sinkhorn_iters), cfg_.hc_eps,
+                                            static_cast<float*>(d_hc_mixes_.ptr),
+                                            static_cast<float*>(d_hc_pre_next_.ptr),
+                                            static_cast<float*>(d_hc_post_.ptr),
+                                            static_cast<float*>(d_hc_comb_.ptr)) != 0 ||
+                        loom_dsv41_hc_pre_rmsnorm_bf16(compute_stream_, d_h_hc_.ptr,
+                                                       static_cast<const float*>(d_hc_pre_.ptr), layer.attn_norm.ptr,
+                                                       T, HC, D, cfg_.rms_norm_eps, nullptr, d_sub_norm_.ptr,
+                                                       d_act_fp8_.ptr, d_act_ue8m0_.ptr) != 0) {
+                      cap_st = LOOM_ERR_CUDA;
+                    }
+                  }
+                } else {
+                  cap_st = run_hc_mix_pre_norm(d_h_hc_.ptr, static_cast<const float*>(d_hc_pre_.ptr),
+                                               layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base, layer.attn_norm,
+                                               T, static_cast<float*>(d_hc_pre_next_.ptr), nullptr,
+                                               d_act_fp8_.ptr, d_act_ue8m0_.ptr);
                 }
               }
-            } else {
-              cap_st = run_hc_mix_pre_norm(d_h_hc_.ptr, static_cast<const float*>(d_hc_pre_.ptr),
-                                           layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base, layer.attn_norm,
-                                           T, static_cast<float*>(d_hc_pre_next_.ptr), nullptr,
-                                           d_act_fp8_.ptr, d_act_ue8m0_.ptr);
-            }
-          }
-          if (cap_st == LOOM_OK) {
-            cap_st = run_attention_devpos(seq, layer, cur_kv_src, cur_kv_src_idx, d_sub_norm_.ptr,
-                                          T, d_sub_out_.ptr, staged_win, non_destructive_verify,
-                                          /*act_already_quantized=*/true, /*use_aux_dag=*/use_aux_dag);
-            if (cap_st == LOOM_OK && use_aux_dag) aux_unjoined = false;
-          }
-          if (aux_unjoined) {
-            (void)loom_cuda_event_record(ev_graph_join_[0], aux_stream_);
-            (void)loom_cuda_stream_wait_event(compute_stream_, ev_graph_join_[0]);
-            aux_unjoined = false;
-          }
-          if (cap_st == LOOM_OK &&
-              loom_dsv41_hc_post_bf16(compute_stream_, d_sub_out_.ptr, d_h_hc_.ptr,
-                                      static_cast<const float*>(d_hc_post_.ptr),
-                                      static_cast<const float*>(d_hc_comb_.ptr),
-                                      T, HC, D, d_h_hc_tmp_.ptr) != 0) {
-            cap_st = LOOM_ERR_CUDA;
-          }
-          if (cap_st == LOOM_OK) {
-            cap_st = run_ffn_mhc_and_router_pkt(layer, l, T, /*use_pkt=*/true,
-                                                /*use_mapped_signal=*/graph_mapped_sig,
-                                                /*include_shared_expert=*/graph_shared,
-                                                /*use_aux_dag=*/use_aux_dag);
-          }
-          void* captured_exec = nullptr;
-          const int32_t end_rc = loom_cuda_graph_end_capture(compute_stream_, &captured_exec);
-          if (cap_st == LOOM_OK && end_rc == 0 && captured_exec != nullptr) {
-            ge.graph.exec = captured_exec;
-            ge.h_hc_ptr = d_h_hc_.ptr;
-            ge.router_pkt_ptr = d_router_pkt_.ptr;
-            ge.h_router_pkt_ptr = pkt_host_key;
-            ge.idx_scores_ptr = d_idx_scores_.ptr;
-            ge.aux_ptr = staged_ptr;
-            ge.scores_stride = ws_max_comp_len_;
-          } else {
-            if (captured_exec) loom_cuda_graph_destroy(captured_exec);
-            cuda_graphs_enabled_ = false;
-            use_backbone_graph = false;
-          }
+              if (cap_st == LOOM_OK) {
+                cap_st = run_attention_devpos(seq, layer, cur_kv_src, cur_kv_src_idx, d_sub_norm_.ptr,
+                                              T, d_sub_out_.ptr, staged_win, non_destructive_verify,
+                                              /*act_already_quantized=*/true, /*use_aux_dag=*/use_aux_dag);
+                if (cap_st == LOOM_OK && use_aux_dag) aux_unjoined = false;
+              }
+              if (aux_unjoined) {
+                (void)loom_cuda_event_record(ev_graph_join_[0], aux_stream_);
+                (void)loom_cuda_stream_wait_event(compute_stream_, ev_graph_join_[0]);
+                aux_unjoined = false;
+              }
+              if (cap_st == LOOM_OK &&
+                  loom_dsv41_hc_post_bf16(compute_stream_, d_sub_out_.ptr, d_h_hc_.ptr,
+                                          static_cast<const float*>(d_hc_post_.ptr),
+                                          static_cast<const float*>(d_hc_comb_.ptr),
+                                          T, HC, D, d_h_hc_tmp_.ptr) != 0) {
+                cap_st = LOOM_ERR_CUDA;
+              }
+              if (cap_st == LOOM_OK) {
+                cap_st = run_ffn_mhc_and_router_pkt(layer, l, T, /*use_pkt=*/true,
+                                                    /*use_mapped_signal=*/graph_mapped_sig,
+                                                    /*include_shared_expert=*/graph_shared,
+                                                    /*use_aux_dag=*/use_aux_dag);
+              }
+              return cap_st;
+            },
+            ge.graph);
+        if (captured_ok) {
+          ge.h_hc_ptr = d_h_hc_.ptr;
+          ge.router_pkt_ptr = d_router_pkt_.ptr;
+          ge.h_router_pkt_ptr = pkt_host_key;
+          ge.idx_scores_ptr = d_idx_scores_.ptr;
+          ge.aux_ptr = staged_ptr;
+          ge.scores_stride = ws_max_comp_len_;
         } else {
           cuda_graphs_enabled_ = false;
           use_backbone_graph = false;

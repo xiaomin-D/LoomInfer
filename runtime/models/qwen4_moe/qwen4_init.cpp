@@ -28,34 +28,16 @@ bool read_file_to_string(const std::string& path, std::string& out) {
 }
 
 uint32_t json_u32(const runtime::JsonVal* obj, const char* key, uint32_t def_val) {
-  if (!obj) return def_val;
-  const auto* v = obj->get(key);
-  if (v && v->is_num()) return static_cast<uint32_t>(v->num());
-  return def_val;
+  return obj ? obj->u32_or(key, def_val) : def_val;
 }
-
 int32_t json_i32(const runtime::JsonVal* obj, const char* key, int32_t def_val) {
-  if (!obj) return def_val;
-  const auto* v = obj->get(key);
-  if (v && v->is_num()) return static_cast<int32_t>(v->num());
-  if (v && v->is_arr() && !v->arr().empty() && v->arr()[0].is_num()) {
-    return static_cast<int32_t>(v->arr()[0].num());
-  }
-  return def_val;
+  return obj ? obj->i32_or(key, def_val) : def_val;
 }
-
 float json_f32(const runtime::JsonVal* obj, const char* key, float def_val) {
-  if (!obj) return def_val;
-  const auto* v = obj->get(key);
-  if (v && v->is_num()) return static_cast<float>(v->num());
-  return def_val;
+  return obj ? obj->f32_or(key, def_val) : def_val;
 }
-
 bool json_bool(const runtime::JsonVal* obj, const char* key, bool def_val) {
-  if (!obj) return def_val;
-  const auto* v = obj->get(key);
-  if (v && v->is_bool()) return v->boolean();
-  return def_val;
+  return obj ? obj->bool_or(key, def_val) : def_val;
 }
 
 bool parse_dense_quant_str(const char* s, Qwen4DenseQuant* out) {

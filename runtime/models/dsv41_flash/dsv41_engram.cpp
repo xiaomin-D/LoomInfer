@@ -465,20 +465,26 @@ void Dsv41EngramRuntime::worker_loop() {
           if (valid_s) ok_bit = 2u;
         }
 
+#ifdef LOOM_ENABLE_TEST_HOOKS
         const auto hook_fn = split_test_hook_.load(std::memory_order_acquire);
         if (hook_fn && op.is_scale != 0u) {
           hook_fn(split_test_hook_ctx_.load(std::memory_order_acquire), op.miss_idx, op.is_scale, 2u);
         }
+#endif
         if (ok_bit != 0u) {
           b->miss_ok_mask[op.miss_idx].fetch_or(ok_bit, std::memory_order_release);
         }
+#ifdef LOOM_ENABLE_TEST_HOOKS
         if (hook_fn) {
           hook_fn(split_test_hook_ctx_.load(std::memory_order_acquire), op.miss_idx, op.is_scale, 0u);
         }
+#endif
         const bool last_part = (b->miss_parts_rem[op.miss_idx].fetch_sub(1u, std::memory_order_acq_rel) == 1u);
+#ifdef LOOM_ENABLE_TEST_HOOKS
         if (hook_fn) {
           hook_fn(split_test_hook_ctx_.load(std::memory_order_acquire), op.miss_idx, op.is_scale, 1u);
         }
+#endif
         if (last_part) {
           if (b->miss_ok_mask[op.miss_idx].load(std::memory_order_acquire) == 3u && row_cache_.active()) {
             const uint64_t ckey = blocks::EngramRowCache::make_key(static_cast<uint32_t>(mi.si), urow);

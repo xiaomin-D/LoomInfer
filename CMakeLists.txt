@@ -154,6 +154,7 @@ target_link_libraries(loom_core PUBLIC
 # ==============================================================================
 add_library(loom_runner SHARED
   runtime/models/registry.cpp
+  runtime/models/mock_model.cpp
   runtime/models/hy4_flash/hy4_init.cpp
   runtime/models/hy4_flash/hy4_weights.cpp
   runtime/models/hy4_flash/hy4_ops.cpp
@@ -235,6 +236,8 @@ endif()
 # Basic Engine Tests & Golden Verifier (`ctest`)
 # ==============================================================================
 if(LOOM_BUILD_TESTS)
+  target_compile_definitions(loom_core PUBLIC LOOM_ENABLE_TEST_HOOKS=1)
+  target_compile_definitions(loom_runner PRIVATE LOOM_ENABLE_TEST_HOOKS=1)
   enable_testing()
 
   add_executable(loom-verify tests/verify/main.cpp)

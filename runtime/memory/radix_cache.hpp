@@ -3,6 +3,7 @@
 
 #include "loom_cuda_ops.h"
 #include "memory/pal.hpp"
+#include "runtime/checksum.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -278,7 +279,7 @@ class KvPrefixCache {
         fhdr.capacity_slots > 0) {
       L3FileHeader fhdr_check = fhdr;
       fhdr_check.header_crc32 = 0u;
-      if (crc32_bytes(&fhdr_check, sizeof(fhdr_check)) == fhdr.header_crc32) {
+      if (loom::runtime::crc32_bytes(&fhdr_check, sizeof(fhdr_check)) == fhdr.header_crc32) {
         valid_existing = true;
         l3_capacity_slots_ = std::min(l3_capacity_slots_, fhdr.capacity_slots);
       }
@@ -367,7 +368,7 @@ class KvPrefixCache {
       fhdr.payload_bytes = layout_.total_payload_bytes;
       fhdr.record_stride = l3_record_stride_;
       fhdr.capacity_slots = l3_capacity_slots_;
-      fhdr.header_crc32 = crc32_bytes(&fhdr, sizeof(fhdr));
+      fhdr.header_crc32 = loom::runtime::crc32_bytes(&fhdr, sizeof(fhdr));
       std::vector<uint8_t> hdr_page(kL3HeaderBytes, 0u);
       std::memcpy(hdr_page.data(), &fhdr, sizeof(fhdr));
       if (!pwrite_fd(l3_fd_, hdr_page.data(), hdr_page.size(), 0)) {
@@ -481,7 +482,7 @@ class KvPrefixCache {
 
     blk->last_access_tick = tick;
     blk->in_l2 = true;
-    blk->payload_crc32 = crc32_bytes(blk->payload.data(), blk->payload.size());
+    blk->payload_crc32 = loom::runtime::crc32_bytes(blk->payload.data(), blk->payload.size());
 
     /* Write-through to L3 NVMe persistent store when enabled so cached prefixes survive restarts! */
     if (l3_enabled_) {
@@ -532,18 +533,6 @@ class KvPrefixCache {
     int32_t tokens[kBlockTokens]{};
     uint8_t pad[24]{};
   };
-
-  static uint32_t crc32_bytes(const void* data, size_t n) {
-    const auto* p = static_cast<const uint8_t*>(data);
-    uint32_t crc = 0xFFFFFFFFu;
-    for (size_t i = 0; i < n; ++i) {
-      crc ^= p[i];
-      for (int b = 0; b < 8; ++b) {
-        crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
-      }
-    }
-    return ~crc;
-  }
 
   static bool pread_fd(pal::FileHandle fd, void* dst, size_t n, uint64_t off) {
     return pal::pread_exact(fd, dst, n, off);
@@ -669,7 +658,7 @@ class KvPrefixCache {
         sh.parent_hash != blk.parent_hash || sh.depth != blk.depth) {
       return false;
     }
-    const uint32_t crc = crc32_bytes(tmp.data() + sizeof(L3SlotHeader), layout_.total_payload_bytes);
+    const uint32_t crc = loom::runtime::crc32_bytes(tmp.data() + sizeof(L3SlotHeader), layout_.total_payload_bytes);
     if (crc != sh.payload_crc32) return false;
 
     const uint64_t prev_restoring = restoring_hash_;

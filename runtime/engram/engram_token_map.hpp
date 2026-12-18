@@ -20,12 +20,12 @@ struct TokenMapResult {
  *   -> (^ $ -> \ue000) -> Strip(White_Space) -> (\ue000 -> " "). */
 std::string normalize_engram_token_utf8(const std::string& utf8_text);
 
-/* Serialize a compressed Engram token map into the exact DSV41TM\0 binary format. */
+/* Serialize a compressed Engram token map into the CRC32-protected DSV41TM2 binary format. */
 std::vector<uint8_t> serialize_engram_token_map(uint32_t vocab_size,
                                                 uint32_t compressed_vocab_size,
                                                 const std::vector<int32_t>& lookup);
 
-/* Read and validate a DSV41TM\0 binary file from disk (read-only). */
+/* Read and validate a DSV41TM2 binary file from disk (read-only). */
 bool load_engram_token_map_file(const std::string& path,
                                 uint32_t expected_vocab_size,
                                 int64_t expected_comp_vocab_size,

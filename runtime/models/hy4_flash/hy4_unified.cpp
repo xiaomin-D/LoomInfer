@@ -21,126 +21,12 @@ LoomStatus Hy4FlashModel::step_unified(const LoomUnifiedBatchDesc& batch,
   }
   const uint32_t stride = caps_.max_draft_k + 1;
 
-  if (dummy_weights_) {
-    /* Pass 1: strictly validate ALL items in the batch before mutating ANY sequence! */
-    for (uint32_t i = 0; i < B; ++i) {
-      const auto& sd = batch.seqs[i];
-      if (sd.token_offset + sd.num_tokens > batch.total_input_tokens) return LOOM_ERR_INVALID_ARG;
-      auto it = seqs_.find(sd.seq_id);
-      if (it == seqs_.end()) return LOOM_ERR_NOT_FOUND;
-      if (it->second.corrupt) return LOOM_ERR_SEQ_CORRUPT;
-      if (sd.pos_offset != static_cast<uint32_t>(it->second.kv_len)) return LOOM_ERR_INVALID_ARG;
-      if (static_cast<uint64_t>(sd.pos_offset) + static_cast<uint64_t>(sd.num_tokens) >
-          static_cast<uint64_t>(caps_.max_context_len)) {
-        return LOOM_ERR_INVALID_ARG;
-      }
-    }
-    /* Optional deterministic test-only fault injection (dummy weights ONLY; zero real-weight cost)
-     * exercised through the exact same run_post_mutation_guarded() exception firewall used by real paths! */
-    const std::string fi_str = runtime::env_string("LOOM_TEST_FAULT_INJECT");
-    const char* fi = fi_str.empty() ? nullptr : fi_str.c_str();
-    if (fi) {
-      if (std::strcmp(fi, "pre_commit_oom") == 0) return LOOM_ERR_OOM_VRAM;
-      if (std::strcmp(fi, "pre_commit_capacity") == 0) return LOOM_ERR_CAPACITY;
-      if (std::strcmp(fi, "post_mutation_corrupt") == 0) {
-        seqs_.at(batch.seqs[0].seq_id).corrupt = true;
-        return LOOM_ERR_SEQ_CORRUPT;
-      }
-      if (std::strcmp(fi, "post_mutation_corrupt_all") == 0) {
-        for (uint32_t i = 0; i < B; ++i) seqs_.at(batch.seqs[i].seq_id).corrupt = true;
-        return LOOM_ERR_SEQ_CORRUPT;
-      }
-    }
-    for (uint32_t i = 0; i < B; ++i) {
-      const auto& sd = batch.seqs[i];
-      if (sd.is_prefill_chunk && sd.num_tokens > 0u) {
-        reserve_token_history(seqs_.at(sd.seq_id).token_history, static_cast<size_t>(sd.num_tokens));
-      }
-    }
-    bool dummy_mutated = false;
-    uint32_t committed_items = 0u;
-    auto poison_uncommitted = [&]() noexcept {
-      for (uint32_t k = committed_items; k < B; ++k) {
-        auto it = seqs_.find(batch.seqs[k].seq_id);
-        if (it != seqs_.end()) it->second.corrupt = true;
-      }
-    };
-    return run_post_mutation_guarded(this, dummy_mutated, poison_uncommitted, [&]() -> LoomStatus {
-      if (fi && fi[0] != '\0') {
-        if (std::strcmp(fi, "throw_bad_alloc") == 0) throw std::bad_alloc();
-        if (std::strcmp(fi, "throw_runtime_error") == 0) {
-          throw std::runtime_error("injected pre-mutation C++ exception for FFI firewall test");
-        }
-        if (std::strcmp(fi, "throw_unknown") == 0) throw 42;
-        if (std::strcmp(fi, "post_mutation_throw_bad_alloc") == 0) {
-          dummy_mutated = true;
-          throw std::bad_alloc();
-        }
-        if (std::strcmp(fi, "post_mutation_throw_runtime_error") == 0) {
-          dummy_mutated = true;
-          throw std::runtime_error("injected post-mutation runtime_error");
-        }
-        if (std::strcmp(fi, "post_mutation_throw_unknown") == 0) {
-          dummy_mutated = true;
-          throw 42;
-        }
-      }
-      const bool partial_post_bad_alloc = (fi && std::strcmp(fi, "post_mutation_partial_throw_bad_alloc") == 0);
-      for (uint32_t i = 0; i < B; ++i) {
-        if (partial_post_bad_alloc && i > 0u) {
-          dummy_mutated = true;
-          throw std::bad_alloc();
-        }
-        const auto& sd = batch.seqs[i];
-        SeqState& seq = seqs_.at(sd.seq_id);
-        const bool need_lp = (out_tokens->token_logprobs != nullptr) && sampling::want_logprobs(sd.sampling);
-        if (sd.is_prefill_chunk) {
-          if (sd.num_tokens > 0) {
-            seq.token_history.insert(seq.token_history.end(),
-                                     batch.token_ids + sd.token_offset,
-                                     batch.token_ids + sd.token_offset + sd.num_tokens);
-            seq.kv_len = static_cast<int32_t>(sd.pos_offset + sd.num_tokens);
-          }
-          if (sd.emit_next_token) {
-            const int32_t tok = pick_dummy_token(sd.seq_id, 42);
-            out_tokens->accepted_tokens[i * stride] = tok;
-            if (need_lp) {
-              fill_dummy_logprob(tok, sd.sampling, &out_tokens->token_logprobs[i * stride]);
-            }
-            out_tokens->accepted_counts[i] = 1;
-            {
-              memory::ScopedSuppressFlag sup_guard(suppress_prefill_publish_, false);
-              publish_seq_prefix_blocks(seq);
-            }
-          } else {
-            out_tokens->accepted_counts[i] = 0;
-          }
-        } else {
-          const int32_t last_tok = (sd.num_tokens > 0) ? batch.token_ids[sd.token_offset] : 42;
-          const bool has_mask = has_sequence_logit_mask(sd.seq_id);
-          const uint32_t k = clamp_draft_k_to_context(
-              sd.draft_k, caps_.max_draft_k, sd.pos_offset, caps_.max_context_len, has_mask);
-          for (uint32_t j = 0; j <= k; ++j) {
-            const int32_t tok = pick_dummy_token(sd.seq_id, last_tok + 1 + static_cast<int32_t>(j));
-            out_tokens->accepted_tokens[i * stride + j] = tok;
-            if (need_lp) {
-              fill_dummy_logprob(tok, sd.sampling, &out_tokens->token_logprobs[i * stride + j]);
-            }
-          }
-          seq.kv_len += static_cast<int32_t>(k + 1);
-          out_tokens->accepted_counts[i] = k + 1;
-        }
-        committed_items = i + 1u;
-      }
-      dummy_mutated = false;
-      return LOOM_OK;
-    });
-  }
-
-  /* Zero-regression single-sequence fast paths (keeps M7 CUDA Graph & 763 tok/s Prefill verbatim!). */
   if (B == 1) {
     const auto& sd = batch.seqs[0];
-    if (sd.token_offset + sd.num_tokens > batch.total_input_tokens) return LOOM_ERR_INVALID_ARG;
+    if (static_cast<uint64_t>(sd.token_offset) + static_cast<uint64_t>(sd.num_tokens) >
+        static_cast<uint64_t>(batch.total_input_tokens)) {
+      return LOOM_ERR_INVALID_ARG;
+    }
     if (sd.is_prefill_chunk) {
       const uint64_t sid = sd.seq_id;
       const uint32_t cu[2] = {0u, sd.num_tokens};
@@ -236,7 +122,10 @@ LoomStatus Hy4FlashModel::step_unified(const LoomUnifiedBatchDesc& batch,
   /* Pass 0: strictly validate ALL sequences in the batch BEFORE drafting or mutating ANY sequence! */
   for (uint32_t i = 0; i < B; ++i) {
     const auto& sd = batch.seqs[i];
-    if (sd.token_offset + sd.num_tokens > batch.total_input_tokens) return LOOM_ERR_INVALID_ARG;
+    if (static_cast<uint64_t>(sd.token_offset) + static_cast<uint64_t>(sd.num_tokens) >
+        static_cast<uint64_t>(batch.total_input_tokens)) {
+      return LOOM_ERR_INVALID_ARG;
+    }
     auto it = seqs_.find(sd.seq_id);
     if (it == seqs_.end()) return LOOM_ERR_NOT_FOUND;
     if (it->second.corrupt) return LOOM_ERR_SEQ_CORRUPT;

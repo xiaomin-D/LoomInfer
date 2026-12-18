@@ -3,6 +3,7 @@
 
 #include "loader/safetensors_loader.hpp"
 #include "loom_device_ops.h"
+#include "memory/direct_io_pool.hpp"
 #include "memory/expert_cache.hpp"
 #include "memory/pal.hpp"
 
@@ -68,12 +69,6 @@ enum class HorizonKind : uint8_t {
   kInfinite = 4,   /* Engram: predictable at Layer 0 for entire forward pass */
 };
 
-enum class ComputeAffinity : uint8_t {
-  kGpuDirect = 0,   /* Execute directly on GPU from L1 VRAM */
-  kCpuNearData = 1, /* Execute in-place on CPU AVX-512 from L2 RAM (0 PCIe traffic!) */
-  kGpuStaged = 2,   /* Stream from L2/L3 into L1 ping-pong staging and run on GPU */
-};
-
 struct ShuttleProfile {
   uint64_t l1_total_bytes = 0;         /* Physical GPU VRAM */
   uint64_t l1_budget_bytes = 0;        /* Effective L1 cap (auto WDDM-safe or LOOM_VRAM_BUDGET_GIB) */
@@ -94,8 +89,10 @@ struct ShuttleProfile {
   bool unified_memory = false;         /* True on Apple Silicon UMA (2-Tier: L1==L2 Wired UMA <-> L3 NVMe) */
   std::string l3_cache_dir;            /* LOOM_L3_CACHE_DIR */
 
-  /* Real-hardware calibrated (or default fallback) bus constants. */
+  /* Real-hardware calibrated (or default fallback) bus bandwidth estimates. */
   bool buses_calibrated = false;
+  bool l2_cpu_calibrated = false;
+  bool pcie_calibrated = false;
   double bw_l1_gbps = 954.0;
   double bw_l2_pcie_gbps = 44.5;
   double bw_l2_cpu_gbps = 42.0;
@@ -185,12 +182,6 @@ class ShuttlePager {
                             uint64_t size_bytes,
                             double access_rate_lambda,
                             const ShuttleProfile& hw);
-
-  /* Tier-aware compute affinity router (hidden inside ShuttlePager so top-level control flow stays uniform). */
-  static ComputeAffinity compute_affinity(ObjectClass cls,
-                                          Tier current_tier,
-                                          int32_t batch_tokens,
-                                          int32_t path_b_min_t);
 
   /* Initialize Loom Shuttle with hardware profile (call once before loading weights). */
   void init(const ShuttleProfile& hw);
@@ -417,13 +408,14 @@ class ShuttlePager {
                                       uint64_t vram_used_bytes,
                                       uint32_t max_total_experts);
 
-  /* Test-only deterministic concurrency hooks for Shuttle L3 worker scheduling (zero overhead when null). */
+#ifdef LOOM_ENABLE_TEST_HOOKS
   using IoTestHookFn = void (*)(void*);
   void set_io_test_hooks(IoTestHookFn before_wait_fn, IoTestHookFn on_job_fn, void* ctx) {
     io_test_before_wait_hook_.store(before_wait_fn, std::memory_order_release);
     io_test_on_job_hook_.store(on_job_fn, std::memory_order_release);
     io_test_hook_ctx_.store(ctx, std::memory_order_release);
   }
+#endif
   bool has_bg_prefetch_pending() const { return io_bg_prefetch_ != nullptr; }
 
  private:
@@ -541,6 +533,7 @@ class ShuttlePager {
   uint64_t l3_layers_cursor_ = 0;
   void* layer_l3_bounce_ = nullptr;
   size_t layer_l3_bounce_cap_ = 0;
+  DirectIoThreadPool dense_l3_pool_;
 
   /* 2. ShuttlePaging 3-Tier Lazy-Exclusive MoE Expert Pager State */
   const blocks::SafetensorsLoader* loader_ = nullptr;
@@ -651,9 +644,11 @@ class ShuttlePager {
   std::vector<std::pair<size_t, size_t>> adopted_gid_miss_scratch_;
   std::shared_ptr<IoBatch> io_cur_batch_;
   std::shared_ptr<IoBatch> io_bg_prefetch_;
+#ifdef LOOM_ENABLE_TEST_HOOKS
   std::atomic<IoTestHookFn> io_test_before_wait_hook_{nullptr};
   std::atomic<IoTestHookFn> io_test_on_job_hook_{nullptr};
   std::atomic<void*> io_test_hook_ctx_{nullptr};
+#endif
 };
 
 /* Exact Minimax Dual-Bus Split: picks k in [1, n_l2] minimizing max(k / frac, rem_cpu_w(k) / (1 - frac)),

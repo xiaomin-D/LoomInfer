@@ -7,7 +7,6 @@
 #include "loom_device_ops.h"
 #include "engram/engram_row_cache.hpp"
 #include "execution/workspace.hpp"
-#include "loader/expert_view.hpp"
 #include "loader/safetensors_loader.hpp"
 #include "memory/kv_prefix_cache.hpp"
 #include "memory/pal.hpp"
@@ -136,19 +135,6 @@ struct Qwen4DenseMat {
     cols = 0;
     data.reset();
     scales.reset();
-  }
-
-  loader::QuantizedWeightSlice as_slice() const noexcept {
-    loader::QuantizedWeightSlice s{};
-    s.data = data.ptr;
-    s.scales = (quant == Qwen4DenseQuant::kBF16) ? nullptr : scales.ptr;
-    s.data_bytes = data.bytes;
-    s.scale_bytes = (quant == Qwen4DenseQuant::kBF16) ? 0ULL : scales.bytes;
-    s.out_features = rows;
-    s.in_features = cols;
-    s.quant_dtype = (quant == Qwen4DenseQuant::kBF16) ? loader::QuantDtype::kBf16
-                                                      : loader::QuantDtype::kFp8E4M3;
-    return s;
   }
 };
 
@@ -760,6 +746,9 @@ class Qwen4FlashModel final : public ILoomModel {
                              uint32_t num_prefix_blocks,
                              uint32_t* out_matched_prefix_tokens) override;
   void release_sequence(uint64_t seq_id, bool keep_as_prefix = false) override;
+  bool has_sequence(uint64_t seq_id) const override {
+    return seqs_.find(seq_id) != seqs_.end();
+  }
 
   LoomStatus prefill_chunk(const LoomPrefillBatchDesc& batch,
                            const LoomSamplingParams& sampling,
@@ -1108,33 +1097,12 @@ class Qwen4FlashModel final : public ILoomModel {
   }
   template <typename Fn>
   static bool capture_and_launch_graph(void* stream, const char* tag, Fn&& body, void*& out_exec) {
-    out_exec = nullptr;
-    if (loom_cuda_graph_begin_capture(stream) != 0) return false;
-    struct EndGuard {
-      void* cu_stream;
-      bool ended = false;
-      ~EndGuard() noexcept {
-        if (!ended) {
-          void* leaked = nullptr;
-          if (loom_cuda_graph_end_capture(cu_stream, &leaked) == 0 && leaked != nullptr) {
-            loom_cuda_graph_destroy(leaked);
-          }
-        }
-      }
-    } end_guard{stream, false};
-    const LoomStatus st = body();
-    void* exec = nullptr;
-    const int32_t end_rc = loom_cuda_graph_end_capture(stream, &exec);
-    end_guard.ended = true;
-    if (st == LOOM_OK && end_rc == 0 && exec) {
-      out_exec = exec;
+    if (runtime::capture_graph_guarded(stream, std::forward<Fn>(body), out_exec)) {
       return true;
     }
     if (tag) {
-      std::fprintf(stderr, "[Loom][Qwen4][Graph] %s capture failed: st=%d end_rc=%d\n",
-                   tag, static_cast<int>(st), end_rc);
+      std::fprintf(stderr, "[Loom][Qwen4][Graph] %s capture failed\n", tag);
     }
-    if (exec) loom_cuda_graph_destroy(exec);
     return false;
   }
   LoomStatus run_v2_multilayer_rollback_body(int32_t state_slot, int32_t accepted_input_tokens, void* rb_stream);

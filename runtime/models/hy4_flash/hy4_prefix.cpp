@@ -14,35 +14,6 @@ LoomStatus Hy4FlashModel::create_sequence(uint64_t seq_id,
   if (!out_matched_prefix_tokens) return LOOM_ERR_INVALID_ARG;
   *out_matched_prefix_tokens = 0;
   if (seqs_.find(seq_id) != seqs_.end()) return LOOM_ERR_INVALID_ARG;
-  if (dummy_weights_) {
-    SeqState& seq = seqs_[seq_id];
-    seq.token_history.clear();
-    seq.kv_len = 0;
-    seq.cached_prefix_blocks = 0;
-    seq.corrupt = false;
-    if (prefix_block_hashes && num_prefix_blocks > 0) {
-      uint32_t matched_blks = 0;
-      uint64_t prev = 0;
-      for (uint32_t b = 0; b < num_prefix_blocks; ++b) {
-        auto it = dummy_prefix_cache_.find(prefix_block_hashes[b]);
-        if (it == dummy_prefix_cache_.end() || it->second.first != prev || it->second.second != b) break;
-        ++matched_blks;
-        prev = prefix_block_hashes[b];
-      }
-      if (matched_blks > 0) {
-        ++dummy_prefix_hits_;
-        const uint32_t mtok = matched_blks * blocks::KvPrefixCache::kBlockTokens;
-        dummy_prefix_tokens_saved_ += mtok;
-        seq.kv_len = static_cast<int32_t>(mtok);
-        seq.token_history.assign(mtok, 0);
-        seq.cached_prefix_blocks = matched_blks;
-        *out_matched_prefix_tokens = mtok;
-      } else {
-        ++dummy_prefix_misses_;
-      }
-    }
-    return LOOM_OK;
-  }
 
   drain_pending_promote();
   SeqState& seq = seqs_[seq_id];
@@ -225,17 +196,17 @@ LoomStatus Hy4FlashModel::create_sequence(uint64_t seq_id,
 }
 
 void Hy4FlashModel::release_sequence(uint64_t seq_id, bool keep_as_prefix) {
-  if (!dummy_weights_) drain_pending_promote();
+  drain_pending_promote();
   auto it = seqs_.find(seq_id);
   if (it != seqs_.end()) {
     bool sync_ok = true;
-    if (!dummy_weights_ && compute_stream_) {
+    if (compute_stream_) {
       if (loom_cuda_stream_sync(compute_stream_) != 0) sync_ok = false;
     }
     if (keep_as_prefix && sync_ok && !it->second.corrupt) {
       publish_seq_prefix_blocks(it->second);
     }
-    if (!dummy_weights_ && use_lowbit_kv_ && cfg_.sliding_window > 0 &&
+    if (use_lowbit_kv_ && cfg_.sliding_window > 0 &&
         shuttle_.hw().l1_budget_bytes > (12ULL << 30) &&
         recycled_swa_kv_mxfp8_.empty() && it->second.swa_ring_cap > 0 &&
         it->second.swa_kv_mxfp8.size() == active_num_layers_) {
@@ -248,8 +219,7 @@ void Hy4FlashModel::release_sequence(uint64_t seq_id, bool keep_as_prefix) {
       }
     }
     seqs_.erase(it);
-    /* HorizonVM Elastic L1 Expansion: return freed KV VRAM back to Hot MoE Expert chunks when idle! */
-    if (!dummy_weights_ && seqs_.empty()) {
+    if (seqs_.empty()) {
       const auto& ls = loader_.stats();
       const uint32_t max_exp = static_cast<uint32_t>(
           ls.experts_l3_tiered ? ls.l3_tiered_experts_count : ls.packed_experts_count);
@@ -260,11 +230,6 @@ void Hy4FlashModel::release_sequence(uint64_t seq_id, bool keep_as_prefix) {
 
 void Hy4FlashModel::publish_seq_prefix_blocks(SeqState& seq) {
   (void)memory::publish_prefix_best_effort(seq.corrupt, /*suppressed=*/false, [&]() {
-  if (dummy_weights_) {
-    if (runtime::env_string("LOOM_TEST_FAULT_INJECT") == "prefix_publish_throw_bad_alloc") {
-      throw std::bad_alloc();
-    }
-  }
   constexpr uint32_t kBlk = blocks::KvPrefixCache::kBlockTokens;
   const uint32_t avail_toks = static_cast<uint32_t>(
       std::min<size_t>(static_cast<size_t>(std::max(0, seq.kv_len)), seq.token_history.size()));
@@ -274,16 +239,6 @@ void Hy4FlashModel::publish_seq_prefix_blocks(SeqState& seq) {
   const auto hashes = blocks::KvPrefixCache::compute_block_hashes(seq.token_history.data(),
                                                                   static_cast<size_t>(total_blks) * kBlk);
   if (hashes.size() < total_blks) return;
-
-  if (dummy_weights_) {
-    uint64_t prev = (seq.cached_prefix_blocks > 0) ? hashes[seq.cached_prefix_blocks - 1] : 0ULL;
-    for (uint32_t b = seq.cached_prefix_blocks; b < total_blks; ++b) {
-      dummy_prefix_cache_.emplace(hashes[b], std::make_pair(prev, b));
-      prev = hashes[b];
-    }
-    seq.cached_prefix_blocks = total_blks;
-    return;
-  }
 
   if (!prefix_cache_.initialized()) return;
   const bool swa_ready = use_lowbit_kv_ ? (seq.swa_kv_mxfp8.size() == active_num_layers_)

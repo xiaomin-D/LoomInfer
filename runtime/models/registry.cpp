@@ -30,10 +30,10 @@ void ModelRegistry::register_builtins_locked() {
   factories_["HYV4FlashForCausalLM"] = hy4;
   factories_["hy_v4_flash"] = hy4;
 
-  /* Synthetic test-only aliases strictly for --dummy-weights mode (never real HF architectures).
-   * "mock" is the canonical Phase 1 alias; "dummy" is retained for backward compatibility. */
-  factories_["mock"] = hy4;
-  factories_["dummy"] = hy4;
+  /* Synthetic test-only aliases strictly for --dummy-weights mode (never real HF architectures). */
+  auto mock = []() { return create_mock_model(); };
+  factories_["mock"] = mock;
+  factories_["dummy"] = mock;
 }
 
 void ModelRegistry::register_arch(const std::string& hf_arch, FactoryFn factory) {

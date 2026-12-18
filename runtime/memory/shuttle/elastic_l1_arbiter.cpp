@@ -72,10 +72,6 @@ bool ShuttlePager::ensure_l1_capacity(uint64_t need_bytes,
 
   uint64_t free_vram = 0, total_vram = 0;
   if (loom_cuda_mem_get_info(&free_vram, &total_vram) == 0) {
-    /* On >=24 GiB discrete GPUs (e.g. RTX 5090 32.6 GB WSL2 WDDM where DWM + driver overhead push
-     * WDDM shared-memory paging to start around ~30.5 GiB / <2.1 GiB free), preserve >=2.25 GiB
-     * free physical VRAM during large KV/scratch growth (>=32 MiB) so WDDM never demotes active
-     * VRAM into PCIe Shared Memory during 131K-525K Layer-Major prefill! */
     const uint64_t phys_margin =
         (large_kv_growth && total_vram >= (24ULL << 30))
             ? std::max<uint64_t>(hw_.l1_safety_reserve, 2304ULL * 1024 * 1024)
@@ -113,9 +109,6 @@ uint32_t ShuttlePager::reclaim_idle_l1_to_experts(blocks::GpuExpertCache& expert
   }
   uint64_t free_vram = 0, total_vram = 0;
   if (loom_cuda_mem_get_info(&free_vram, &total_vram) == 0) {
-    /* Align idle L1 expansion floor with ensure_l1_capacity()'s 2304 MiB WDDM paging guard (+320 MiB
-     * hysteresis for 1 active sequence's base SWA/DSA KV) on >=24 GiB discrete GPUs so sequence
-     * release -> create never oscillates L1 capacity & evicts hot L1 experts! */
     const uint64_t phys_floor =
         (!hw_.unified_memory && !hw_.simulated_vram_cap && total_vram >= (24ULL << 30))
             ? std::max<uint64_t>(hw_.l1_safety_reserve, 2624ULL * 1024 * 1024)

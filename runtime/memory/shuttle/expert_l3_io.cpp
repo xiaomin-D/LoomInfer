@@ -515,9 +515,11 @@ void ShuttlePager::io_worker_loop(uint32_t worker_id) {
         ++sp;
       }
     }
+#ifdef LOOM_ENABLE_TEST_HOOKS
     if (const auto pre_fn = io_test_before_wait_hook_.load(std::memory_order_acquire)) {
       pre_fn(io_test_hook_ctx_.load(std::memory_order_acquire));
     }
+#endif
     std::shared_ptr<IoBatch> batch;
     if (pal::has_native_futex()) {
       while (true) {
@@ -554,9 +556,11 @@ void ShuttlePager::io_worker_loop(uint32_t worker_id) {
       while (true) {
         const size_t idx = batch->next_job.fetch_add(1, std::memory_order_acq_rel);
         if (idx >= total) break;
+#ifdef LOOM_ENABLE_TEST_HOOKS
         if (const auto job_fn = io_test_on_job_hook_.load(std::memory_order_acquire)) {
           job_fn(io_test_hook_ctx_.load(std::memory_order_acquire));
         }
+#endif
         const DirectIoChunk& ch = batch->direct_chunks[idx];
         if (batch->cancelled.load(std::memory_order_acquire)) {
           if (batch->job_failed) batch->job_failed[ch.job_idx].store(1u, std::memory_order_release);
@@ -585,9 +589,11 @@ void ShuttlePager::io_worker_loop(uint32_t worker_id) {
     while (true) {
       const size_t idx = batch->next_job.fetch_add(1, std::memory_order_acq_rel);
       if (idx >= total) break;
+#ifdef LOOM_ENABLE_TEST_HOOKS
       if (const auto job_fn = io_test_on_job_hook_.load(std::memory_order_acquire)) {
         job_fn(io_test_hook_ctx_.load(std::memory_order_acquire));
       }
+#endif
       const L3ReadJob& job = batch->jobs[idx];
       if (batch->cancelled.load(std::memory_order_acquire)) {
         if (batch->job_failed) batch->job_failed[idx].store(1u, std::memory_order_release);

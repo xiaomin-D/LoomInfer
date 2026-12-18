@@ -48,17 +48,28 @@ class ILoomModel {
     (void)seq_id;
     (void)keep_as_prefix;
   }
+  virtual bool has_sequence(uint64_t seq_id) const = 0;
   virtual LoomStatus set_sequence_logit_mask(uint64_t seq_id,
                                              const uint64_t* allowed_bitset,
                                              uint32_t num_words) {
+    if (!has_sequence(seq_id)) {
+      set_last_error_detail("unknown seq_id for logit mask");
+      return LOOM_ERR_NOT_FOUND;
+    }
     if (!allowed_bitset || num_words == 0u) {
       seq_logit_masks_.erase(seq_id);
       return LOOM_OK;
     }
     const uint32_t vocab = capabilities().vocab_size;
-    if (vocab == 0u) return LOOM_ERR_INVALID_ARG;
+    if (vocab == 0u) {
+      set_last_error_detail("model has zero vocab_size");
+      return LOOM_ERR_INVALID_ARG;
+    }
     const uint32_t max_words = (vocab - 1u) / 64u + 1u;
-    if (num_words > max_words) return LOOM_ERR_INVALID_ARG;
+    if (num_words > max_words) {
+      set_last_error_detail("logit mask num_words exceeds vocab bitset width");
+      return LOOM_ERR_INVALID_ARG;
+    }
     bool any_allowed = false;
     for (uint32_t w = 0u; w < num_words; ++w) {
       uint64_t bits = allowed_bitset[w];
@@ -71,7 +82,10 @@ class ILoomModel {
         break;
       }
     }
-    if (!any_allowed) return LOOM_ERR_INVALID_ARG;
+    if (!any_allowed) {
+      set_last_error_detail("logit mask allows zero tokens within [0, vocab_size)");
+      return LOOM_ERR_INVALID_ARG;
+    }
     auto& dst = seq_logit_masks_[seq_id];
     dst.assign(allowed_bitset, allowed_bitset + num_words);
     return LOOM_OK;
@@ -222,70 +236,9 @@ inline void reserve_token_history(std::vector<int32_t>& hist, size_t extra_token
 using speculative::clamp_draft_k_to_context;
 using speculative::run_chunked_subbatches;
 using speculative::run_post_mutation_guarded;
-using speculative::SpecStepLedger;
-
-/* Strong exception-safe L1 expert promotion planner:
- * Pre-allocates ALL scratch buffers (`out_hot_l2`, `out_victims`) BEFORE mutating any L1/L2
- * score/slot metadata so a host std::bad_alloc leaves L1/L2 tables 100% untouched & consistent! */
-inline bool plan_l1_expert_promotions(size_t total_experts,
-                                      size_t l1_used,
-                                      size_t max_promotes,
-                                      float decay,
-                                      const uint32_t* hits_host,
-                                      const int32_t* l1_key_to_slot,
-                                      std::vector<float>& l1_all_scores,
-                                      std::vector<float>& l1_slot_score,
-                                      uint64_t& l1_hits,
-                                      uint64_t& l1_misses,
-                                      std::vector<int32_t>& out_hot_l2,
-                                      std::vector<uint32_t>& out_victims,
-                                      size_t& out_num_v) noexcept {
-  out_num_v = 0u;
-  try {
-    /* Phase 1 (purely fallible allocation, ZERO mutations to L1/L2 state): */
-    out_hot_l2.clear();
-    out_hot_l2.reserve(total_experts);
-    out_victims.resize(l1_used);
-  } catch (...) {
-    out_hot_l2.clear();
-    out_victims.clear();
-    return false;
-  }
-
-  /* Phase 2 (noexcept score update + candidate/victim selection; cannot throw or allocate!): */
-  for (size_t g = 0u; g < total_experts; ++g) {
-    l1_all_scores[g] *= decay;
-    const uint32_t h = hits_host[g];
-    const int32_t slot = l1_key_to_slot[g];
-    if (h > 0u) {
-      l1_all_scores[g] += static_cast<float>(h);
-      if (slot >= 0) {
-        l1_hits += h;
-      } else {
-        l1_misses += h;
-        out_hot_l2.push_back(static_cast<int32_t>(g));
-      }
-    }
-    if (slot >= 0) {
-      l1_slot_score[static_cast<size_t>(slot)] = l1_all_scores[g];
-    }
-  }
-  if (out_hot_l2.empty() || l1_used == 0u || max_promotes == 0u) return true;
-
-  const size_t num_cands = std::min<size_t>(max_promotes, out_hot_l2.size());
-  std::partial_sort(out_hot_l2.begin(), out_hot_l2.begin() + static_cast<std::ptrdiff_t>(num_cands),
-                    out_hot_l2.end(),
-                    [&](int32_t a, int32_t b) { return l1_all_scores[a] > l1_all_scores[b]; });
-
-  std::iota(out_victims.begin(), out_victims.end(), 0u);
-  out_num_v = std::min<size_t>(num_cands, out_victims.size());
-  std::partial_sort(out_victims.begin(), out_victims.begin() + static_cast<std::ptrdiff_t>(out_num_v),
-                    out_victims.end(),
-                    [&](uint32_t a, uint32_t b) { return l1_slot_score[a] < l1_slot_score[b]; });
-  return true;
-}
 
 /* Built-in model factories (registered automatically inside ModelRegistry). */
+std::unique_ptr<ILoomModel> create_mock_model();
 std::unique_ptr<ILoomModel> create_hy4_flash_model();
 std::unique_ptr<ILoomModel> create_qwen4_moe_model();
 std::unique_ptr<ILoomModel> create_dsv41_flash_model();
