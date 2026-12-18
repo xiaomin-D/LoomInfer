@@ -223,8 +223,8 @@ __global__ void kv_norm_rope_write_devpos_kernel(
  * FlashDecoding Software-Pipelined 16-Warp Split-KV Multi-Head Absorbed MLA (kv_lora_rank=512, qk_rope_dim=64).
  * 1 block (16 warps = 512 threads) processes 1 query token t and kH consecutive heads (kH=2 when H%2==0, else kH=1):
  *   - 16 warps/block = 4 warps/scheduler -> hides L2 latency AND cuts serial KV loop to KV/16 (64 tokens at KV=1024)!
- *   - kH=2 shares ONE coalesced load + unpack of kvc[j] & kpe[j] across 2 heads -> 2x less L2 traffic & 96 blocks
- *     (1 single wave!) for T=6, H=32 on RTX 5090 (170 SMs), with ZERO register spills (<= 128 regs/thread)!
+ *   - kH=2 shares ONE coalesced load + unpack of kvc[j] & kpe[j] across 2 heads -> 2x less L2 traffic and
+ *     96 CTAs for T=6, H=32 (1 single wave on >=96-SM GPUs) with zero register spills (<= 128 regs/thread).
  *   - 1-step software prefetch overlaps L2 fetch of token j+1 with FP32 dot/shuffle/exp/acc compute of token j!
  *   - Branch-predicted uniform online softmax (`if (score > m_max)`) cuts __expf & acc FP32 ops by 2x (0 divergence!).
  *   - ZERO __syncthreads() in the KV loop; 100% bit-invariant across M=1..8 (each token t is independent).

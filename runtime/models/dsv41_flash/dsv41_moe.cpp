@@ -563,11 +563,11 @@ LoomStatus Dsv41FlashModel::run_moe(const Dsv41LayerGpu& layer,
       if (l3_miss_idxs.empty()) {
         launch_l3_1la_prefetch();
       }
-      /* PATH C (Decode / Verify): Dual-Bus Split-L2 (Zen 5 CPU || PCIe 5.0 H2D -> GPU) + L1 GPU + L3 NVMe!
-       * On Ryzen 9 9950X + PCIe 5.0, PCIe DMA inside the IOD bypasses the CCD GMI3 link, lifting
-       * aggregate DDR5-6000 bandwidth from 53 GB/s -> 73.4 GB/s (+39%) with 100% 0-ULP SPEC-EXACT parity!
+      /* PATH C (Decode / Verify): Dual-Bus Split-L2 (CPU || PCIe H2D -> GPU) + L1 GPU + L3 NVMe.
+       * On tested multi-CCD x86_64 + PCIe 5.0 hosts, overlapping PCIe DMA with CPU DDR reads avoids
+       * cross-CCD contention and raises aggregate L2 bandwidth while preserving exact parity.
        * With l2_gpu_split_pct_=46, N=3 splits 1 GPU + 2 CPU cleanly; N>=2 uses Dual-Bus ring slots 0..2
-       * while slot 3 stays dedicated to 1LA Attention-window prefetch! */
+       * while slot 3 stays dedicated to 1LA Attention-window prefetch. */
       const bool promote_done =
           !promote_in_flight_ || (ev_promote_done_ != nullptr && loom_cuda_event_query(ev_promote_done_) == 0);
       if (promote_in_flight_ && promote_done) {

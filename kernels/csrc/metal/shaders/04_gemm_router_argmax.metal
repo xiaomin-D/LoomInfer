@@ -655,7 +655,7 @@ kernel void copy_strided_bf16x4_k(
 
 /* ============================================================================
  * 4b. Metal 4 Neural Accelerator BF16 Prefill GEMM + Split-K (M > 8, MSL 4.0+)
- * Zero threadgroup memory, zero barriers, exact FP32 accumulation (15.2 TFLOPS on M5 Pro!).
+ * Zero threadgroup memory, zero barriers, exact FP32 accumulation on Metal 4.
  * ============================================================================ */
 struct GemmSplitKParams {
     int M;

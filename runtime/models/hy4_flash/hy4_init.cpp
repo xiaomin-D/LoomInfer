@@ -435,10 +435,16 @@ LoomStatus Hy4FlashModel::load(const LoomEngineConfig& cfg) {
       }
       if (!expert_profile_path_.empty()) {
         std::string load_prof_path = expert_profile_path_;
-        std::error_code pec;
-        if (!std::filesystem::exists(load_prof_path, pec) && !shuttle_.hw().l3_cache_dir.empty()) {
+        if (!shuttle_.hw().l3_cache_dir.empty() &&
+            expert_profile_path_ == shuttle_.hw().l3_cache_dir + "/shuttle_experts.prof") {
+          std::error_code f_ec;
           const std::string legacy_prof = shuttle_.hw().l3_cache_dir + "/horizon_experts.prof";
-          if (std::filesystem::exists(legacy_prof, pec)) {
+          if (!std::filesystem::exists(load_prof_path, f_ec) &&
+              std::filesystem::exists(legacy_prof, f_ec)) {
+            std::fprintf(stderr,
+                         "[Loom][Shuttle] DEPRECATED: reading legacy v0.1.0 hotset profile '%s' "
+                         "(future writes save to '%s').\n",
+                         legacy_prof.c_str(), expert_profile_path_.c_str());
             load_prof_path = legacy_prof;
           }
         }

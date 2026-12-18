@@ -664,7 +664,7 @@ kernel void nvfp4_mpp_64x64_f32out_k(
 
 /* Direct-A Half-Bs Metal 4 Neural Accelerator FP8-G32 Linear for M=1..8 (TN=16, TK=128, 2 SGs, 0-ULP M-invariant!).
  * 64 threads load 16 rows x 4 groups of 32 FP8 bytes = 64 groups (1 group/thread, 4 KiB TG SRAM -> 2x occupancy!)
- * directly into threadgroup half Bs[16*128] and run matmul2d(8, 16, 128) on Apple M5 Pro's Neural Accelerator! */
+ * directly into threadgroup half Bs[16*128] and run matmul2d(8, 16, 128) on Metal 4 tensor ops. */
 template <bool F32_OUT>
 static inline void fp8_g32_mpp_h_8x16x128_impl(
     device bfloat* A, device const uchar* Bw, device const half* Bsf,

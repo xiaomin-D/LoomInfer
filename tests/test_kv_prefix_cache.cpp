@@ -293,7 +293,7 @@ void test_persistent_cache_hygiene() {
               /*budget_bytes=*/1024ULL * 1024ULL, /*lowbit_mode=*/false);
   CHECK(rcache.enable_l3_persistence(l3_dir, 1024ULL * 1024ULL, /*model_tag=*/0xCAFEBABEULL),
         "radix L3 persistence init");
-  const std::string l3_file = l3_dir + "/horizon_prefix_l3.bin";
+  const std::string l3_file = l3_dir + "/shuttle_prefix_l3.bin";
   struct stat l3st{};
   CHECK(::stat(l3_file.c_str(), &l3st) == 0 && (l3st.st_mode & 0777) == 0600,
         "radix L3 cache file created with 0600 permissions");

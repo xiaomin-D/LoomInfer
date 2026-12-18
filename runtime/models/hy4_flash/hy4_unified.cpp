@@ -431,7 +431,7 @@ LoomStatus Hy4FlashModel::step_unified(const LoomUnifiedBatchDesc& batch,
     }
   }
 
-  /* Single async expert cache promotion per unified step (HorizonVM 3-tier L2/L3 resolver!). */
+  /* Single async expert cache promotion per unified step (3-tier L2/L3 resolver). */
   const uint32_t n_prom = launch_async_promote(/*is_prefill=*/(has_prefill && !has_decode), 0u, 256u);
 
   const double step_ms = static_cast<double>(pal::monotonic_ns() - t_step0) / 1e6;

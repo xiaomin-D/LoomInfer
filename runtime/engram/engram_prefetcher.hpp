@@ -44,7 +44,7 @@ struct EngramPrefetchedData {
 /*
  * Asynchronous Parallel NVMe pread() Engram Prefetcher (default 8 persistent I/O threads,
  * configurable via LOOM_ENGRAM_IO_THREADS, unpinned so sleeping I/O threads never contend with
- * 9950X MoE compute cores).
+ * AVX-512 MoE compute cores).
  *
  * At Layer 0 entry, submits token IDs + lookback history for ALL active Engram layers (1, 11, 21, 31).
  * Processes Engram layers STRICTLY IN ORDER (Layer 1 first, then 11, 21, 31):
@@ -700,7 +700,7 @@ class AsyncEngramPrefetcher {
   }
 
   void io_helper_main() {
-    /* Intentionally NOT pinned to MoE compute cores so sleeping I/O threads never preempt 9950X compute. */
+    /* Intentionally not pinned to MoE compute cores so sleeping I/O threads never preempt CPU compute. */
     constexpr size_t kBounceBytes = 16384ULL;
     uint8_t* bounce = static_cast<uint8_t*>(pal::alloc_aligned_4k(kBounceBytes));
     struct BounceGuard {

@@ -8,8 +8,8 @@
  *     with 100% coalesced 256 B/warp (uint2 x 32 lanes) GDDR7 weight streaming.
  *   - Reads CUTLASS-swizzled UE4M3 scale factors directly in-place (zero duplicate scales).
  *   - Fuses Gate + Up + Clamped SwiGLU in registers (eliminating intermediate HBM round-trips).
- *   - Exact W4A4 block-16 quantization + fixed K-reduction order guarantees 0-ULP M=1..8
- *     bit-invariance AND exact parity with CPU Zen 5 AVX-512 Path C (`emulate_w4a4=true`).
+ *   - Exact W4A4 block-16 quantization + fixed K-reduction order guarantees M=1..8
+ *     bit-invariance and parity with CPU AVX-512 W4A4 emulation (`emulate_w4a4=true`).
  *   - 128-slot ring buffer eliminates host ring contention and WDDM sync stalls.
  */
 #include "../common/cuda_internal_ops.h"

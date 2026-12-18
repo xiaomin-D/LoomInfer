@@ -40,7 +40,7 @@ __device__ __forceinline__ void conv1d_k4_d1_channel_exec(
 }
 
 /* Zero-Spill Register-Specialized Causal Conv1D for K == 4, dil == 1 (all 30 GDN layers + rollback!).
- * Uses 64 threads/CTA (128 CTAs for CD=8192) to saturate 75% of RTX 5090 SMs vs 18.8% at 256 threads. */
+ * Uses 64 threads/CTA (128 CTAs for CD=8192) to improve SM120 occupancy vs 256 threads. */
 __launch_bounds__(64, 8)
 __global__ void causal_conv1d_k4_d1_bf16_kernel(
     const __nv_bfloat16* __restrict__ x,
@@ -191,7 +191,7 @@ __global__ void causal_conv1d_bf16_kernel(
 /* ============================================================================
  * 3. Register-Resident 16-Way Split-Dv Gated DeltaNet (512 CTAs, 32 floats/th!)
  *    Zero SMEM for S[128,128], ZERO __syncthreads(), 3.01 active warps/SM on
- *    RTX 5090 (170 SMs), 2-step in-warp butterfly reduce -> 100% 0-ULP T=1..8!
+ *    SM120, 2-step in-warp butterfly reduce -> 0-ULP T=1..8.
  * ============================================================================ */
 
 /* Shared Wave-3 vectorized float4 (LDG.128/STG.128) + Hoisted Q/K + 8-Chunk Split-Dv GDN core. */
@@ -503,8 +503,8 @@ __global__ void gdn_coalesced128_bf16_kernel(
 
 /* ============================================================================
  * 3b. Chunkwise Parallel WY TensorCore Gated DeltaNet Prefill (C=32, T >= 16!)
- *   - Stage 1: Fully parallel across (num_chunks, Hv): L2-norm, WY inverse (I+A)^-1,
- *              W, U, Qg, Kg, L_mat, chunk_decay (saturates all 170 SMs!).
+ *   - Stage 1: Parallel across (num_chunks, Hv) blocks: L2-norm, WY inverse (I+A)^-1,
+ *              W, U, Qg, Kg, L_mat, chunk_decay.
  *   - Stage 2: Persistent register-resident S_fp32[128,32] per (hv, dv_chunk) with
  *              4 mma.m16n8k16 BF16 TensorCore GEMMs per 32-token chunk (15-40x faster!).
  * ============================================================================ */
@@ -2261,10 +2261,9 @@ __device__ __forceinline__ void bitonic_sort_smem_asc_dev(
   }
 }
 
-/* Mechanism #4 (0-ULP Exact): O(N) 2-Pass SMEM-Compacted (fast path when eq0 <= 2048 & g_budget <= 512)
- * + 3-Pass (11+11+10 bit) Warp-Aggregated (__match_any_sync) Radix-Histogram Top-K fallback!
- * Cuts global memory passes from 5 -> 2 (2.5x less DRAM traffic at 256K..1M!) with 100% bit-for-bit
- * identical deterministic [gt_asc | eq_asc] output! */
+/* O(N) 2-pass SMEM-compacted top-k (when eq0 <= 2048 & g_budget <= 512) with a 3-pass
+ * (11+11+10 bit) warp-aggregated (__match_any_sync) radix-histogram fallback, producing
+ * deterministic [gt_asc | eq_asc] output. */
 template <bool kUseLdg>
 __device__ __forceinline__ void qsa_radix_compact_dev(
     const uint32_t* keys, int32_t ng, int32_t g_start, int32_t g_budget,

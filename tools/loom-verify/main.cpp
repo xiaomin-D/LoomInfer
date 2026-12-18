@@ -761,7 +761,12 @@ int main(int argc, char** argv) {
                               uint64_t base_seq_id,
                               const std::vector<int32_t>& ptoks,
                               uint32_t steps) -> int {
-    const uint32_t spec_k = draft_k_explicit ? cli_draft_k : std::max<uint32_t>(1u, caps.max_draft_k);
+    const uint32_t spec_k = draft_k_explicit ? std::min<uint32_t>(cli_draft_k, caps.max_draft_k) : caps.max_draft_k;
+    if (spec_k == 0u) {
+      std::printf("[loom-verify][%s] [Tier 1 — Token-Level SPEC-EXACT] SKIP: model reports max_draft_k=0 (no active drafter)\n",
+                  label);
+      return 0;
+    }
     std::vector<int32_t> ref_toks, spec_toks;
     std::vector<LoomTokenLogprob> ref_lps, spec_lps;
     std::string tag_ref = std::string(label) + "_K0";
@@ -916,6 +921,12 @@ int main(int argc, char** argv) {
         uint32_t step_emitted = 0;
         for (uint32_t b = 0; b < B; ++b) {
           const uint32_t ac = acc_counts[b];
+          if (ac == 0u || ac > out_stride) {
+            std::fprintf(stderr,
+                         "[loom-verify][%s] B=%u decode step %u slice %u invalid accepted_count=%u (stride=%u)\n",
+                         tag, B, step, b, ac, out_stride);
+            return 1;
+          }
           step_emitted += ac;
           cur_pos[b] += ac;
           for (uint32_t j = 0; j < ac; ++j) {
@@ -955,61 +966,67 @@ int main(int argc, char** argv) {
         for (uint32_t b = 1; b < B; ++b) {
           loom_seq_release(engine, seq_ids[b], false);
         }
-        const uint32_t spec_k = draft_k_explicit ? cli_draft_k : std::max<uint32_t>(1u, caps.max_draft_k);
-        uint32_t rec_steps = 0;
-        uint32_t rec_acc_total = 0;
-        double rec_ms = 0.0;
-        const size_t target_len = seq_gens[0].size() + decode_steps;
-        std::vector<uint32_t> rec_per_step_acc;
-        while (seq_gens[0].size() < target_len) {
-          uint32_t ac = 0;
-          LoomUnifiedSeqDesc rseq{};
-          rseq.seq_id = seq_ids[0];
-          rseq.token_offset = 0u;
-          rseq.num_tokens = 1u;
-          rseq.pos_offset = cur_pos[0];
-          rseq.draft_k = spec_k;
-          rseq.is_prefill_chunk = false;
-          rseq.emit_next_token = true;
-          rseq.sampling = sampling;
-          LoomUnifiedBatchDesc db{};
-          db.num_seqs = 1;
-          db.seqs = &rseq;
-          db.total_input_tokens = 1u;
-          db.token_ids = &cur_toks[0];
-          LoomStepOutput out{};
-          out.num_seqs = 1;
-          out.accepted_counts = &ac;
-          out.accepted_tokens = acc_toks.data();
-          const auto t0 = std::chrono::steady_clock::now();
-          LoomStatus rst = loom_step_unified(engine, &db, &out);
-          const auto t1 = std::chrono::steady_clock::now();
-          if (rst != LOOM_OK || ac == 0) {
-            std::fprintf(stderr, "[loom-verify][%s] B->1 recovery step failed: %d (ac=%u)\n",
-                         tag, static_cast<int>(rst), ac);
-            return 1;
+        if (caps.max_draft_k == 0u) {
+          std::printf("[loom-verify][%s] B=%u->B=1 Spec Recovery: SKIP (model reports max_draft_k=0; no active drafter)\n",
+                      tag, B);
+          loom_seq_release(engine, seq_ids[0], false);
+        } else {
+          const uint32_t spec_k = draft_k_explicit ? std::min<uint32_t>(cli_draft_k, caps.max_draft_k) : caps.max_draft_k;
+          uint32_t rec_steps = 0;
+          uint32_t rec_acc_total = 0;
+          double rec_ms = 0.0;
+          const size_t target_len = seq_gens[0].size() + decode_steps;
+          std::vector<uint32_t> rec_per_step_acc;
+          while (seq_gens[0].size() < target_len) {
+            uint32_t ac = 0;
+            LoomUnifiedSeqDesc rseq{};
+            rseq.seq_id = seq_ids[0];
+            rseq.token_offset = 0u;
+            rseq.num_tokens = 1u;
+            rseq.pos_offset = cur_pos[0];
+            rseq.draft_k = spec_k;
+            rseq.is_prefill_chunk = false;
+            rseq.emit_next_token = true;
+            rseq.sampling = sampling;
+            LoomUnifiedBatchDesc db{};
+            db.num_seqs = 1;
+            db.seqs = &rseq;
+            db.total_input_tokens = 1u;
+            db.token_ids = &cur_toks[0];
+            LoomStepOutput out{};
+            out.num_seqs = 1;
+            out.accepted_counts = &ac;
+            out.accepted_tokens = acc_toks.data();
+            const auto t0 = std::chrono::steady_clock::now();
+            LoomStatus rst = loom_step_unified(engine, &db, &out);
+            const auto t1 = std::chrono::steady_clock::now();
+            if (rst != LOOM_OK || ac == 0u || ac > out_stride) {
+              std::fprintf(stderr, "[loom-verify][%s] B->1 recovery step failed: %d (ac=%u, stride=%u)\n",
+                           tag, static_cast<int>(rst), ac, out_stride);
+              return 1;
+            }
+            rec_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+            ++rec_steps;
+            rec_acc_total += ac;
+            cur_pos[0] += ac;
+            rec_per_step_acc.push_back(ac);
+            for (uint32_t j = 0; j < ac && seq_gens[0].size() < target_len; ++j) {
+              seq_gens[0].push_back(acc_toks[j]);
+            }
+            cur_toks[0] = acc_toks[ac - 1];
           }
-          rec_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-          ++rec_steps;
-          rec_acc_total += ac;
-          cur_pos[0] += ac;
-          rec_per_step_acc.push_back(ac);
-          for (uint32_t j = 0; j < ac && seq_gens[0].size() < target_len; ++j) {
-            seq_gens[0].push_back(acc_toks[j]);
+          const double rec_g = static_cast<double>(rec_acc_total) / static_cast<double>(std::max(1u, rec_steps));
+          const double rec_tps = (rec_ms > 0.0) ? (1000.0 * static_cast<double>(rec_acc_total) / rec_ms) : 0.0;
+          std::printf("[loom-verify][%s] B=%u->B=1 Spec Recovery (draft_k=%u): %u acc in %u steps "
+                      "(G_Spec=%.2f, %.2f tok/s, per-step acc=[",
+                      tag, B, spec_k, rec_acc_total, rec_steps, rec_g, rec_tps);
+          for (size_t k = 0; k < rec_per_step_acc.size(); ++k) {
+            std::printf("%s%u", k == 0 ? "" : ",", rec_per_step_acc[k]);
           }
-          cur_toks[0] = acc_toks[ac - 1];
+          std::printf("])\n");
+          loom_seq_release(engine, seq_ids[0], false);
         }
-      const double rec_g = static_cast<double>(rec_acc_total) / static_cast<double>(std::max(1u, rec_steps));
-      const double rec_tps = (rec_ms > 0.0) ? (1000.0 * static_cast<double>(rec_acc_total) / rec_ms) : 0.0;
-      std::printf("[loom-verify][%s] B=%u->B=1 Spec Recovery (draft_k=%u): %u acc in %u steps "
-                  "(G_Spec=%.2f, %.2f tok/s, per-step acc=[",
-                  tag, B, spec_k, rec_acc_total, rec_steps, rec_g, rec_tps);
-      for (size_t k = 0; k < rec_per_step_acc.size(); ++k) {
-        std::printf("%s%u", k == 0 ? "" : ",", rec_per_step_acc[k]);
-      }
-      std::printf("])\n");
-      loom_seq_release(engine, seq_ids[0], false);
-    } else {
+      } else {
       for (uint32_t b = 0; b < B; ++b) {
         loom_seq_release(engine, seq_ids[b], false);
       }
@@ -1026,14 +1043,22 @@ int main(int argc, char** argv) {
       prompt_tokens = {100, 101, 102, 103, 104, 105};
     }
     if (verify_batch_parity || verify_batch_recovery) {
-      const uint32_t total_ref_tokens = verify_batch_recovery ? (1u + 2u * steps) : (1u + steps);
+      const bool do_recovery = verify_batch_recovery && caps.max_draft_k > 0u;
+      if (verify_batch_recovery && caps.max_draft_k == 0u) {
+        std::printf("[loom-verify] [Tier 1 — Token-Level BATCH RECOVERY] SKIP: model reports max_draft_k=0 (no active drafter)\n");
+        if (!verify_batch_parity) {
+          loom_engine_shutdown(engine);
+          return 0;
+        }
+      }
+      const uint32_t total_ref_tokens = do_recovery ? (1u + 2u * steps) : (1u + steps);
       std::vector<int32_t> ref_b1, batch_seq0;
       if (run_prompt("REF_B1_K0", 9000, prompt_tokens, total_ref_tokens, 0u, &ref_b1) != 0) {
         loom_engine_shutdown(engine);
         return 1;
       }
-      if (run_batch_decode(verify_batch_recovery ? "BATCH_RECOVER" : "BATCH_PARITY",
-                           9100, B, prompt_tokens, steps, verify_batch_recovery, &batch_seq0) != 0) {
+      if (run_batch_decode(do_recovery ? "BATCH_RECOVER" : "BATCH_PARITY",
+                           9100, B, prompt_tokens, steps, do_recovery, &batch_seq0) != 0) {
         loom_engine_shutdown(engine);
         return 1;
       }
@@ -1054,7 +1079,7 @@ int main(int argc, char** argv) {
       }
       std::printf("[loom-verify] [Tier 1 — Token-Level BATCH PARITY] PASS: %zu/%zu tokens identical "
                   "(B=1 vs B=%u%s; token-level check only — see CTests for Tier 2/3 kernel & fault parity)\n",
-                  cmp_n, ref_b1.size(), B, verify_batch_recovery ? " + B->1 spec recovery" : "");
+                  cmp_n, ref_b1.size(), B, do_recovery ? " + B->1 spec recovery" : "");
     } else {
       if (run_batch_decode("BATCH", 9200, B, prompt_tokens, steps, false, nullptr) != 0) {
         loom_engine_shutdown(engine);

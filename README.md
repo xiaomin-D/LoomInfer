@@ -105,7 +105,7 @@ Bars show out-of-the-box `POST /v1/chat/completions` streaming decode averages u
 </picture>
 </div>
 
-At startup, LoomInfer probes PCIe H2D/D2H, system RAM, and NVMe Direct I/O bandwidth, then places hot experts, KV cache, and lookup tables across VRAM, pinned RAM, and NVMe with zero-copy prefetching and a pure-C11 ABI boundary — see [Architecture](docs/ARCHITECTURE.md) and [Request Flow](docs/REQUEST_FLOW.md).
+For tiered models (Hy4 and DeepSeek), LoomInfer probes VRAM D2D, PCIe H2D, system RAM, and NVMe Direct I/O bandwidth at startup, placing hot experts, KV cache, and lookup tables across VRAM, pinned RAM, and NVMe with zero-copy prefetching and a pure-C11 ABI boundary — see [Architecture](docs/ARCHITECTURE.md) and [Request Flow](docs/REQUEST_FLOW.md).
 
 ---
 

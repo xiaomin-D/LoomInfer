@@ -223,9 +223,9 @@ LoomStatus Qwen4FlashModel::init_dflash2_drafter(const std::string& target_model
     dflash2_max_ctx_len_ = 1048576;
   }
 
-  /* Use NVFP4 draft lm_head on full-resident CUDA & Metal UMA (target lm_head stays 100% native BF16!):
-   * On Apple M5 Pro, NVFP4 M=7 draft lm_head cuts DFlash2 draft latency by ~2.5 ms/step with identical G_Spec
-   * while skipping L3-tiered low-RAM Macs to save ~270 MiB (opt out via LOOM_QWEN4_DFLASH2_BF16_LMHEAD=1). */
+  /* Use NVFP4 draft lm_head on full-resident CUDA & Metal UMA (target lm_head stays 100% native BF16):
+   * Reduces DFlash2 draft latency under exact target verification while skipping L3-tiered low-RAM Macs
+   * to save ~270 MiB (opt out via LOOM_QWEN4_DFLASH2_BF16_LMHEAD=1). */
   const bool want_nvfp4_draft_lm =
       (!experts_l3_tiered_ && !tc.qwen4_dflash2_bf16_lmhead) ||
       tc.qwen4_dflash2_nvfp4_lmhead;

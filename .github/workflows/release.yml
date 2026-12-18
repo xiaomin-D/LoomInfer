@@ -120,6 +120,7 @@ jobs:
           mkdir -p /tmp/cuda_stub_link
           ln -sf /usr/local/cuda-12.9/lib64/stubs/libcuda.so /tmp/cuda_stub_link/libcuda.so.1
           cmake -S . -B build_release -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DLOOM_BUILD_TESTS=OFF \
             -DLOOM_ENABLE_CUDA=ON -DLOOM_NATIVE_CPU=OFF -DCMAKE_CUDA_ARCHITECTURES=120a \
             -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath-link,/tmp/cuda_stub_link"
           cmake --build build_release -j "$(nproc)"

@@ -193,6 +193,11 @@ loom_ensure_built() {
     lib_ext="dylib"
   fi
   local need_cpp=0
+  local tests_cached_on=0
+  if [ -f "${build_abs}/CMakeCache.txt" ] && grep -q '^LOOM_BUILD_TESTS:BOOL=ON$' "${build_abs}/CMakeCache.txt"; then
+    tests_cached_on=1
+    need_cpp=1
+  fi
   if [ ! -f "${build_abs}/libloom_runner.${lib_ext}" ] || [ ! -f "${build_abs}/loom-verify" ]; then
     need_cpp=1
   fi
@@ -205,7 +210,7 @@ loom_ensure_built() {
     if [ "${LOOM_OS}" != "Darwin" ] && ! command -v nvcc >/dev/null 2>&1 && [ -x /usr/local/cuda/bin/nvcc ]; then
       export PATH="/usr/local/cuda/bin:${PATH}"
     fi
-    local cmake_flags=(-DCMAKE_BUILD_TYPE=Release)
+    local cmake_flags=(-DCMAKE_BUILD_TYPE=Release -DLOOM_BUILD_TESTS=OFF)
     if command -v ninja >/dev/null 2>&1; then
       cmake_flags+=(-G Ninja)
     fi
@@ -218,6 +223,8 @@ loom_ensure_built() {
     fi
     if [ ! -f "${build_abs}/CMakeCache.txt" ]; then
       cmake -S "${LOOM_ROOT}" -B "${build_abs}" "${cmake_flags[@]}"
+    elif [ "${tests_cached_on}" -eq 1 ]; then
+      cmake -S "${LOOM_ROOT}" -B "${build_abs}" -DLOOM_BUILD_TESTS=OFF
     fi
     cmake --build "${build_abs}" -j "${LOOM_JOBS}"
   fi

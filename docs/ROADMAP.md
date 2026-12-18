@@ -7,9 +7,9 @@ This roadmap tracks LoomInfer's completed architectural foundations and planned 
 ## Completed Foundations
 
 - **3-Component Architecture (`runtime / kernels / server`)**:
-  - Component-owned pure-C11 ABI headers (`runtime/include/loom.h`, `kernels/include/*.h`) with hidden-visibility symbol sealing (`13` exported C11 entry points in `libloom_runner`).
-  - Independently buildable `kernels/` component (`cmake -S kernels`, `find_package(LoomKernel)`).
-  - Ownership-clean shared runtime primitives (`execution/workspace.hpp`, `execution/moe_executor.hpp`, `loader/expert_view.hpp`, `memory/kv_prefix_cache.hpp`, `speculative/speculative_step.hpp`) and responsibility-split model forward modules.
+  - Component-owned pure-C11 ABI headers (`runtime/include/loom.h`, `kernels/include/*.h`) with hidden-visibility symbol sealing (`libloom_runner` v3 C API and `libloom_device_ops` core exports + optional model extension tables).
+  - Independently buildable `kernels/` component (`cmake -S kernels`, `find_package(LoomKernel)` -> `LoomKernel::device_ops` / `LoomKernel::cpu_ops`).
+  - Ownership-clean shared runtime primitives (`execution/workspace.hpp`, `execution/moe_executor.hpp`, `memory/kv_prefix_cache.hpp`, `speculative/speculative_step.hpp`) and responsibility-split model forward modules.
 - **Converged Configuration & Cache Hygiene**:
   - Parsed-once, immutable-per-engine-init `TuningConfig` (`CLI > OS Env > loom.toml > Auto`) with CI-enforced documentation parity in [Tuning & Configuration](TUNING.md).
   - Restrictive `0600` persistent cache files (`hotset`, L3 Radix KV, Engram maps), no silent `/tmp` fallback, and magic/geometry/CRC32 load validation.
@@ -17,9 +17,9 @@ This roadmap tracks LoomInfer's completed architectural foundations and planned 
   - `ShuttlePaging` 3-tier coordination (`L1 VRAM <-> L2 2MB-HugePage RAM <-> L3 NVMe O_DIRECT`) with `<50 ms` bus auto-calibration and 2-tier UMA simplification on Apple Silicon.
   - Long-context execution tested up to `1,048,576` tokens on Qwen4 (525K on Hy4, 64K on DeepSeek).
   - Scoped speculative parity verification across `DFlash2`, `MTP`, `DFly2`, `DSpark`, and same-host GPU/CPU/NVMe placement (see [Precision Policy](PRECISION.md)).
-- **Zero-Dependency Serving & Agent Endpoints**:
-  - Pure-Rust HTTP/1.1 Keep-Alive + SSE server exposing compatible OpenAI (`Chat`, `Completions`, `Responses`) and Anthropic (`Messages`) endpoints with JSON Schema constrained decoding and loopback security defaults.
-  - Standalone zero-GPU orchestration CTest suite (`workspace_arena`, `kv_prefix_cache`, `moe_executor`, `spec_step`) alongside CUDA/Metal kernel and protocol integration tests.
+- **Async Rust Serving & Agent Endpoints**:
+  - Async Rust HTTP/1.1 + SSE server (`axum`/`tokio`/`serde`/`clap`/`tracing`) exposing compatible OpenAI (`Chat`, `Completions`, `Responses`) and Anthropic (`Messages`) endpoints with native JSON-Schema constrained decoding and loopback security defaults.
+  - Labeled CTest suite (`ctest -L unit` for zero-GPU orchestration/memory tests and `ctest -L gpu` for CUDA/Metal kernel suites) plus standalone `tools/loom-verify`.
 
 ---
 
@@ -33,7 +33,7 @@ This roadmap tracks LoomInfer's completed architectural foundations and planned 
 ### 2. Multi-Sequence Serving & Memory Efficiency
 - **Cross-Model Continuous Batching**: Bring V2 paged KV + multi-sequence batched speculative verification to feature parity across all supported sparse MoE families under tight VRAM budgets.
 - **Adaptive Prefix Cache Tiering**: Extend L3 NVMe persistent prefix caching with async write-back throttling and cross-request prefix-aware scheduling hints.
-- **Structured Output Throughput**: Accelerate zero-dependency JSON Schema FSM mask construction for large vocabularies and parallel tool-call schemas.
+- **Structured Output Throughput**: Accelerate native JSON-Schema DFA mask construction for large vocabularies and parallel tool-call schemas.
 
 ### 3. Model Architecture Coverage
 - **New Sparse & Hybrid Architectures**: Add new native model implementations under `runtime/models/<arch>/` behind `ModelRegistry` with zero changes to `server/` or `runtime/include/loom.h`.
