@@ -3,7 +3,9 @@
 #include "memory/hisparse_kv.hpp"
 #include "loader/safetensors_loader.hpp"
 #include "loom.h"
-#include "loom_cuda_ops.h"
+#include "loom_device_ops.h"
+#include "loom_ext_hy4.h"
+#include "runtime/gpu_types.hpp"
 #include "memory/pal.hpp"
 
 #include <algorithm>
@@ -236,7 +238,7 @@ void test_dfly2_fusion_and_hidden_correction() {
                                    static_cast<uint8_t*>(d_cat.ptr) + static_cast<size_t>(D) * 2),
             0);
   EXPECT_EQ(loom_cuda_gemm_bf16(stream, d_cat.ptr, d_eh_proj.ptr, nullptr, 1, D, 2 * D, 1.0f, 0.0f, d_fused.ptr), 0);
-  EXPECT_EQ(loom_cuda_gated_residual_add_bf16(stream, d_anchor.ptr, d_gate.ptr, d_fused.ptr, 1, D, d_out.ptr), 0);
+  EXPECT_EQ(loom_dev_get_ext_hy4()->gated_residual_add_bf16(stream, d_anchor.ptr, d_gate.ptr, d_fused.ptr, 1, D, d_out.ptr), 0);
   EXPECT_EQ(loom_cuda_stream_sync(stream), 0);
 
   std::vector<uint16_t> got_mtp(D);
@@ -404,11 +406,7 @@ void test_dfly2_two_segment_mla_attention() {
   };
 
   /* Case A: Dense history + causal draft */
-  EXPECT_EQ(loom_cuda_mla_absorbed_dfly_attn_bf16(
-                stream, d_qa.ptr, d_qp.ptr, ROPE, H * ROPE,
-                d_hkvc.ptr, d_hkpe.ptr, nullptr, HIST_LEN, HIST_CAP,
-                d_dkvc.ptr, d_dkpe.ptr, static_cast<const float*>(d_sinks.ptr),
-                Q, H, KV_RANK, ROPE, true, scale, d_out.ptr),
+  EXPECT_EQ(loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_dfly_attn_bf16, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = d_qa.ptr, .q_pe_bf16 = d_qp.ptr, .q_pe_head_stride = ROPE, .q_pe_token_stride = H * ROPE, .kv_c_cache = d_hkvc.ptr, .k_pe_cache = d_hkpe.ptr, .draft_kv_c = d_dkvc.ptr, .draft_k_pe = d_dkpe.ptr, .slots_dev = nullptr, .sinks_f32 = static_cast<const float*>(d_sinks.ptr), .num_q_tokens = Q, .kv_len = HIST_LEN, .capacity = HIST_CAP, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .attn_scale = scale, .causal_draft = true, .out_latent_bf16 = d_out.ptr}),
             0);
   EXPECT_EQ(loom_cuda_stream_sync(stream), 0);
   std::vector<uint16_t> got_a(static_cast<size_t>(Q) * H * KV_RANK);
@@ -417,11 +415,7 @@ void test_dfly2_two_segment_mla_attention() {
   EXPECT_TRUE(rel_a < 3e-3);
 
   /* Case B: Dense history + bidirectional draft */
-  EXPECT_EQ(loom_cuda_mla_absorbed_dfly_attn_bf16(
-                stream, d_qa.ptr, d_qp.ptr, ROPE, H * ROPE,
-                d_hkvc.ptr, d_hkpe.ptr, nullptr, HIST_LEN, HIST_CAP,
-                d_dkvc.ptr, d_dkpe.ptr, static_cast<const float*>(d_sinks.ptr),
-                Q, H, KV_RANK, ROPE, false, scale, d_out.ptr),
+  EXPECT_EQ(loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_dfly_attn_bf16, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = d_qa.ptr, .q_pe_bf16 = d_qp.ptr, .q_pe_head_stride = ROPE, .q_pe_token_stride = H * ROPE, .kv_c_cache = d_hkvc.ptr, .k_pe_cache = d_hkpe.ptr, .draft_kv_c = d_dkvc.ptr, .draft_k_pe = d_dkpe.ptr, .slots_dev = nullptr, .sinks_f32 = static_cast<const float*>(d_sinks.ptr), .num_q_tokens = Q, .kv_len = HIST_LEN, .capacity = HIST_CAP, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .attn_scale = scale, .causal_draft = false, .out_latent_bf16 = d_out.ptr}),
             0);
   EXPECT_EQ(loom_cuda_stream_sync(stream), 0);
   std::vector<uint16_t> got_b(static_cast<size_t>(Q) * H * KV_RANK);
@@ -430,12 +424,7 @@ void test_dfly2_two_segment_mla_attention() {
   EXPECT_TRUE(rel_b < 3e-3);
 
   /* Case C: Sparse permuted history + causal draft */
-  EXPECT_EQ(loom_cuda_mla_absorbed_dfly_attn_bf16(
-                stream, d_qa.ptr, d_qp.ptr, ROPE, H * ROPE,
-                d_hkvc.ptr, d_hkpe.ptr, static_cast<const int32_t*>(d_slots.ptr),
-                static_cast<int32_t>(sparse_slots.size()), HIST_CAP,
-                d_dkvc.ptr, d_dkpe.ptr, static_cast<const float*>(d_sinks.ptr),
-                Q, H, KV_RANK, ROPE, true, scale, d_out.ptr),
+  EXPECT_EQ(loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_dfly_attn_bf16, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = d_qa.ptr, .q_pe_bf16 = d_qp.ptr, .q_pe_head_stride = ROPE, .q_pe_token_stride = H * ROPE, .kv_c_cache = d_hkvc.ptr, .k_pe_cache = d_hkpe.ptr, .draft_kv_c = d_dkvc.ptr, .draft_k_pe = d_dkpe.ptr, .slots_dev = static_cast<const int32_t*>(d_slots.ptr), .sinks_f32 = static_cast<const float*>(d_sinks.ptr), .num_q_tokens = Q, .kv_len = static_cast<int32_t>(sparse_slots.size()), .capacity = HIST_CAP, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .attn_scale = scale, .causal_draft = true, .out_latent_bf16 = d_out.ptr}),
             0);
   EXPECT_EQ(loom_cuda_stream_sync(stream), 0);
   std::vector<uint16_t> got_c(static_cast<size_t>(Q) * H * KV_RANK);
@@ -1123,8 +1112,7 @@ void test_m12_tree_speculative_primitives() {
     d_logits.upload(logits);
 
     for (int32_t topk : {2, 3}) {
-      EXPECT_EQ(loom_cuda_topk_prob_f32(stream, static_cast<const float*>(d_logits.ptr), M, V, topk,
-                                        static_cast<int32_t*>(d_ids.ptr), static_cast<float*>(d_probs.ptr)),
+      EXPECT_EQ(loom_dev_get_ext_hy4()->topk_prob_f32(stream, static_cast<const float*>(d_logits.ptr), M, V, topk, static_cast<int32_t*>(d_ids.ptr), static_cast<float*>(d_probs.ptr)),
                 0);
       EXPECT_EQ(loom_cuda_stream_sync(stream), 0);
       std::vector<int32_t> got_ids(static_cast<size_t>(M) * topk);
@@ -1224,9 +1212,7 @@ void test_m12_tree_speculative_primitives() {
           const void* src_kva = static_cast<const uint8_t*>(d_hkva.ptr) +
                                 static_cast<size_t>(off) * (KV_RANK + ROPE) * 2;
           const int32_t* src_pos = static_cast<const int32_t*>(d_hpos.ptr) + off;
-          EXPECT_EQ(loom_cuda_kv_norm_rope_write_mxfp8_devpos(
-                        stream, src_kva, d_knw.ptr, src_pos,
-                        static_cast<const int32_t*>(d_p0.ptr), chunk, KV_RANK, ROPE, ring_cap, kEps, kTheta, dst_cache),
+          EXPECT_EQ(loom_dev_get_ext_hy4()->kv_norm_rope_write_mxfp8_devpos(stream, src_kva, d_knw.ptr, src_pos, static_cast<const int32_t*>(d_p0.ptr), chunk, KV_RANK, ROPE, ring_cap, kEps, kTheta, dst_cache),
                     0);
           EXPECT_EQ(loom_cuda_stream_sync(stream), 0);
         }
@@ -1234,26 +1220,13 @@ void test_m12_tree_speculative_primitives() {
 
       /* Populate history + tree KV cache (unified OCP MXFP8 for both SWA ring & linear DSA) */
       write_hist_mxfp8(d_cache.ptr);
-      EXPECT_EQ(loom_cuda_kv_norm_rope_write_mxfp8_devpos(
-                    stream, d_tkva.ptr, d_knw.ptr, static_cast<const int32_t*>(d_tpos.ptr),
-                    static_cast<const int32_t*>(d_pos0_hist.ptr), T_TREE, KV_RANK, ROPE, ring_cap, kEps, kTheta, d_cache.ptr),
+      EXPECT_EQ(loom_dev_get_ext_hy4()->kv_norm_rope_write_mxfp8_devpos(stream, d_tkva.ptr, d_knw.ptr, static_cast<const int32_t*>(d_tpos.ptr), static_cast<const int32_t*>(d_pos0_hist.ptr), T_TREE, KV_RANK, ROPE, ring_cap, kEps, kTheta, d_cache.ptr),
                 0);
-      EXPECT_EQ(loom_cuda_mla_absorbed_attn_mxfp8_devlen(
-                    stream, d_qa.ptr, d_qp.ptr, ROPE, H * ROPE, d_cache.ptr,
-                    static_cast<const int32_t*>(d_tpos.ptr), static_cast<const float*>(d_sinks.ptr),
-                    T_TREE, static_cast<const int32_t*>(d_kvlen.ptr), 0, ring_cap, H, KV_RANK, ROPE, swa_win, scale, d_out_lin1.ptr),
+      EXPECT_EQ(loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_attn_mxfp8_devlen, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = d_qa.ptr, .q_pe_bf16 = d_qp.ptr, .q_pe_head_stride = ROPE, .q_pe_token_stride = H * ROPE, .kv_c_cache = d_cache.ptr, .q_positions_dev = static_cast<const int32_t*>(d_tpos.ptr), .kv_len_dev = static_cast<const int32_t*>(d_kvlen.ptr), .sinks_f32 = static_cast<const float*>(d_sinks.ptr), .num_q_tokens = T_TREE, .kv_len = 0, .capacity = ring_cap, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .sliding_window = swa_win, .attn_scale = scale, .out_latent_bf16 = d_out_lin1.ptr}),
                 0);
-      EXPECT_EQ(loom_cuda_mla_absorbed_attn_mxfp8_tree(
-                    stream, d_qa.ptr, d_qp.ptr, ROPE, H * ROPE, d_cache.ptr,
-                    static_cast<const int32_t*>(d_tpos.ptr), static_cast<const float*>(d_sinks.ptr),
-                    T_TREE, static_cast<const int32_t*>(d_kvlen.ptr), 0, ring_cap, H, KV_RANK, ROPE, swa_win, scale,
-                    static_cast<const uint64_t*>(d_mask_zero.ptr), d_out_lin2.ptr),
+      EXPECT_EQ(loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_attn_mxfp8_tree, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = d_qa.ptr, .q_pe_bf16 = d_qp.ptr, .q_pe_head_stride = ROPE, .q_pe_token_stride = H * ROPE, .kv_c_cache = d_cache.ptr, .q_positions_dev = static_cast<const int32_t*>(d_tpos.ptr), .kv_len_dev = static_cast<const int32_t*>(d_kvlen.ptr), .sinks_f32 = static_cast<const float*>(d_sinks.ptr), .tree_mask_dev = static_cast<const uint64_t*>(d_mask_zero.ptr), .num_q_tokens = T_TREE, .kv_len = 0, .capacity = ring_cap, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .sliding_window = swa_win, .attn_scale = scale, .out_latent_bf16 = d_out_lin2.ptr}),
                 0);
-      EXPECT_EQ(loom_cuda_mla_absorbed_attn_mxfp8_tree(
-                    stream, d_qa.ptr, d_qp.ptr, ROPE, H * ROPE, d_cache.ptr,
-                    static_cast<const int32_t*>(d_tpos.ptr), static_cast<const float*>(d_sinks.ptr),
-                    T_TREE, static_cast<const int32_t*>(d_kvlen.ptr), 0, ring_cap, H, KV_RANK, ROPE, swa_win, scale,
-                    static_cast<const uint64_t*>(d_mask.ptr), d_out_tree.ptr),
+      EXPECT_EQ(loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_attn_mxfp8_tree, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = d_qa.ptr, .q_pe_bf16 = d_qp.ptr, .q_pe_head_stride = ROPE, .q_pe_token_stride = H * ROPE, .kv_c_cache = d_cache.ptr, .q_positions_dev = static_cast<const int32_t*>(d_tpos.ptr), .kv_len_dev = static_cast<const int32_t*>(d_kvlen.ptr), .sinks_f32 = static_cast<const float*>(d_sinks.ptr), .tree_mask_dev = static_cast<const uint64_t*>(d_mask.ptr), .num_q_tokens = T_TREE, .kv_len = 0, .capacity = ring_cap, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .sliding_window = swa_win, .attn_scale = scale, .out_latent_bf16 = d_out_tree.ptr}),
                 0);
       EXPECT_EQ(loom_cuda_stream_sync(stream), 0);
 
@@ -1291,14 +1264,9 @@ void test_m12_tree_speculative_primitives() {
         const void* qa_q = static_cast<const uint8_t*>(d_qa.ptr) + static_cast<size_t>(q) * H * KV_RANK * 2;
         const void* qp_q = static_cast<const uint8_t*>(d_qp.ptr) + static_cast<size_t>(q) * H * ROPE * 2;
         write_hist_mxfp8(d_ref_cache.ptr);
-        EXPECT_EQ(loom_cuda_kv_norm_rope_write_mxfp8_devpos(
-                      stream, d_pkva.ptr, d_knw.ptr, static_cast<const int32_t*>(d_ppos.ptr),
-                      static_cast<const int32_t*>(d_pos0_hist.ptr), plen, KV_RANK, ROPE, ring_cap, kEps, kTheta, d_ref_cache.ptr),
+        EXPECT_EQ(loom_dev_get_ext_hy4()->kv_norm_rope_write_mxfp8_devpos(stream, d_pkva.ptr, d_knw.ptr, static_cast<const int32_t*>(d_ppos.ptr), static_cast<const int32_t*>(d_pos0_hist.ptr), plen, KV_RANK, ROPE, ring_cap, kEps, kTheta, d_ref_cache.ptr),
                   0);
-        EXPECT_EQ(loom_cuda_mla_absorbed_attn_mxfp8_devlen(
-                      stream, qa_q, qp_q, ROPE, H * ROPE, d_ref_cache.ptr,
-                      static_cast<const int32_t*>(d_qpos.ptr), static_cast<const float*>(d_sinks.ptr),
-                      1, static_cast<const int32_t*>(d_ref_kvlen.ptr), 0, ring_cap, H, KV_RANK, ROPE, swa_win, scale, d_ref_out.ptr),
+        EXPECT_EQ(loom::runtime::call_desc(loom_dev_get_ext_hy4()->mla_absorbed_attn_mxfp8_devlen, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = qa_q, .q_pe_bf16 = qp_q, .q_pe_head_stride = ROPE, .q_pe_token_stride = H * ROPE, .kv_c_cache = d_ref_cache.ptr, .q_positions_dev = static_cast<const int32_t*>(d_qpos.ptr), .kv_len_dev = static_cast<const int32_t*>(d_ref_kvlen.ptr), .sinks_f32 = static_cast<const float*>(d_sinks.ptr), .num_q_tokens = 1, .kv_len = 0, .capacity = ring_cap, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .sliding_window = swa_win, .attn_scale = scale, .out_latent_bf16 = d_ref_out.ptr}),
                   0);
         EXPECT_EQ(loom_cuda_stream_sync(stream), 0);
         std::vector<uint16_t> ref_q(static_cast<size_t>(H) * KV_RANK);
@@ -1516,12 +1484,8 @@ void test_m13_prefetch_and_hisparse_fastpath() {
 
     DevBuf d_knw, d_kvah, d_kvan, d_ph, d_pn, d_mxh(static_cast<size_t>(HIST) * row_b), d_mxn(2 * row_b);
     d_knw.upload(knw); d_kvah.upload(kva_hist); d_kvan.upload(kva_new); d_ph.upload(pos_hist); d_pn.upload(pos_new);
-    EXPECT_EQ(loom_cuda_kv_norm_rope_write_mxfp8_devpos(stream, d_kvah.ptr, d_knw.ptr,
-                                                        static_cast<const int32_t*>(d_ph.ptr), nullptr,
-                                                        HIST, KV_RANK, ROPE, /*ring_cap=*/0, eps, theta, d_mxh.ptr), 0);
-    EXPECT_EQ(loom_cuda_kv_norm_rope_write_mxfp8_devpos(stream, d_kvan.ptr, d_knw.ptr,
-                                                        static_cast<const int32_t*>(d_pn.ptr), nullptr,
-                                                        2, KV_RANK, ROPE, /*ring_cap=*/0, eps, theta, d_mxn.ptr), 0);
+    EXPECT_EQ(loom_dev_get_ext_hy4()->kv_norm_rope_write_mxfp8_devpos(stream, d_kvah.ptr, d_knw.ptr, static_cast<const int32_t*>(d_ph.ptr), nullptr, HIST, KV_RANK, ROPE, /*ring_cap=*/0, eps, theta, d_mxh.ptr), 0);
+    EXPECT_EQ(loom_dev_get_ext_hy4()->kv_norm_rope_write_mxfp8_devpos(stream, d_kvan.ptr, d_knw.ptr, static_cast<const int32_t*>(d_pn.ptr), nullptr, 2, KV_RANK, ROPE, /*ring_cap=*/0, eps, theta, d_mxn.ptr), 0);
     EXPECT_TRUE(ref_pool.append_kv_mxfp8(stream, 0, HIST, d_mxh.ptr));
     EXPECT_TRUE(fast_pool.append_kv_mxfp8(stream, 0, HIST, d_mxh.ptr));
     EXPECT_EQ(loom_cuda_stream_sync(stream), 0);

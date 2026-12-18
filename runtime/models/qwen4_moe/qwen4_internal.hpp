@@ -3,8 +3,8 @@
 
 #include "loom.h"
 #include "loom_cpu_ops.h"
-#include "loom_cuda_ops.h"
 #include "loom_device_ops.h"
+#include "loom_ext_qwen4.h"
 #include "engram/engram_row_cache.hpp"
 #include "execution/workspace.hpp"
 #include "loader/safetensors_loader.hpp"
@@ -1087,7 +1087,7 @@ class Qwen4FlashModel final : public ILoomModel {
     last_step_used_mapped_signal_ = true;
   }
   int32_t publish_mapped_step_signal(const void* src_dev, size_t pkt_bytes) noexcept {
-    const int32_t rc = loom_dsv41_publish_pkt_and_signal(
+    const int32_t rc = loom_dev_publish_pkt_and_signal(
         stream_, src_dev, d_step_pkt_mapped_.ptr, pkt_bytes,
         static_cast<uint32_t*>(d_step_flag_mapped_.ptr));
     if (rc == 0 && !graph_capturing_ && !graph_runner_.is_capturing()) {
@@ -1221,10 +1221,9 @@ class Qwen4FlashModel final : public ILoomModel {
   DevBuf d_expert_slab_{};
   uint64_t est_post_expert_vram_bytes_ = 0;
 
-  /* Discrete-GPU ShuttlePaging L1 VRAM Hot Expert Cache (activated automatically on 8G/12G/16G GPUs
-   * when the full 16.5 GiB NVFP4 expert slab exceeds L1 VRAM; backed by L2 Pinned RAM / L3 NVMe).
-   * When L2 host slab is pinned & mapped (e.g. 30 GiB FP8-MoE on 32GB RTX 5090), ShuttleGPU-LRU
-   * activates fixed-address indirect GPU expert tables -> Full 1-Launch CUDA Graph + 48B live promotion! */
+  /* Discrete-GPU ShuttlePaging L1 VRAM hot expert cache (activated when the expert slab
+   * exceeds L1 VRAM, backed by L2 pinned RAM / L3 NVMe). When L2 host memory is pinned and
+   * mapped, ShuttleGPU-LRU uses fixed-address indirect GPU tables for single-launch CUDA Graph capture. */
   bool experts_l1_cached_ = false;
   bool experts_l1_indirect_ = false;
   uint32_t l1_capacity_ = 0;
@@ -1352,6 +1351,7 @@ class Qwen4FlashModel final : public ILoomModel {
   bool mtp_verbose_ = false;
   int32_t mtp_pos_offset_ = 0; /* Configurable diagnostic offset (default 0) */
   float mtp_min_cum_prob_ = 0.25f; /* Confidence-gated MTP early-stop threshold */
+  const LoomExtQwen4Ops* qwen4_ops_ = nullptr;
 };
 
 }  // namespace loom

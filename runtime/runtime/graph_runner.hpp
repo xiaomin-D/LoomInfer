@@ -2,7 +2,7 @@
 #define LOOM_GRAPH_RUNNER_HPP
 
 #include "loom.h"
-#include "loom_cuda_ops.h"
+#include "loom_device_ops.h"
 #include "runtime/gpu_types.hpp"
 
 #include <cstddef>

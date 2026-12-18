@@ -1,7 +1,8 @@
 #ifndef LOOM_HISPARSE_KV_POOL_HPP
 #define LOOM_HISPARSE_KV_POOL_HPP
 
-#include "loom_cuda_ops.h"
+#include "loom_device_ops.h"
+#include "loom_ext_hy4.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -349,6 +350,7 @@ class HiSparseKvPool {
   uint64_t fastpath_hits_ = 0;
   uint64_t fastpath_fallbacks_ = 0;
   uint64_t kv_prefetched_rows_ = 0;
+  const LoomExtHy4Ops* hy4_ops_ = nullptr;
 };
 
 }  // namespace loom::blocks

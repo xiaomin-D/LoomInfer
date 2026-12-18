@@ -203,7 +203,7 @@ jobs:
             -DLOOM_BUILD_TESTS=ON -DLOOM_ENABLE_CUDA=ON -DLOOM_NATIVE_CPU=OFF -DCMAKE_CUDA_ARCHITECTURES=120a \
             -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath-link,/tmp/cuda_stub_link"
           cmake --build build_cuda -j "$(nproc)"
-          python3 scripts/perf_lint.py --cubin-audit build_cuda/libloom_cuda_ops.so
+          python3 scripts/perf_lint.py --cubin-audit build_cuda/libloom_device_ops.so
           cmake -S kernels -B /tmp/lk_standalone_cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DLOOM_ENABLE_CUDA=ON -DLOOM_NATIVE_CPU=OFF -DCMAKE_CUDA_ARCHITECTURES=120a
           cmake --build /tmp/lk_standalone_cuda -j "$(nproc)"

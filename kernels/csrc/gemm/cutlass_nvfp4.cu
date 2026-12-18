@@ -1,4 +1,4 @@
-#include "loom_cuda_ops.h"
+#include "../common/cuda_internal_ops.h"
 
 #include <cuda.h>
 #include <cuda_bf16.h>

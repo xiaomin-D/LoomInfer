@@ -90,7 +90,7 @@ int32_t loom_cuda_get_device(int32_t* out_device_id) {
 
 int32_t loom_cuda_release_scratch(void) {
   (void)loom_cuda_device_sync();
-  (void)loom_cuda_release_qwen4_scratch();
+  (void)loom_internal_release_qwen4_scratch();
   loom_kernel_cuda::release_bf16_gemm_scratch();
   loom_kernel_cuda::release_fp8_prefill_cublaslt_scratch();
   loom_kernel_cuda::release_mxfp8_decode_gemm_scratch();

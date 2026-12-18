@@ -150,9 +150,8 @@ LoomStatus Qwen4FlashModel::run_hc_inject_only(const void* inj_ptr, int32_t inj_
   const int32_t D = static_cast<int32_t>(cfg_.hidden_size), HC = static_cast<int32_t>(cfg_.hc_count);
   void* dst = h_inout ? h_inout : scratch_.h.ptr;
   const int32_t rc = (inj_stride == HC)
-                         ? loom_dev_hc_inject_bf16(stream_, scratch_.sub_out.ptr, inj_ptr, T, HC, D, dst)
-                         : loom_dev_hc_inject_strided_bf16(stream_, scratch_.sub_out.ptr, inj_ptr, inj_stride,
-                                                           T, HC, D, dst);
+                         ? qwen4_ops_->hc_inject_bf16(stream_, scratch_.sub_out.ptr, inj_ptr, T, HC, D, dst)
+                         : qwen4_ops_->hc_inject_strided_bf16(stream_, scratch_.sub_out.ptr, inj_ptr, inj_stride, T, HC, D, dst);
   return (rc == 0) ? LOOM_OK : LOOM_ERR_CUDA;
 }
 
@@ -169,11 +168,7 @@ LoomStatus Qwen4FlashModel::run_hc_inject_or_norm(const Qwen4HcWeights& next_hc,
   const bool fuse = fuse_mxfp8 || fuse_bf16;
   if (out_fused) *out_fused = fuse;
   if (fuse) {
-    return (loom_dev_hc_inject_rmsnorm_plus1_mxfp8_bf16(
-                stream_, scratch_.sub_out.ptr, inj_ptr, inj_stride, next_hc.hc_norm.ptr,
-                T, HC, D, cfg_.rms_norm_eps, dst, scratch_.h_norm.ptr,
-                fuse_mxfp8 ? scratch_.mxfp8_act_fp8.ptr : nullptr,
-                fuse_mxfp8 ? scratch_.mxfp8_act_sc.ptr : nullptr) == 0)
+    return (qwen4_ops_->hc_inject_rmsnorm_plus1_mxfp8_bf16(stream_, scratch_.sub_out.ptr, inj_ptr, inj_stride, next_hc.hc_norm.ptr, T, HC, D, cfg_.rms_norm_eps, dst, scratch_.h_norm.ptr, fuse_mxfp8 ? scratch_.mxfp8_act_fp8.ptr : nullptr, fuse_mxfp8 ? scratch_.mxfp8_act_sc.ptr : nullptr) == 0)
                ? LOOM_OK : LOOM_ERR_CUDA;
   }
   return run_hc_inject_only(inj_ptr, inj_stride, T, dst);
@@ -222,13 +217,10 @@ LoomStatus Qwen4FlashModel::run_draft_lm_head_f32out(const void* h_bf16, int32_t
   const int32_t V = static_cast<int32_t>(cfg_.vocab_size), D = static_cast<int32_t>(cfg_.hidden_size);
   auto* out = static_cast<float*>(scratch_.logits_f32.ptr);
   if (allow_nvfp4 && mtp_.use_sm120_nvfp4_lm_head) {
-    return (loom_cuda_nvfp4_gemv_f32out(stream_, h_bf16, mtp_.lm_head_nvfp4_w.ptr, mtp_.lm_head_nvfp4_sf.ptr,
-                                        mtp_.lm_head_nvfp4_scale2, m, V, D, out,
-                                        scratch_.nvfp4_lm_act_scratch.ptr) == 0) ? LOOM_OK : LOOM_ERR_CUDA;
+    return ((qwen4_ops_->nvfp4_gemv_f32out ? qwen4_ops_->nvfp4_gemv_f32out(stream_, h_bf16, mtp_.lm_head_nvfp4_w.ptr, mtp_.lm_head_nvfp4_sf.ptr, mtp_.lm_head_nvfp4_scale2, m, V, D, out, scratch_.nvfp4_lm_act_scratch.ptr) : -1) == 0) ? LOOM_OK : LOOM_ERR_CUDA;
   }
   if (allow_nvfp4 && mtp_.use_nvfp4_lm_head) {
-    return (loom_dev_nvfp4_linear_f32out(stream_, h_bf16, mtp_.lm_head_nvfp4_w.ptr, mtp_.lm_head_nvfp4_sf.ptr,
-                                         mtp_.lm_head_nvfp4_scale2, m, V, D, out) == 0) ? LOOM_OK : LOOM_ERR_CUDA;
+    return (qwen4_ops_->nvfp4_linear_f32out(stream_, h_bf16, mtp_.lm_head_nvfp4_w.ptr, mtp_.lm_head_nvfp4_sf.ptr, mtp_.lm_head_nvfp4_scale2, m, V, D, out) == 0) ? LOOM_OK : LOOM_ERR_CUDA;
   }
   return run_dense_linear_f32out(lm_head_, h_bf16, m, out);
 }

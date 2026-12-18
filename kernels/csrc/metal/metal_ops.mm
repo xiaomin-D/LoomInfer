@@ -1,4 +1,7 @@
 #include "metal_runtime.hpp"
+#include "loom_ext_hy4.h"
+#include "loom_ext_dsv41.h"
+#include "loom_ext_qwen4.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1992,18 +1995,8 @@ int32_t loom_dev_gather_kv_pages_to_contiguous_shuttle(
   return 0;
 }
 
-int32_t loom_cuda_release_qwen4_scratch(void) { moe_scratch().release_all(); return 0; }
+int32_t loom_internal_release_qwen4_scratch(void) { moe_scratch().release_all(); return 0; }
 
-/* CUDA-SM120-only fused op stubs (return -1 -> model cleanly falls back to native Metal 4 paths). */
-int32_t loom_dev_rmsnorm_plus1_mxfp8_bf16(void*, const void*, const void*, int32_t, int32_t, int32_t, float, void*, void*, void*) { return -1; }
-int32_t loom_dev_rmsnorm_gated_mxfp8_bf16(void*, const void*, const void*, const void*, int32_t, int32_t, float, int32_t, void*, void*) { return -1; }
-int32_t loom_dev_fp8_moe_topk_devptrs_bf16(void*, const void*, const LoomFp8ExpertPtrs*, int32_t, const int32_t*, const float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint32_t*, void*) { return -1; }
-int32_t loom_dev_nvfp4_moe_topk_devptrs_bf16(void*, const void*, const LoomNvfp4ExpertPtrs*, int32_t, int32_t, float, const int32_t*, const float*, int32_t, int32_t, int32_t, int32_t, uint32_t*, void*) { return -1; }
-int32_t loom_cuda_gemm_mxfp8_decode_grid_splitk16_partial(void*, const void*, const void*, const void*, int32_t, int32_t, int32_t, float*) { return -1; }
-int32_t loom_cuda_gemm_bf16_grid_splitk16_partial(void*, const void*, const void*, int32_t, int32_t, int32_t, float*) { return -1; }
-int32_t loom_dev_hc_up_mix_bf16_splitk16(void*, const void*, const float*, int32_t, const void*, int32_t, int32_t, int32_t, int32_t, void*, void*, void*) { return -1; }
-int32_t loom_dev_hc_up_mix_fp8_splitk16_bf16(void*, const void*, const float*, const float*, int32_t, const void*, const void*, int32_t, int32_t, int32_t, int32_t, void*, void*) { return -1; }
-int32_t loom_dev_hc_up_mix_fp8_splitk16_prequant_bf16(void*, const void*, const float*, const float*, int32_t, const void*, const void*, int32_t, int32_t, int32_t, int32_t, void*, void*, void*) { return -1; }
 int32_t loom_dev_hc_inject_rmsnorm_plus1_mxfp8_bf16(
     void* stream, const void* sub_out_bf16, const void* raw_inj_bf16, int32_t inj_stride,
     const void* norm_w_bf16, int32_t num_tokens, int32_t hc_count, int32_t hidden_dim,
@@ -2058,7 +2051,6 @@ int32_t loom_dev_hc_inject_shared_rmsnorm_plus1_mxfp8_bf16(
   return run_tg(s->ensure_compute_encoder(), "hc_inject_shared_rmsnorm_plus1_bf16_k",
                 sz3(num_tokens * hc_count), sz3(tg), p, brout, bsh, bsc, binj, bw, bres, bo);
 }
-int32_t loom_dev_swiglu_split_mxfp8(void*, const void*, int32_t, int32_t, void*, void*) { return -1; }
 int32_t loom_dev_swiglu_split_bf16(void* stream, const void* gu_bf16, int32_t num_tokens, int32_t inter_dim,
                                    void* out_bf16) {
   BufferBinding bgu{}, bo{};
@@ -2154,7 +2146,6 @@ int32_t loom_dev_spec_greedy_accept(void* stream, const int32_t* target_argmax_d
   SpecAcceptParams p{draft_k, start_pos};
   return run_tg(s->ensure_compute_encoder(), "spec_greedy_accept_k", sz3(1), sz3(1), p, ba, bv, bo);
 }
-int32_t loom_dev_split_gdn_conv1d_k4_bf16(void*, const void*, const void*, void*, int32_t, int32_t, int32_t, int32_t, int32_t, void*, void*, void*, void*, void*) { return -1; }
 int32_t loom_dev_split_gdn_conv1d_k4_pooled_bf16(
     void* stream, const void* fused_bf16, const void* conv_weight_bf16, void* conv_state_pool_bf16,
     const int32_t* state_in_slots, const int32_t* state_out_slots, const int32_t* cu_tokens,
@@ -2171,8 +2162,6 @@ int32_t loom_dev_split_gdn_conv1d_k4_pooled_bf16(
   return run_th(s->ensure_compute_encoder(), "split_gdn_conv1d_k4_pooled_bf16_k",
                 sz3(total_cols), sz3(64), p, bf, bw, bp, bin, bout, bcu, bsv, bqc, bz, bb, ba);
 }
-int32_t loom_cuda_qwen4_multilayer_gdn_rollback_bf16(void*, const LoomQwen4GdnRollbackLayerDesc*, int32_t, const int32_t*, const int32_t*, int32_t, int32_t, int32_t, int32_t, int32_t, float) { return -1; }
-int32_t loom_cuda_hc_up_mix_fp8_splitk16_prequant_mxfp8_bf16(void*, const void*, const float*, const float*, int32_t, const void*, const void*, int32_t, int32_t, int32_t, int32_t, void*, void*, void*, void*, void*) { return -1; }
 int32_t loom_cuda_nvfp4_moe_router_topk_bf16(
     void* stream, const void* x_bf16, const float* router_logits_f32, const LoomNvfp4ExpertPtrs* experts_host,
     int32_t num_experts_total, int32_t norm_prob, int32_t* topk_ids_dev, float* topk_weights_dev,
@@ -2226,8 +2215,310 @@ int32_t loom_cuda_moe_partial_hc_inject_shared_rmsnorm_plus1_mxfp8_bf16(
                 sz3(num_tokens * hc_count), sz3(tg), p, bp, bids, bsh, bsc, binj, bw, bres, bo);
 }
 
-int32_t loom_dsv41_publish_pkt_and_signal(void*, const void*, void*, size_t, uint32_t*) {
-  return -1;
+}  // extern "C"
+
+namespace {
+
+int32_t metal_wrap_gqa_attn_staged_l2(void* stream, const LoomGqaStagedL2Desc* d) {
+  if (!d) return -1;
+  return loom_dev_gqa_attn_staged_l2(
+      stream, d->q_bf16, d->l2_k, d->l2_k_sf_opt, d->l2_v, d->l2_v_sf_opt,
+      d->q_positions_dev, d->topk_indices_dev, d->topk_width, d->num_q_tokens,
+      d->kv_len, d->num_q_heads, d->num_kv_heads, d->head_dim, d->attn_scale,
+      d->fp8_kv, d->stage_k_l1, d->stage_k_sf_l1_opt, d->stage_v_l1,
+      d->stage_v_sf_l1_opt, d->stage_remap_u32, d->stage_remap_cap,
+      d->stage_uniq_groups, d->max_stage_groups, d->stage_meta_u32,
+      d->stage_topk_i32, d->epoch_tag, d->out_bf16);
 }
+
+int32_t metal_wrap_gqa_attn_paged_fp8(void* stream, const LoomGqaPagedDesc* d) {
+  if (!d) return -1;
+  return loom_dev_gqa_attn_paged_fp8(
+      stream, d->q_bf16, d->k_pool, d->k_sf_pool, d->v_pool, d->v_sf_pool,
+      d->req_page_table, d->req_slots, d->token_to_seq, d->q_positions_dev,
+      d->topk_indices_opt, d->topk_width, d->sparse_budget, d->max_pages_per_seq,
+      d->page_size, d->num_q_tokens, d->num_q_heads, d->num_kv_heads, d->head_dim,
+      d->attn_scale, d->out_bf16);
+}
+
+int32_t metal_wrap_gqa_attn_paged_bf16(void* stream, const LoomGqaPagedDesc* d) {
+  if (!d) return -1;
+  return loom_dev_gqa_attn_paged_bf16(
+      stream, d->q_bf16, d->k_pool, d->v_pool, d->req_page_table, d->req_slots,
+      d->token_to_seq, d->q_positions_dev, d->topk_indices_opt, d->topk_width,
+      d->sparse_budget, d->max_pages_per_seq, d->page_size, d->num_q_tokens,
+      d->num_q_heads, d->num_kv_heads, d->head_dim, d->attn_scale, d->out_bf16);
+}
+
+int32_t metal_wrap_gqa_attn_paged_fp8_shuttle(void* stream, const LoomGqaPagedDesc* d) {
+  if (!d) return -1;
+  return loom_dev_gqa_attn_paged_fp8_shuttle(
+      stream, d->q_bf16, d->shuttle, d->req_page_table, d->req_slots, d->token_to_seq,
+      d->q_positions_dev, d->topk_indices_opt, d->topk_width, d->sparse_budget,
+      d->max_pages_per_seq, d->num_q_tokens, d->num_q_heads, d->num_kv_heads,
+      d->head_dim, d->attn_scale, d->out_bf16);
+}
+
+int32_t metal_wrap_gqa_attn_paged_bf16_shuttle(void* stream, const LoomGqaPagedDesc* d) {
+  if (!d) return -1;
+  return loom_dev_gqa_attn_paged_bf16_shuttle(
+      stream, d->q_bf16, d->shuttle, d->req_page_table, d->req_slots, d->token_to_seq,
+      d->q_positions_dev, d->topk_indices_opt, d->topk_width, d->sparse_budget,
+      d->max_pages_per_seq, d->num_q_tokens, d->num_q_heads, d->num_kv_heads,
+      d->head_dim, d->attn_scale, d->out_bf16);
+}
+
+int32_t metal_wrap_gqa_attn_paged_splitk_shuttle(void* stream, const LoomGqaPagedDesc* d) {
+  if (!d) return -1;
+  return d->fp8_kv ? metal_wrap_gqa_attn_paged_fp8_shuttle(stream, d)
+                   : metal_wrap_gqa_attn_paged_bf16_shuttle(stream, d);
+}
+
+int32_t metal_wrap_gather_kv_pages_to_contiguous_shuttle(void* stream, const LoomKvShuttleGatherDesc* d) {
+  if (!d) return -1;
+  return loom_dev_gather_kv_pages_to_contiguous_shuttle(
+      stream, d->shuttle, d->idx_k_grp_pool_bf16, d->idx_k_raw_pool_bf16,
+      d->req_page_table_dev, d->req_slot, d->max_pages_per_seq, d->num_tokens,
+      d->num_kv_heads, d->head_dim, d->idx_head_dim, d->idx_compress_ratio,
+      d->fp8_kv, d->dst_k, d->dst_k_sf, d->dst_v, d->dst_v_sf, d->dst_idx_k_raw,
+      d->dst_idx_k_grp);
+}
+
+int32_t metal_wrap_gqa_attn_bf16(void* stream, const LoomGqaAttnDesc* d) {
+  if (!d) return -1;
+  return loom_dev_gqa_attn_bf16(
+      stream, d->q_bf16, d->k_cache, d->v_cache, d->q_positions_dev, d->topk_indices_opt,
+      d->topk_width, d->num_q_tokens, d->kv_len, d->num_q_heads, d->num_kv_heads,
+      d->head_dim, d->attn_scale, d->out_bf16);
+}
+
+int32_t metal_wrap_gqa_attn_fp8(void* stream, const LoomGqaAttnDesc* d) {
+  if (!d) return -1;
+  return loom_dev_gqa_attn_fp8(
+      stream, d->q_bf16, d->k_cache, d->k_sf_cache, d->v_cache, d->v_sf_cache,
+      d->q_positions_dev, d->topk_indices_opt, d->topk_width, d->num_q_tokens,
+      d->kv_len, d->num_q_heads, d->num_kv_heads, d->head_dim, d->attn_scale,
+      d->out_bf16);
+}
+
+int32_t metal_wrap_gqa_attn_dflash_bf16(void* stream, const LoomGqaAttnDesc* d) {
+  if (!d) return -1;
+  return loom_dev_gqa_attn_dflash_bf16(
+      stream, d->q_bf16, d->k_cache, d->v_cache, d->q_positions_dev, d->num_q_tokens,
+      d->kv_len, d->swa_window, d->num_q_heads, d->num_kv_heads, d->head_dim,
+      d->attn_scale, d->out_bf16);
+}
+
+int32_t metal_wrap_gqa_attn_dflash_ring_bf16(void* stream, const LoomGqaAttnDesc* d) {
+  if (!d) return -1;
+  return loom_dev_gqa_attn_dflash_ring_bf16(
+      stream, d->q_bf16, d->k_cache, d->v_cache, d->q_positions_dev, d->num_q_tokens,
+      d->kv_len, d->kv_ring_cap, d->swa_window, d->num_q_heads, d->num_kv_heads,
+      d->head_dim, d->attn_scale, d->out_bf16);
+}
+
+int32_t metal_wrap_gqa_attn_dflash_ring_ex_bf16(void* stream, const LoomGqaAttnDesc* d) {
+  if (!d) return -1;
+  return loom_dev_gqa_attn_dflash_ring_ex_bf16(
+      stream, d->q_bf16, d->k_cache, d->v_cache, d->q_positions_dev, d->num_q_tokens,
+      d->kv_len, d->kv_ring_cap, d->swa_window, d->is_causal, d->num_q_heads,
+      d->num_kv_heads, d->head_dim, d->attn_scale, d->out_bf16);
+}
+
+int32_t metal_wrap_qsa_qkv_prep_bf16(void* stream, const LoomQkvPrepDesc* d) {
+  if (!d) return -1;
+  return loom_dev_qsa_qkv_prep_bf16(
+      stream, d->fused_bf16, d->q_norm_w_bf16, d->k_norm_w_bf16, d->pos_dev,
+      d->slot_map_opt, d->num_tokens, d->num_q_heads, d->num_kv_heads, d->head_dim,
+      d->rotary_dim, d->idx_q_dim, d->idx_d, d->rope_theta, d->eps, d->q_out_bf16,
+      d->gate_out_bf16, d->k_out_bf16, d->v_out_bf16, d->idx_qk_out_opt,
+      d->idx_k_raw_dst_opt);
+}
+
+int32_t metal_wrap_dflash_qkvg_prep_ring_bf16(void* stream, const LoomQkvPrepDesc* d) {
+  if (!d) return -1;
+  return loom_dev_dflash_qkvg_prep_ring_bf16(
+      stream, d->fused_bf16, d->q_norm_w_bf16, d->k_norm_w_bf16, d->pos_dev,
+      d->num_tokens, d->num_q_heads, d->num_kv_heads, d->head_dim, d->rotary_dim,
+      d->ring_cap, d->rope_theta, d->eps, d->q_out_bf16, d->gate_out_bf16,
+      d->k_out_bf16, d->v_out_bf16);
+}
+
+int32_t metal_wrap_dflash_qkv_prep_ring_bf16(void* stream, const LoomQkvPrepDesc* d) {
+  if (!d) return -1;
+  return loom_dev_dflash_qkv_prep_ring_bf16(
+      stream, d->fused_bf16, d->q_norm_w_bf16, d->k_norm_w_bf16, d->pos_dev,
+      d->num_tokens, d->num_q_heads, d->num_kv_heads, d->head_dim, d->rotary_dim,
+      d->ring_cap, d->norm_plus_one, d->rope_theta, d->eps, d->q_out_bf16,
+      d->k_out_bf16, d->v_out_bf16);
+}
+
+int32_t metal_wrap_qsa_compress_groups_paged_bf16(void* stream, const LoomQsaCompressPagedDesc* d) {
+  if (!d) return -1;
+  return loom_dev_qsa_compress_groups_paged_bf16(
+      stream, d->idx_k_raw_pool, d->k_norm_w_bf16, d->req_page_table, d->req_slots,
+      d->token_to_seq, d->positions_dev, d->g0, d->num_groups_or_tokens,
+      d->max_pages_per_seq, d->page_size, d->compress_ratio, d->head_dim,
+      d->rotary_dim, d->rope_theta, d->rope_pos_offset, d->eps, d->idx_k_grp_pool);
+}
+
+int32_t metal_wrap_qsa_indexer_score_topk_paged(void* stream, const LoomQsaIndexerPagedDesc* d) {
+  if (!d) return -1;
+  return loom_dev_qsa_indexer_score_topk_paged(
+      stream, d->q_idx_bf16, d->k_grp_pool_bf16, d->req_page_table, d->req_slots,
+      d->token_to_seq, d->q_positions_dev, d->max_pages_per_seq, d->page_size,
+      d->num_q_tokens, d->max_groups_cap, d->index_n_heads, d->index_head_dim,
+      d->compress_ratio, d->token_budget, d->keys_scratch_dev, d->out_topk_indices);
+}
+
+int32_t metal_wrap_split_gdn_conv1d_k4_pooled_bf16(void* stream, const LoomSplitGdnConvDesc* d) {
+  if (!d) return -1;
+  return loom_dev_split_gdn_conv1d_k4_pooled_bf16(
+      stream, d->fused_bf16, d->conv_weight_bf16, d->conv_state_bf16,
+      d->state_in_slots, d->state_out_slots, d->cu_tokens, d->num_tokens,
+      d->conv_dim, d->val_dim, d->num_v_heads, d->apply_silu, d->qkv_save_opt,
+      d->qkv_conv_out_bf16, d->z_out_bf16, d->b_out_bf16, d->a_out_bf16);
+}
+
+int32_t metal_wrap_gated_delta_rule_batched_bf16(void* stream, const LoomGatedDeltaRuleDesc* d) {
+  if (!d) return -1;
+  return loom_dev_gated_delta_rule_batched_bf16(
+      stream, d->mixed_qkv_bf16, d->a_bf16, d->b_bf16, d->a_log_bf16, d->dt_bias_bf16,
+      d->state_f32, d->state_in_slots, d->state_out_slots, d->cu_tokens,
+      d->num_tokens_or_seqs, d->num_k_heads, d->num_v_heads, d->head_k_dim,
+      d->head_v_dim, d->eps, d->out_bf16);
+}
+
+int32_t metal_wrap_gated_delta_rule_out_bf16(void* stream, const LoomGatedDeltaRuleDesc* d) {
+  if (!d) return -1;
+  return loom_dev_gated_delta_rule_out_bf16(
+      stream, d->mixed_qkv_bf16, d->a_bf16, d->b_bf16, d->a_log_bf16, d->dt_bias_bf16,
+      d->state_in_f32, d->state_f32, d->num_tokens_or_seqs, d->num_k_heads,
+      d->num_v_heads, d->head_k_dim, d->head_v_dim, d->eps, d->out_bf16);
+}
+
+int32_t metal_wrap_gated_delta_rule_bf16(void* stream, const LoomGatedDeltaRuleDesc* d) {
+  if (!d) return -1;
+  return loom_dev_gated_delta_rule_bf16(
+      stream, d->mixed_qkv_bf16, d->a_bf16, d->b_bf16, d->a_log_bf16, d->dt_bias_bf16,
+      d->state_f32, d->num_tokens_or_seqs, d->num_k_heads, d->num_v_heads,
+      d->head_k_dim, d->head_v_dim, d->eps, d->out_bf16);
+}
+
+int32_t metal_wrap_moe_partial_hc_inject_shared_rmsnorm_plus1_mxfp8_bf16(
+    void* stream, const LoomMoePartialHcInjectDesc* d) {
+  if (!d) return -1;
+  return loom_cuda_moe_partial_hc_inject_shared_rmsnorm_plus1_mxfp8_bf16(
+      stream, d->partial_out_f32, d->topk_ids_dev, d->top_k, d->shared_out_bf16,
+      d->shared_scalar_bf16, d->raw_inj_bf16, d->inj_stride, d->norm_weight_bf16,
+      d->num_tokens, d->hc_count, d->hidden_dim, d->eps, d->inout_h_bf16,
+      d->out_hn_bf16, d->out_fp8_u8, d->out_ue8m0_u8);
+}
+
+const LoomExtQwen4Ops kMetalQwen4Ops = {
+    .struct_size = sizeof(LoomExtQwen4Ops),
+    .abi_version = LOOM_KERNEL_ABI_VERSION,
+    .rmsnorm_plus1_bf16 = loom_dev_rmsnorm_plus1_bf16,
+    .rmsnorm_gated_bf16 = loom_dev_rmsnorm_gated_bf16,
+    .hc_up_mix_bf16 = loom_dev_hc_up_mix_bf16,
+    .hc_inject_bf16 = loom_dev_hc_inject_bf16,
+    .causal_conv1d_bf16 = loom_dev_causal_conv1d_bf16,
+    .split_q_gate_bf16 = loom_dev_split_q_gate_bf16,
+    .rope_neox_partial_bf16 = loom_dev_rope_neox_partial_bf16,
+    .qsa_indexer_score_topk = loom_dev_qsa_indexer_score_topk,
+    .qsa_indexer_score_topk_global = loom_dev_qsa_indexer_score_topk_global,
+    .qsa_indexer_gemm_topk_global = loom_dev_qsa_indexer_gemm_topk_global,
+    .qsa_indexer_relu_sum_global = loom_dev_qsa_indexer_relu_sum_global,
+    .qsa_indexer_radix_select_global = loom_dev_qsa_indexer_radix_select_global,
+    .moe_router_softmax_topk = loom_dev_moe_router_softmax_topk,
+    .ple_dequant_fp8_bf16 = loom_dev_ple_dequant_fp8_bf16,
+    .ple_gate_bf16 = loom_dev_ple_gate_bf16,
+    .shared_gate_add_bf16 = loom_dev_shared_gate_add_bf16,
+    .hc_inject_shared_strided_bf16 = loom_dev_hc_inject_shared_strided_bf16,
+    .nvfp4_moe_topk_bf16 = loom_dev_nvfp4_moe_topk_bf16,
+    .bf16_moe_topk_bf16 = loom_dev_bf16_moe_topk_bf16,
+    .nvfp4_linear_bf16 = loom_dev_nvfp4_linear_bf16,
+    .nvfp4_linear_f32out = loom_dev_nvfp4_linear_f32out,
+    .fp8_g32_linear_bf16 = loom_dev_fp8_g32_linear_bf16,
+    .fp8_g32_linear_f32out = loom_dev_fp8_g32_linear_f32out,
+    .hc_up_mix_fp8_bf16 = loom_dev_hc_up_mix_fp8_bf16,
+    .nvfp4_moe_topk_split_bf16 = loom_dev_nvfp4_moe_topk_split_bf16,
+    .fp8_moe_topk_bf16 = loom_dev_fp8_moe_topk_bf16,
+    .fp8_moe_topk_split_bf16 = loom_dev_fp8_moe_topk_split_bf16,
+    .dflash_grouped_conv_bf16 = loom_dev_dflash_grouped_conv_bf16,
+    .dflash_grouped_conv_add_bf16 = loom_dev_dflash_grouped_conv_add_bf16,
+    .clamp_bf16 = loom_dev_clamp_bf16,
+    .scatter_rows_ring_bf16 = loom_dev_scatter_rows_ring_bf16,
+    .split_gdn_in_bf16 = loom_dev_split_gdn_in_bf16,
+    .split_qsa_in_bf16 = loom_dev_split_qsa_in_bf16,
+    .shared_swiglu_split_bf16 = loom_dev_shared_swiglu_split_bf16,
+    .hc_inject_strided_bf16 = loom_dev_hc_inject_strided_bf16,
+    .quantize_scatter_kv_fp8 = loom_dev_quantize_scatter_kv_fp8,
+    .qsa_compress_groups_bf16 = loom_dev_qsa_compress_groups_bf16,
+    .qsa_compress_tail_groups_bf16 = loom_dev_qsa_compress_tail_groups_bf16,
+    .qsa_compress_groups_ring_bf16 = loom_dev_qsa_compress_groups_ring_bf16,
+    .qsa_compress_tail_groups_ring_bf16 = loom_dev_qsa_compress_tail_groups_ring_bf16,
+    .causal_conv1d_batched_bf16 = loom_dev_causal_conv1d_batched_bf16,
+    .quantize_scatter_kv_fp8_shuttle = loom_dev_quantize_scatter_kv_fp8_shuttle,
+    .scatter_kv_bf16_shuttle = loom_dev_scatter_kv_bf16_shuttle,
+    .hc_inject_rmsnorm_plus1_mxfp8_bf16 = loom_dev_hc_inject_rmsnorm_plus1_mxfp8_bf16,
+    .hc_inject_shared_rmsnorm_plus1_mxfp8_bf16 = loom_dev_hc_inject_shared_rmsnorm_plus1_mxfp8_bf16,
+    .swiglu_split_bf16 = loom_dev_swiglu_split_bf16,
+    .nvfp4_moe_router_topk_bf16 = loom_cuda_nvfp4_moe_router_topk_bf16,
+    .spec_greedy_accept = loom_dev_spec_greedy_accept,
+    .gqa_attn_staged_l2 = metal_wrap_gqa_attn_staged_l2,
+    .gqa_attn_paged_fp8 = metal_wrap_gqa_attn_paged_fp8,
+    .gqa_attn_paged_bf16 = metal_wrap_gqa_attn_paged_bf16,
+    .gqa_attn_paged_fp8_shuttle = metal_wrap_gqa_attn_paged_fp8_shuttle,
+    .gqa_attn_paged_bf16_shuttle = metal_wrap_gqa_attn_paged_bf16_shuttle,
+    .gqa_attn_paged_splitk_shuttle = metal_wrap_gqa_attn_paged_splitk_shuttle,
+    .gqa_attn_paged_mixed_splitk_shuttle = metal_wrap_gqa_attn_paged_splitk_shuttle,
+    .gather_kv_pages_to_contiguous_shuttle = metal_wrap_gather_kv_pages_to_contiguous_shuttle,
+    .gqa_attn_bf16 = metal_wrap_gqa_attn_bf16,
+    .gqa_attn_fp8 = metal_wrap_gqa_attn_fp8,
+    .gqa_attn_dflash_bf16 = metal_wrap_gqa_attn_dflash_bf16,
+    .gqa_attn_dflash_ring_bf16 = metal_wrap_gqa_attn_dflash_ring_bf16,
+    .gqa_attn_dflash_ring_ex_bf16 = metal_wrap_gqa_attn_dflash_ring_ex_bf16,
+    .gqa_attn_dflash_ring_tc_splitk_bf16 = metal_wrap_gqa_attn_dflash_ring_bf16,
+    .qsa_qkv_prep_bf16 = metal_wrap_qsa_qkv_prep_bf16,
+    .dflash_qkvg_prep_ring_bf16 = metal_wrap_dflash_qkvg_prep_ring_bf16,
+    .dflash_qkv_prep_ring_bf16 = metal_wrap_dflash_qkv_prep_ring_bf16,
+    .qsa_compress_groups_paged_bf16 = metal_wrap_qsa_compress_groups_paged_bf16,
+    .qsa_indexer_score_topk_paged = metal_wrap_qsa_indexer_score_topk_paged,
+    .split_gdn_conv1d_k4_pooled_bf16 = metal_wrap_split_gdn_conv1d_k4_pooled_bf16,
+    .gated_delta_rule_batched_bf16 = metal_wrap_gated_delta_rule_batched_bf16,
+    .gated_delta_rule_out_bf16 = metal_wrap_gated_delta_rule_out_bf16,
+    .gated_delta_rule_bf16 = metal_wrap_gated_delta_rule_bf16,
+    .moe_partial_hc_inject_shared_rmsnorm_plus1_mxfp8_bf16 = metal_wrap_moe_partial_hc_inject_shared_rmsnorm_plus1_mxfp8_bf16,
+    .gemm_bf16_grid_splitk16_partial = nullptr,
+    .gemm_fp8_w8a16_bf16 = nullptr,
+    .gemm_fp8_w8a16_f32out = nullptr,
+    .gemm_mxfp8_decode_bf16 = nullptr,
+    .gemm_mxfp8_decode_grid_splitk16_partial = nullptr,
+    .nvfp4_gemv_f32out = nullptr,
+    .quantize_bf16_to_mxfp8 = nullptr,
+    .quantize_bf16_to_nvfp4_weights_swizzled = nullptr,
+    .multilayer_gdn_rollback_bf16 = nullptr,
+    .sigmoid_gate_mul_mxfp8 = nullptr,
+    .fp8_moe_topk_devptrs_bf16 = nullptr,
+    .hc_up_mix_bf16_splitk16 = nullptr,
+    .hc_up_mix_fp8_splitk16_bf16 = nullptr,
+    .hc_up_mix_fp8_splitk16_prequant_bf16 = nullptr,
+    .nvfp4_moe_topk_devptrs_bf16 = nullptr,
+    .rmsnorm_gated_mxfp8_bf16 = nullptr,
+    .rmsnorm_plus1_mxfp8_bf16 = nullptr,
+    .shared_swiglu_mxfp8 = nullptr,
+    .swiglu_split_mxfp8 = nullptr,
+    .split_gdn_conv1d_k4_bf16 = nullptr,
+    .hc_up_mix_fp8_splitk16_prequant_mxfp8_bf16 = nullptr,
+};
+
+}  // namespace
+
+extern "C" {
+
+const LoomExtHy4Ops* loom_dev_get_ext_hy4(void) { return nullptr; }
+const LoomExtDsv41Ops* loom_dev_get_ext_dsv41(void) { return nullptr; }
+const LoomExtQwen4Ops* loom_dev_get_ext_qwen4(void) { return &kMetalQwen4Ops; }
 
 }  // extern "C"

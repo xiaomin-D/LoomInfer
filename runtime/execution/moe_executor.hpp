@@ -2,6 +2,7 @@
 #define LOOM_EXECUTION_MOE_EXECUTOR_HPP
 
 #include "loom_cpu_ops.h"
+#include "loom_ext_hy4.h"
 #include "memory/expert_cache.hpp"
 #include "memory/shuttle_pager.hpp"
 #include "runtime/env_util.hpp"

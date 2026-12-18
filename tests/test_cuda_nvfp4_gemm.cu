@@ -1,5 +1,6 @@
 #include "loader/safetensors_loader.hpp"
-#include "loom_cuda_ops.h"
+#include "loom_device_ops.h"
+#include "loom_ext_hy4.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -480,7 +481,7 @@ void run_single_gemm_accuracy_case(int32_t m, int32_t n, int32_t k, float alpha,
 
   EXPECT_EQ(loom_cuda_swizzle_e4m3_scales(nullptr, d_sA_lin, d_sA, m, k), 0);
   EXPECT_EQ(loom_cuda_swizzle_e4m3_scales(nullptr, d_sW_lin, d_sW, n, k), 0);
-  EXPECT_EQ(loom_cuda_nvfp4_gemm(nullptr, d_A, d_sA, d_W, d_sW, m, n, k, alpha, d_D), 0);
+  EXPECT_EQ(loom_dev_get_ext_hy4()->nvfp4_gemm(nullptr, d_A, d_sA, d_W, d_sW, m, n, k, alpha, d_D), 0);
   CUDA_CHECK(cudaDeviceSynchronize());
 
   std::vector<__nv_bfloat16> h_D(static_cast<size_t>(m) * static_cast<size_t>(n));
@@ -605,8 +606,7 @@ void test_grouped_gemm_accuracy() {
   }
 
   /* Run contiguous grouped GEMM */
-  EXPECT_EQ(loom_cuda_nvfp4_grouped_gemm(nullptr, d_A, d_sA, d_W, d_sW, alphas.data(),
-                                         offsets.data(), num_experts, n_dim, k_dim, d_D),
+  EXPECT_EQ(loom_dev_get_ext_hy4()->nvfp4_grouped_gemm(nullptr, d_A, d_sA, d_W, d_sW, alphas.data(), offsets.data(), num_experts, n_dim, k_dim, d_D),
             0);
   CUDA_CHECK(cudaDeviceSynchronize());
 
@@ -626,8 +626,7 @@ void test_grouped_gemm_accuracy() {
     w_ptrs[e] = static_cast<const uint8_t*>(d_W) + static_cast<size_t>(e) * w_stride;
     sf_ptrs[e] = static_cast<const uint8_t*>(d_sW) + static_cast<size_t>(e) * sw_swz_stride;
   }
-  EXPECT_EQ(loom_cuda_nvfp4_grouped_gemm_ptrs(nullptr, d_A, d_sA, w_ptrs.data(), sf_ptrs.data(),
-                                              alphas.data(), offsets.data(), num_experts, n_dim, k_dim, d_D),
+  EXPECT_EQ(loom_dev_get_ext_hy4()->nvfp4_grouped_gemm_ptrs(nullptr, d_A, d_sA, w_ptrs.data(), sf_ptrs.data(), alphas.data(), offsets.data(), num_experts, n_dim, k_dim, d_D),
             0);
   CUDA_CHECK(cudaDeviceSynchronize());
   CUDA_CHECK(cudaMemcpy(h_D.data(), d_D, h_D.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
@@ -651,8 +650,7 @@ void test_grouped_gemm_accuracy() {
                 ref_e.size() * sizeof(float));
   }
   CUDA_CHECK(cudaMemset(d_D, 0, h_D.size() * sizeof(__nv_bfloat16)));
-  EXPECT_EQ(loom_cuda_nvfp4_grouped_gemm(nullptr, d_A, d_sA, d_W, d_sW, nullptr,
-                                         offsets.data(), num_experts, n_dim, k_dim, d_D),
+  EXPECT_EQ(loom_dev_get_ext_hy4()->nvfp4_grouped_gemm(nullptr, d_A, d_sA, d_W, d_sW, nullptr, offsets.data(), num_experts, n_dim, k_dim, d_D),
             0);
   CUDA_CHECK(cudaDeviceSynchronize());
   CUDA_CHECK(cudaMemcpy(h_D.data(), d_D, h_D.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
@@ -727,8 +725,7 @@ void test_grouped_gemm_accuracy() {
                     static_cast<uint8_t*>(dlsW) + e * lsw_swz_str, ln, lk),
                 0);
     }
-    EXPECT_EQ(loom_cuda_nvfp4_grouped_gemm(nullptr, dlA, dlsA, dlW, dlsW, lalphas.data(),
-                                           loff.data(), lE, ln, lk, dlD),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->nvfp4_grouped_gemm(nullptr, dlA, dlsA, dlW, dlsW, lalphas.data(), loff.data(), lE, ln, lk, dlD),
               0);
     CUDA_CHECK(cudaDeviceSynchronize());
 
@@ -760,23 +757,20 @@ void test_edge_and_error_cases() {
   EXPECT_EQ(loom_cuda_nvfp4_sf_bytes(1536, 1536), 1536ULL * 96ULL);
 
   /* m=0 and num_experts=0 are clean no-ops */
-  EXPECT_EQ(loom_cuda_nvfp4_gemm(nullptr, nullptr, nullptr, nullptr, nullptr, 0, 1536, 1536, 1.0f, nullptr), 0);
-  EXPECT_EQ(loom_cuda_nvfp4_grouped_gemm(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0,
-                                         1536, 1536, nullptr),
+  EXPECT_EQ(loom_dev_get_ext_hy4()->nvfp4_gemm(nullptr, nullptr, nullptr, nullptr, nullptr, 0, 1536, 1536, 1.0f, nullptr), 0);
+  EXPECT_EQ(loom_dev_get_ext_hy4()->nvfp4_grouped_gemm(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 1536, 1536, nullptr),
             0);
 
   /* Invalid alignment / negative / non-monotonic offsets rejected */
   int dummy = 0;
-  EXPECT_TRUE(loom_cuda_nvfp4_gemm(nullptr, &dummy, &dummy, &dummy, &dummy, 16, 1536, 48, 1.0f, &dummy) != 0);
-  EXPECT_TRUE(loom_cuda_nvfp4_gemm(nullptr, &dummy, &dummy, &dummy, &dummy, 16, 12, 64, 1.0f, &dummy) != 0);
-  EXPECT_TRUE(loom_cuda_nvfp4_gemm(nullptr, nullptr, &dummy, &dummy, &dummy, 16, 1536, 1536, 1.0f, &dummy) != 0);
+  EXPECT_TRUE(loom_dev_get_ext_hy4()->nvfp4_gemm(nullptr, &dummy, &dummy, &dummy, &dummy, 16, 1536, 48, 1.0f, &dummy) != 0);
+  EXPECT_TRUE(loom_dev_get_ext_hy4()->nvfp4_gemm(nullptr, &dummy, &dummy, &dummy, &dummy, 16, 12, 64, 1.0f, &dummy) != 0);
+  EXPECT_TRUE(loom_dev_get_ext_hy4()->nvfp4_gemm(nullptr, nullptr, &dummy, &dummy, &dummy, 16, 1536, 1536, 1.0f, &dummy) != 0);
 
   int32_t bad_offsets[3] = {0, 10, 5};
-  EXPECT_TRUE(loom_cuda_nvfp4_grouped_gemm(nullptr, &dummy, &dummy, &dummy, &dummy, nullptr, bad_offsets,
-                                           2, 1536, 1536, &dummy) != 0);
+  EXPECT_TRUE(loom_dev_get_ext_hy4()->nvfp4_grouped_gemm(nullptr, &dummy, &dummy, &dummy, &dummy, nullptr, bad_offsets, 2, 1536, 1536, &dummy) != 0);
   int32_t zero_offsets[3] = {0, 0, 0};
-  EXPECT_EQ(loom_cuda_nvfp4_grouped_gemm(nullptr, &dummy, &dummy, &dummy, &dummy, nullptr, zero_offsets,
-                                         2, 1536, 1536, &dummy),
+  EXPECT_EQ(loom_dev_get_ext_hy4()->nvfp4_grouped_gemm(nullptr, &dummy, &dummy, &dummy, &dummy, nullptr, zero_offsets, 2, 1536, 1536, &dummy),
             0);
 
   /* Misaligned device pointers (<16B aligned) must be rejected cleanly without corrupting CUDA context */
@@ -795,20 +789,19 @@ void test_edge_and_error_cases() {
     CUDA_CHECK(cudaMemset(dSFA, 0x38, sfa));
     CUDA_CHECK(cudaMemset(dSFB, 0x38, sfb));
 
-    EXPECT_EQ(loom_cuda_nvfp4_gemm(nullptr, dA + 8, dSFA, dW, dSFB, m, n, k, 1.0f, dD), -2);
-    EXPECT_EQ(loom_cuda_nvfp4_gemm(nullptr, dA, dSFA + 4, dW, dSFB, m, n, k, 1.0f, dD), -2);
-    EXPECT_EQ(loom_cuda_nvfp4_gemm(nullptr, dA, dSFA, dW, dSFB, m, n, k, 1.0f, dD + 8), -2);
+    EXPECT_EQ(loom_dev_get_ext_hy4()->nvfp4_gemm(nullptr, dA + 8, dSFA, dW, dSFB, m, n, k, 1.0f, dD), -2);
+    EXPECT_EQ(loom_dev_get_ext_hy4()->nvfp4_gemm(nullptr, dA, dSFA + 4, dW, dSFB, m, n, k, 1.0f, dD), -2);
+    EXPECT_EQ(loom_dev_get_ext_hy4()->nvfp4_gemm(nullptr, dA, dSFA, dW, dSFB, m, n, k, 1.0f, dD + 8), -2);
     int32_t off1[2] = {0, m};
-    EXPECT_EQ(loom_cuda_nvfp4_grouped_gemm(nullptr, dA + 8, dSFA, dW, dSFB, nullptr, off1, 1, n, k, dD),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->nvfp4_grouped_gemm(nullptr, dA + 8, dSFA, dW, dSFB, nullptr, off1, 1, n, k, dD),
               -2);
     const void* bad_w[1] = {dW + 8};
     const void* ok_sf[1] = {dSFB};
-    EXPECT_EQ(loom_cuda_nvfp4_grouped_gemm_ptrs(nullptr, dA, dSFA, bad_w, ok_sf, nullptr, off1, 1, n, k,
-                                                dD),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->nvfp4_grouped_gemm_ptrs(nullptr, dA, dSFA, bad_w, ok_sf, nullptr, off1, 1, n, k, dD),
               -2);
 
     /* Confirm CUDA context is completely healthy after rejected misaligned calls */
-    EXPECT_EQ(loom_cuda_nvfp4_gemm(nullptr, dA, dSFA, dW, dSFB, m, n, k, 1.0f, dD), 0);
+    EXPECT_EQ(loom_dev_get_ext_hy4()->nvfp4_gemm(nullptr, dA, dSFA, dW, dSFB, m, n, k, 1.0f, dD), 0);
     CUDA_CHECK(cudaDeviceSynchronize());
     __nv_bfloat16 val0{};
     CUDA_CHECK(cudaMemcpy(&val0, dD, sizeof(val0), cudaMemcpyDeviceToHost));
@@ -866,8 +859,7 @@ void test_async_ring_concurrency() {
       std::vector<int32_t> off(E + 1);
       for (int e = 0; e <= E; ++e) off[e] = e * M_per;
       std::vector<float> alphas(E, static_cast<float>(i + 1) * 0.25f);
-      EXPECT_EQ(loom_cuda_nvfp4_grouped_gemm(s, d_A, d_sA, d_W, d_sW, alphas.data(), off.data(),
-                                             E, N, K, d_Ds[i]),
+      EXPECT_EQ(loom_dev_get_ext_hy4()->nvfp4_grouped_gemm(s, d_A, d_sA, d_W, d_sW, alphas.data(), off.data(), E, N, K, d_Ds[i]),
                 0);
     }
     CUDA_CHECK(cudaStreamSynchronize(s));
@@ -928,8 +920,7 @@ void test_async_ring_concurrency() {
           if (loom_cuda_swizzle_e4m3_scales_grouped(st, d_sA_lin, d_sAs[j], off.data(), E, K) != 0) {
             thread_errs.fetch_add(1);
           }
-          if (loom_cuda_nvfp4_grouped_gemm(st, d_A, d_sAs[j], d_W, d_sW, alphas.data(),
-                                           off.data(), E, N, K, d_Ds[j]) != 0) {
+          if (loom_dev_get_ext_hy4()->nvfp4_grouped_gemm(st, d_A, d_sAs[j], d_W, d_sW, alphas.data(), off.data(), E, N, K, d_Ds[j]) != 0) {
             thread_errs.fetch_add(1);
           }
         }
@@ -1033,7 +1024,7 @@ void test_real_hy4_e2e(const std::string& model_dir) {
 
       EXPECT_EQ(loom_cuda_swizzle_e4m3_scales(nullptr, d_sA_lin, d_sA, m, k), 0);
       EXPECT_EQ(loom_cuda_swizzle_e4m3_scales(nullptr, d_sW_lin, d_sW, n, k), 0);
-      EXPECT_EQ(loom_cuda_nvfp4_gemm(nullptr, d_A, d_sA, d_W, d_sW, m, n, k, alpha, d_D), 0);
+      EXPECT_EQ(loom_dev_get_ext_hy4()->nvfp4_gemm(nullptr, d_A, d_sA, d_W, d_sW, m, n, k, alpha, d_D), 0);
       CUDA_CHECK(cudaDeviceSynchronize());
 
       std::vector<__nv_bfloat16> h_D(static_cast<size_t>(m) * n);
@@ -1107,8 +1098,7 @@ void test_real_hy4_e2e(const std::string& model_dir) {
     }
 
     EXPECT_EQ(loom_cuda_swizzle_e4m3_scales_grouped(nullptr, d_sA_lin, d_sA, offsets.data(), E, k), 0);
-    EXPECT_EQ(loom_cuda_nvfp4_grouped_gemm(nullptr, d_A, d_sA, d_W, d_sW, alphas.data(),
-                                           offsets.data(), E, n, k, d_D),
+    EXPECT_EQ(loom_dev_get_ext_hy4()->nvfp4_grouped_gemm(nullptr, d_A, d_sA, d_W, d_sW, alphas.data(), offsets.data(), E, n, k, d_D),
               0);
     CUDA_CHECK(cudaDeviceSynchronize());
 
@@ -1209,13 +1199,13 @@ void run_5090_benchmarks() {
     int32_t ms_list[] = {1, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096};
     for (int32_t m : ms_list) {
       for (int w = 0; w < 20; ++w) {
-        EXPECT_EQ(loom_cuda_nvfp4_gemm(stream, d_A, d_sA, d_W, d_sW, m, n, k, 1.0f, d_D), 0);
+        EXPECT_EQ(loom_dev_get_ext_hy4()->nvfp4_gemm(stream, d_A, d_sA, d_W, d_sW, m, n, k, 1.0f, d_D), 0);
       }
       CUDA_CHECK(cudaStreamSynchronize(stream));
       const int iters = (m <= 256) ? 500 : 200;
       CUDA_CHECK(cudaEventRecord(ev0, stream));
       for (int it = 0; it < iters; ++it) {
-        loom_cuda_nvfp4_gemm(stream, d_A, d_sA, d_W, d_sW, m, n, k, 1.0f, d_D);
+        loom_dev_get_ext_hy4()->nvfp4_gemm(stream, d_A, d_sA, d_W, d_sW, m, n, k, 1.0f, d_D);
       }
       CUDA_CHECK(cudaEventRecord(ev1, stream));
       CUDA_CHECK(cudaEventSynchronize(ev1));
@@ -1268,16 +1258,14 @@ void run_5090_benchmarks() {
       CUDA_CHECK(cudaMemset(d_sW, 0x38, static_cast<size_t>(b.experts) * sfb_per));
 
       for (int w = 0; w < 10; ++w) {
-        EXPECT_EQ(loom_cuda_nvfp4_grouped_gemm(stream, d_A, d_sA, d_W, d_sW, nullptr,
-                                               offsets.data(), b.experts, n, k, d_D),
+        EXPECT_EQ(loom_dev_get_ext_hy4()->nvfp4_grouped_gemm(stream, d_A, d_sA, d_W, d_sW, nullptr, offsets.data(), b.experts, n, k, d_D),
                   0);
       }
       CUDA_CHECK(cudaStreamSynchronize(stream));
       const int iters = 100;
       CUDA_CHECK(cudaEventRecord(ev0, stream));
       for (int it = 0; it < iters; ++it) {
-        loom_cuda_nvfp4_grouped_gemm(stream, d_A, d_sA, d_W, d_sW, nullptr,
-                                     offsets.data(), b.experts, n, k, d_D);
+        loom_dev_get_ext_hy4()->nvfp4_grouped_gemm(stream, d_A, d_sA, d_W, d_sW, nullptr, offsets.data(), b.experts, n, k, d_D);
       }
       CUDA_CHECK(cudaEventRecord(ev1, stream));
       CUDA_CHECK(cudaEventSynchronize(ev1));

@@ -1,5 +1,6 @@
 #include "metal_runtime.hpp"
 #include "metal_shaders_embed.hpp"
+#include "../common/cuda_internal_ops.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -22,26 +23,7 @@ inline size_t align_up_page(size_t n) {
 
 }  // namespace
 
-void MetalStream::init_sync_buffers(id<MTLDevice> dev) {
-  if (!dev) return;
-  if (!gate_buf) {
-    gate_buf = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
-    if (gate_buf) {
-      std::memset([gate_buf contents], 0, 256);
-      gate_ptr = reinterpret_cast<std::atomic<uint32_t>*>([gate_buf contents]);
-      gate_gen = 0;
-      gate_armed = false;
-    }
-  }
-}
-
 void MetalStream::release_sync_buffers() {
-  if (gate_armed && gate_ptr) {
-    gate_ptr->store(gate_gen << 20, std::memory_order_release);
-    gate_armed = false;
-  }
-  gate_ptr = nullptr;
-  gate_buf = nil;
   if (qsa_radix_ws) {
     MetalRuntime::instance().retire_buffer(qsa_radix_ws);
     qsa_radix_ws = nil;
@@ -138,10 +120,6 @@ void MetalStream::flush_async() {
 }
 
 int32_t MetalStream::sync() {
-  if (gate_armed && gate_ptr) {
-    gate_ptr->store(gate_gen << 20, std::memory_order_release);
-    gate_armed = false;
-  }
   if (cmd_buf) {
     end_compute_encoder();
     concurrent_depth = 0;
@@ -266,7 +244,6 @@ bool MetalRuntime::ensure_initialized() {
     }
     default_stream_.shared_event = [device_ newSharedEvent];
     default_stream_.sync_val = 0;
-    default_stream_.init_sync_buffers(device_);
 
     MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
     bool try_metal4 = false;
@@ -372,7 +349,7 @@ bool MetalRuntime::ensure_initialized() {
           "hc_up_mix_m2_bf16_k", "hc_up_mix_m3_bf16_k", "hc_up_mix_m4_bf16_k", "hc_up_mix_m5_bf16_k", "hc_up_mix_m7_bf16_k", "hc_up_mix_m8_bf16_k",
           "hc_up_mix_fp8_m5_bf16_k", "hc_up_mix_fp8_m7_bf16_k", "hc_up_mix_fp8_m8_bf16_k",
           "nvfp4_m1_f32out_k", "nvfp4_m2_f32out_k", "nvfp4_m3_f32out_k", "nvfp4_m4_f32out_k", "nvfp4_m5_f32out_k", "nvfp4_m6_f32out_k", "nvfp4_m7_f32out_k", "nvfp4_m8_f32out_k",
-          "metal_gate_wait_k", "spec_greedy_accept_k",
+          "spec_greedy_accept_k",
           "dflash_qkvg_prep_ring_bf16_k", "dflash_qkv_prep_ring_bf16_k", "qsa_qkv_prep_bf16_k",
           "qsa_indexer_score_global_sg_h4d128_k", "qsa_indexer_score_global_paged_sg_h4d128_k",
           "qsa_radix_split_zero_k", "qsa_radix_split_hist0_k", "qsa_radix_split_scan0_k",
@@ -820,7 +797,7 @@ int32_t loom_cuda_get_device(int32_t* out_device_id) {
 
 int32_t loom_cuda_release_scratch(void) {
   (void)loom_cuda_device_sync();
-  (void)loom_cuda_release_qwen4_scratch();
+  (void)loom_internal_release_qwen4_scratch();
   return 0;
 }
 
@@ -1004,7 +981,6 @@ int32_t loom_cuda_stream_create(void** out_stream) {
   }
   s->shared_event = [rt.device() newSharedEvent];
   s->sync_val = 0;
-  s->init_sync_buffers(rt.device());
   *out_stream = s;
   return 0;
 }
@@ -1035,6 +1011,10 @@ int32_t loom_cuda_stream_query(void* stream) {
 
 int32_t loom_dev_wait_mapped_signal(void* stream, const uint32_t*, uint32_t, uint32_t) {
   return loom_cuda_stream_sync(stream);
+}
+
+int32_t loom_dev_publish_pkt_and_signal(void*, const void*, void*, size_t, uint32_t*) {
+  return -1;
 }
 
 int32_t loom_cuda_event_create(void** out_event) {
@@ -1186,60 +1166,6 @@ int32_t loom_cuda_swizzle_e4m3_scales_inplace_batch(void*, void* const*, int32_t
 }
 
 int32_t loom_cuda_has_sm120_mxfp8(void) { return 0; }
-
-int32_t loom_metal_gate_begin(void* stream, int32_t* out_token_id_dev, uint32_t* out_status_dev,
-                              uint32_t max_spin_iters) {
-  if (!out_token_id_dev || !out_status_dev) return -1;
-  MetalStream* s = resolve_stream(stream);
-  auto& rt = MetalRuntime::instance();
-  if (!s || !s->gate_buf || !s->gate_ptr) return -1;
-  if (s->gate_armed) {
-    /* Settle any previously armed gate cleanly before re-arming with a new generation. */
-    if (s->sync() != 0) return -1;
-  }
-  BufferBinding bt{}, bs{};
-  if (!rt.resolve_ptr(out_token_id_dev, bt) || !rt.resolve_ptr(out_status_dev, bs)) return -1;
-  id<MTLComputePipelineState> pso = rt.pipeline("metal_gate_wait_k");
-  if (!pso) return -1;
-  id<MTLComputeCommandEncoder> enc = s->ensure_compute_encoder();
-  if (!enc) return -1;
-  s->gate_gen = (s->gate_gen >= 4095u) ? 1u : (s->gate_gen + 1u);
-  struct MetalGateParams {
-    uint32_t expected_gen_shifted;
-    uint32_t max_spin_iters;
-  } params{s->gate_gen << 20, max_spin_iters ? max_spin_iters : 5000000u};
-  s->before_dispatch(enc);
-  [enc setComputePipelineState:pso];
-  s->last_pso = pso;
-  [enc setBuffer:s->gate_buf offset:0 atIndex:0];
-  [enc setBuffer:bt.buffer offset:bt.offset atIndex:1];
-  [enc setBuffer:bs.buffer offset:bs.offset atIndex:2];
-  [enc setBytes:&params length:sizeof(params) atIndex:3];
-  [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-  s->after_dispatch(enc);
-  s->gate_armed = true;
-  return 0;
-}
-
-int32_t loom_metal_gate_release(void* stream, int32_t token_id) {
-  if (token_id < 0 || token_id >= (1 << 20)) return -1;
-  MetalStream* s = resolve_stream(stream);
-  if (!s || !s->gate_ptr) return -1;
-  const uint32_t packed = (s->gate_gen << 20) | (static_cast<uint32_t>(token_id) & 0xFFFFFu);
-  s->gate_ptr->store(packed, std::memory_order_release);
-  s->gate_armed = false;
-  return 0;
-}
-
-int32_t loom_metal_gate_settle(void* stream) {
-  MetalStream* s = resolve_stream(stream);
-  if (!s) return -1;
-  if (s->gate_armed && s->gate_ptr) {
-    s->gate_ptr->store(s->gate_gen << 20, std::memory_order_release);
-    s->gate_armed = false;
-  }
-  return s->sync();
-}
 
 int32_t loom_dev_concurrent_begin(void* stream) {
   MetalStream* s = resolve_stream(stream);

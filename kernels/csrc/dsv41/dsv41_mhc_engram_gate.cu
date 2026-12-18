@@ -1158,7 +1158,7 @@ int32_t loom_dsv41_reduce_moe_hc_post_bf16(
       num_tokens, top_k, hc_mult, hidden_dim, out_x_bf16);
 }
 
-int32_t loom_dsv41_publish_pkt_and_signal(
+int32_t loom_dev_publish_pkt_and_signal(
     void* stream, const void* src_dev, void* dst_mapped_dev,
     size_t bytes, uint32_t* flag_mapped_dev) {
   if (!src_dev || !dst_mapped_dev || !flag_mapped_dev || (bytes & 15u) != 0u) return -1;

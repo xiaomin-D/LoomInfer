@@ -461,26 +461,22 @@ LoomStatus Qwen4FlashModel::run_ple_layer(const Qwen4PleWeights& ple,
   const size_t fp8_bytes = static_cast<size_t>(T) * static_cast<size_t>(E_DIM);
 
   /* 1. Dequantize already-staged FP8 rows [T, 2048] with scalar weight_scale -> BF16 (ZERO blit/sync!). */
-  if (loom_dev_ple_dequant_fp8_bf16(stream_, scratch_.ple_fp8.ptr, ple.weight_scale,
-                                    static_cast<int64_t>(fp8_bytes), scratch_.ple_emb.ptr) != 0) {
+  if (qwen4_ops_->ple_dequant_fp8_bf16(stream_, scratch_.ple_fp8.ptr, ple.weight_scale, static_cast<int64_t>(fp8_bytes), scratch_.ple_emb.ptr) != 0) {
     return LOOM_ERR_CUDA;
   }
 
   /* 2. key_normed = norm_key(key_proj(emb)), value = value_proj(emb), query_normed = norm_query(h). */
   if (loom_cuda_gemm_bf16(stream_, scratch_.ple_emb.ptr, ple.key_proj.ptr, nullptr,
                           T, HCD, E_DIM, 1.0f, 0.0f, scratch_.ple_k.ptr) != 0 ||
-      loom_dev_rmsnorm_plus1_bf16(stream_, scratch_.ple_k.ptr, ple.norm_key.ptr,
-                                  T * HC, D, HC, cfg_.rms_norm_eps, scratch_.ple_k_norm.ptr) != 0 ||
+      qwen4_ops_->rmsnorm_plus1_bf16(stream_, scratch_.ple_k.ptr, ple.norm_key.ptr, T * HC, D, HC, cfg_.rms_norm_eps, scratch_.ple_k_norm.ptr) != 0 ||
       loom_cuda_gemm_bf16(stream_, scratch_.ple_emb.ptr, ple.value_proj.ptr, nullptr,
                           T, D, E_DIM, 1.0f, 0.0f, scratch_.ple_v.ptr) != 0 ||
-      loom_dev_rmsnorm_plus1_bf16(stream_, scratch_.h.ptr, ple.norm_query.ptr,
-                                  T * HC, D, HC, cfg_.rms_norm_eps, scratch_.ple_q_norm.ptr) != 0) {
+      qwen4_ops_->rmsnorm_plus1_bf16(stream_, scratch_.h.ptr, ple.norm_query.ptr, T * HC, D, HC, cfg_.rms_norm_eps, scratch_.ple_q_norm.ptr) != 0) {
     return LOOM_ERR_CUDA;
   }
 
   /* 3. Context-aware signed-sqrt sigmoid gate: gv[t, c, d] = sigmoid(sign(g)*sqrt(|g|)) * value[t, d]. */
-  if (loom_dev_ple_gate_bf16(stream_, scratch_.ple_k_norm.ptr, scratch_.ple_q_norm.ptr,
-                             scratch_.ple_v.ptr, T, HC, D, scratch_.ple_gv.ptr) != 0) {
+  if (qwen4_ops_->ple_gate_bf16(stream_, scratch_.ple_k_norm.ptr, scratch_.ple_q_norm.ptr, scratch_.ple_v.ptr, T, HC, D, scratch_.ple_gv.ptr) != 0) {
     return LOOM_ERR_CUDA;
   }
 
@@ -489,13 +485,8 @@ LoomStatus Qwen4FlashModel::run_ple_layer(const Qwen4PleWeights& ple,
   void* gv_norm_dst = (save_verify_gv_norm && rollback_.ple_gv_norm_save.ptr)
                           ? rollback_.ple_gv_norm_save.ptr
                           : scratch_.ple_gv_norm.ptr;
-  if (loom_dev_rmsnorm_plus1_bf16(stream_, scratch_.ple_gv.ptr, ple.norm_conv.ptr,
-                                  T * HC, D, HC, cfg_.rms_norm_eps, gv_norm_dst) != 0 ||
-      loom_dev_causal_conv1d_bf16(stream_, gv_norm_dst, ple.conv1d_w.ptr,
-                                  seq.ple_conv_state.ptr, T, HCD,
-                                  static_cast<int32_t>(cfg_.ple_conv_kernel_size),
-                                  static_cast<int32_t>(cfg_.ple_conv_dilation()),
-                                  /*apply_silu=*/1, scratch_.ple_conv_out.ptr) != 0) {
+  if (qwen4_ops_->rmsnorm_plus1_bf16(stream_, scratch_.ple_gv.ptr, ple.norm_conv.ptr, T * HC, D, HC, cfg_.rms_norm_eps, gv_norm_dst) != 0 ||
+      qwen4_ops_->causal_conv1d_bf16(stream_, gv_norm_dst, ple.conv1d_w.ptr, seq.ple_conv_state.ptr, T, HCD, static_cast<int32_t>(cfg_.ple_conv_kernel_size), static_cast<int32_t>(cfg_.ple_conv_dilation()), /*apply_silu=*/1, scratch_.ple_conv_out.ptr) != 0) {
     return LOOM_ERR_CUDA;
   }
 

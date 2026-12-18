@@ -7,8 +7,8 @@
 #include "loader/safetensors_loader.hpp"
 #include "loom.h"
 #include "loom_cpu_ops.h"
-#include "loom_cuda_ops.h"
 #include "loom_device_ops.h"
+#include "loom_ext_dsv41.h"
 #include "memory/expert_cache.hpp"
 #include "memory/kv_prefix_cache.hpp"
 #include "memory/pal.hpp"
@@ -1054,6 +1054,7 @@ class Dsv41FlashModel final : public ILoomModel {
   int32_t la_t1_min_conf_ = 2;
   bool la_l1_promote_ = true;
   int32_t la_min_conf2_ = 5;
+  const LoomExtDsv41Ops* dsv41_ops_ = nullptr;
 };
 
 }  // namespace loom

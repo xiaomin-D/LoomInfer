@@ -382,9 +382,7 @@ LoomStatus Qwen4FlashModel::init_draft_nvfp4_lm_head() {
             (src_bf16_gpu = tmp_bf16.ptr) != nullptr)) &&
           mtp_.lm_head_nvfp4_w.alloc(w_bytes, &vram_used_bytes_) &&
           mtp_.lm_head_nvfp4_sf.alloc(sf_bytes, &vram_used_bytes_) &&
-          loom_cuda_quantize_bf16_to_nvfp4_weights_swizzled(
-              stream_, src_bf16_gpu, static_cast<int32_t>(V), static_cast<int32_t>(D),
-              scale2, mtp_.lm_head_nvfp4_w.ptr, mtp_.lm_head_nvfp4_sf.ptr) == 0 &&
+          (qwen4_ops_->quantize_bf16_to_nvfp4_weights_swizzled ? qwen4_ops_->quantize_bf16_to_nvfp4_weights_swizzled(stream_, src_bf16_gpu, static_cast<int32_t>(V), static_cast<int32_t>(D), scale2, mtp_.lm_head_nvfp4_w.ptr, mtp_.lm_head_nvfp4_sf.ptr) : -1) == 0 &&
           loom_cuda_stream_sync(stream_) == 0) {
         mtp_.lm_head_nvfp4_scale2 = scale2;
         mtp_.use_nvfp4_lm_head = true;
@@ -510,22 +508,14 @@ LoomStatus Qwen4FlashModel::run_v2_multilayer_rollback_body(int32_t state_slot,
     if (ple_conv_bytes > 0) {
       for (uint32_t l = 0; l < active_num_layers_; ++l) {
         if (layers_[l].ple) {
-          if (loom_dev_causal_conv1d_batched_bf16(rb_stream, rollback_.ple_gv_norm_save.ptr,
-                                                  layers_[l].ple->conv1d_w.ptr, rpool_.ple_conv_pool_ptr(),
-                                                  d_slot, d_slot, d_cu, /*num_seqs=*/1, HCD,
-                                                  static_cast<int32_t>(cfg_.ple_conv_kernel_size),
-                                                  static_cast<int32_t>(cfg_.ple_conv_dilation()),
-                                                  /*apply_silu=*/1, ple_conv_out) != 0) {
+          if (qwen4_ops_->causal_conv1d_batched_bf16(rb_stream, rollback_.ple_gv_norm_save.ptr, layers_[l].ple->conv1d_w.ptr, rpool_.ple_conv_pool_ptr(), d_slot, d_slot, d_cu, /*num_seqs=*/1, HCD, static_cast<int32_t>(cfg_.ple_conv_kernel_size), static_cast<int32_t>(cfg_.ple_conv_dilation()), /*apply_silu=*/1, ple_conv_out) != 0) {
             return LOOM_ERR_CUDA;
           }
         }
       }
     }
     if (rollback_.rb_multi_ready &&
-        loom_cuda_qwen4_multilayer_gdn_rollback_bf16(
-            rb_stream, static_cast<const LoomQwen4GdnRollbackLayerDesc*>(rollback_.d_rb_layer_descs.ptr),
-            static_cast<int32_t>(num_linear_layers_), d_slot, d_cu, CD, Hk, Hv, Dk, Dv,
-            cfg_.rms_norm_eps) == 0) {
+        (qwen4_ops_->multilayer_gdn_rollback_bf16 ? qwen4_ops_->multilayer_gdn_rollback_bf16(rb_stream, static_cast<const LoomQwen4GdnRollbackLayerDesc*>(rollback_.d_rb_layer_descs.ptr), static_cast<int32_t>(num_linear_layers_), d_slot, d_cu, CD, Hk, Hv, Dk, Dv, cfg_.rms_norm_eps) : -1) == 0) {
       return LOOM_OK;
     }
     if (rollback_.qkv_conv_tmp_multi.ptr != nullptr) {
@@ -544,10 +534,7 @@ LoomStatus Qwen4FlashModel::run_v2_multilayer_rollback_body(int32_t state_slot,
         const uint32_t lin = static_cast<uint32_t>(lg.linear_idx);
         void* layer_qkv_out =
             static_cast<uint8_t*>(rollback_.qkv_conv_tmp_multi.ptr) + static_cast<size_t>(lin) * layer_qkv_stride;
-        if (loom_dev_causal_conv1d_batched_bf16(rb_stream, rollback_.verify_qkv_save[lin].ptr,
-                                                lg.conv1d_w.ptr, rpool_.conv_pool_ptr(lin),
-                                                d_slot, d_slot, d_cu, /*num_seqs=*/1, CD, K,
-                                                /*dilation=*/1, /*apply_silu=*/1, layer_qkv_out) != 0) {
+        if (qwen4_ops_->causal_conv1d_batched_bf16(rb_stream, rollback_.verify_qkv_save[lin].ptr, lg.conv1d_w.ptr, rpool_.conv_pool_ptr(lin), d_slot, d_slot, d_cu, /*num_seqs=*/1, CD, K, /*dilation=*/1, /*apply_silu=*/1, layer_qkv_out) != 0) {
           return rb_conc_fail();
         }
       }
@@ -558,13 +545,7 @@ LoomStatus Qwen4FlashModel::run_v2_multilayer_rollback_body(int32_t state_slot,
         const uint32_t lin = static_cast<uint32_t>(lg.linear_idx);
         const void* layer_qkv_out =
             static_cast<const uint8_t*>(rollback_.qkv_conv_tmp_multi.ptr) + static_cast<size_t>(lin) * layer_qkv_stride;
-        if (loom_dev_gated_delta_rule_batched_bf16(rb_stream, layer_qkv_out,
-                                                   rollback_.verify_a_save[lin].ptr,
-                                                   rollback_.verify_b_save[lin].ptr,
-                                                   lg.a_log.ptr, lg.dt_bias.ptr,
-                                                   static_cast<float*>(rpool_.delta_pool_ptr(lin)),
-                                                   d_slot, d_slot, d_cu, /*num_seqs=*/1,
-                                                   Hk, Hv, Dk, Dv, cfg_.rms_norm_eps, gdn_out_opt) != 0) {
+        if (loom::runtime::call_desc(qwen4_ops_->gated_delta_rule_batched_bf16, rb_stream, LoomGatedDeltaRuleDesc{.mixed_qkv_bf16 = layer_qkv_out, .a_bf16 = rollback_.verify_a_save[lin].ptr, .b_bf16 = rollback_.verify_b_save[lin].ptr, .a_log_bf16 = lg.a_log.ptr, .dt_bias_bf16 = lg.dt_bias.ptr, .state_f32 = static_cast<float*>(rpool_.delta_pool_ptr(lin)), .state_in_slots = d_slot, .state_out_slots = d_slot, .cu_tokens = d_cu, .num_tokens_or_seqs = /*num_seqs=*/1, .num_k_heads = Hk, .num_v_heads = Hv, .head_k_dim = Dk, .head_v_dim = Dv, .eps = cfg_.rms_norm_eps, .out_bf16 = gdn_out_opt}) != 0) {
           return rb_conc_fail();
         }
       }
@@ -574,17 +555,8 @@ LoomStatus Qwen4FlashModel::run_v2_multilayer_rollback_body(int32_t state_slot,
       const auto& lg = layers_[l];
       if (lg.is_full_attn) continue;
       const uint32_t lin = static_cast<uint32_t>(lg.linear_idx);
-      if (loom_dev_causal_conv1d_batched_bf16(rb_stream, rollback_.verify_qkv_save[lin].ptr,
-                                              lg.conv1d_w.ptr, rpool_.conv_pool_ptr(lin),
-                                              d_slot, d_slot, d_cu, /*num_seqs=*/1, CD, K,
-                                              /*dilation=*/1, /*apply_silu=*/1, qkv_conv_out) != 0 ||
-          loom_dev_gated_delta_rule_batched_bf16(rb_stream, qkv_conv_out,
-                                                 rollback_.verify_a_save[lin].ptr,
-                                                 rollback_.verify_b_save[lin].ptr,
-                                                 lg.a_log.ptr, lg.dt_bias.ptr,
-                                                 static_cast<float*>(rpool_.delta_pool_ptr(lin)),
-                                                 d_slot, d_slot, d_cu, /*num_seqs=*/1,
-                                                 Hk, Hv, Dk, Dv, cfg_.rms_norm_eps, gdn_out_opt) != 0) {
+      if (qwen4_ops_->causal_conv1d_batched_bf16(rb_stream, rollback_.verify_qkv_save[lin].ptr, lg.conv1d_w.ptr, rpool_.conv_pool_ptr(lin), d_slot, d_slot, d_cu, /*num_seqs=*/1, CD, K, /*dilation=*/1, /*apply_silu=*/1, qkv_conv_out) != 0 ||
+          loom::runtime::call_desc(qwen4_ops_->gated_delta_rule_batched_bf16, rb_stream, LoomGatedDeltaRuleDesc{.mixed_qkv_bf16 = qkv_conv_out, .a_bf16 = rollback_.verify_a_save[lin].ptr, .b_bf16 = rollback_.verify_b_save[lin].ptr, .a_log_bf16 = lg.a_log.ptr, .dt_bias_bf16 = lg.dt_bias.ptr, .state_f32 = static_cast<float*>(rpool_.delta_pool_ptr(lin)), .state_in_slots = d_slot, .state_out_slots = d_slot, .cu_tokens = d_cu, .num_tokens_or_seqs = /*num_seqs=*/1, .num_k_heads = Hk, .num_v_heads = Hv, .head_k_dim = Dk, .head_v_dim = Dv, .eps = cfg_.rms_norm_eps, .out_bf16 = gdn_out_opt}) != 0) {
         return LOOM_ERR_CUDA;
       }
     }
@@ -788,16 +760,13 @@ LoomStatus Qwen4FlashModel::run_mtp_step(Qwen4SeqState& seq,
   auto run_mtp_body = [&](bool graph_mode) -> LoomStatus {
     /* 1. Fuse normalized token embedding + normalized 4-stream previous hidden state. */
     if (embed_lookup_tokens(host_tokens, T, /*hc_mult=*/1, scratch_.mtp_emb_tmp.ptr) != LOOM_OK ||
-        loom_dev_rmsnorm_plus1_bf16(stream_, scratch_.mtp_emb_tmp.ptr, mtp_.pre_fc_norm_embedding.ptr,
-                                    T, D, 1, cfg_.rms_norm_eps, scratch_.mtp_emb_tmp.ptr) != 0 ||
+        qwen4_ops_->rmsnorm_plus1_bf16(stream_, scratch_.mtp_emb_tmp.ptr, mtp_.pre_fc_norm_embedding.ptr, T, D, 1, cfg_.rms_norm_eps, scratch_.mtp_emb_tmp.ptr) != 0 ||
         loom_cuda_gemm_bf16(stream_, scratch_.mtp_emb_tmp.ptr, mtp_.fc_embedding.ptr, nullptr,
                             T, D, D, 1.0f, 0.0f, scratch_.mtp_emb_proj.ptr) != 0 ||
-        loom_dev_rmsnorm_plus1_bf16(stream_, d_prev_h_4stream, mtp_.pre_fc_norm_hidden.ptr,
-                                    T * HC, D, HC, cfg_.rms_norm_eps, scratch_.mtp_h_norm.ptr) != 0 ||
+        qwen4_ops_->rmsnorm_plus1_bf16(stream_, d_prev_h_4stream, mtp_.pre_fc_norm_hidden.ptr, T * HC, D, HC, cfg_.rms_norm_eps, scratch_.mtp_h_norm.ptr) != 0 ||
         loom_cuda_gemm_bf16(stream_, scratch_.mtp_h_norm.ptr, mtp_.fc_hidden.ptr, nullptr,
                             T * HC, D, D, 1.0f, 0.0f, scratch_.mtp_h_in.ptr) != 0 ||
-        loom_dev_hc_inject_bf16(stream_, scratch_.mtp_emb_proj.ptr, scratch_.mtp_zero_inj.ptr,
-                                T, HC, D, scratch_.mtp_h_in.ptr) != 0) {
+        qwen4_ops_->hc_inject_bf16(stream_, scratch_.mtp_emb_proj.ptr, scratch_.mtp_zero_inj.ptr, T, HC, D, scratch_.mtp_h_in.ptr) != 0) {
       return LOOM_ERR_CUDA;
     }
 
@@ -818,29 +787,15 @@ LoomStatus Qwen4FlashModel::run_mtp_step(Qwen4SeqState& seq,
     if (loom_cuda_gemm_bf16_f32out(stream_, scratch_.sub_in.ptr, mtp_.layer.router_w.ptr,
                                    T, E, D, 1.0f, 0.0f,
                                    static_cast<float*>(scratch_.router_logits.ptr)) != 0 ||
-        loom_dev_moe_router_softmax_topk(stream_, static_cast<const float*>(scratch_.router_logits.ptr),
-                                         T, E, K, cfg_.norm_topk_prob,
-                                         static_cast<int32_t*>(scratch_.topk_ids.ptr),
-                                         static_cast<float*>(scratch_.topk_weights.ptr)) != 0) {
+        qwen4_ops_->moe_router_softmax_topk(stream_, static_cast<const float*>(scratch_.router_logits.ptr), T, E, K, cfg_.norm_topk_prob, static_cast<int32_t*>(scratch_.topk_ids.ptr), static_cast<float*>(scratch_.topk_weights.ptr)) != 0) {
       return LOOM_ERR_CUDA;
     }
     const int32_t moe_rc =
         mtp_.use_fp8_experts
-            ? loom_dev_fp8_moe_topk_bf16(stream_, scratch_.sub_in.ptr, mtp_.fp8_experts.data(), E,
-                                         static_cast<const int32_t*>(scratch_.topk_ids.ptr),
-                                         static_cast<const float*>(scratch_.topk_weights.ptr),
-                                         T, K, D, I_moe, mtp_.fp8_block_m, mtp_.fp8_block_k, 0,
-                                         scratch_.sub_out.ptr)
+            ? qwen4_ops_->fp8_moe_topk_bf16(stream_, scratch_.sub_in.ptr, mtp_.fp8_experts.data(), E, static_cast<const int32_t*>(scratch_.topk_ids.ptr), static_cast<const float*>(scratch_.topk_weights.ptr), T, K, D, I_moe, mtp_.fp8_block_m, mtp_.fp8_block_k, 0, scratch_.sub_out.ptr)
             : (mtp_.use_nvfp4_experts
-                   ? loom_dev_nvfp4_moe_topk_bf16(stream_, scratch_.sub_in.ptr, mtp_.nvfp4_experts.data(), E,
-                                                  static_cast<const int32_t*>(scratch_.topk_ids.ptr),
-                                                  static_cast<const float*>(scratch_.topk_weights.ptr),
-                                                  T, K, D, I_moe, scratch_.sub_out.ptr)
-                   : loom_dev_bf16_moe_topk_bf16(stream_, scratch_.sub_in.ptr,
-                                                 mtp_.experts_gate_up_bf16.ptr, mtp_.experts_down_bf16.ptr,
-                                                 static_cast<const int32_t*>(scratch_.topk_ids.ptr),
-                                                 static_cast<const float*>(scratch_.topk_weights.ptr),
-                                                 T, K, D, I_moe, scratch_.sub_out.ptr));
+                   ? qwen4_ops_->nvfp4_moe_topk_bf16(stream_, scratch_.sub_in.ptr, mtp_.nvfp4_experts.data(), E, static_cast<const int32_t*>(scratch_.topk_ids.ptr), static_cast<const float*>(scratch_.topk_weights.ptr), T, K, D, I_moe, scratch_.sub_out.ptr)
+                   : qwen4_ops_->bf16_moe_topk_bf16(stream_, scratch_.sub_in.ptr, mtp_.experts_gate_up_bf16.ptr, mtp_.experts_down_bf16.ptr, static_cast<const int32_t*>(scratch_.topk_ids.ptr), static_cast<const float*>(scratch_.topk_weights.ptr), T, K, D, I_moe, scratch_.sub_out.ptr));
     if (moe_rc != 0) return LOOM_ERR_CUDA;
 
     lst = run_shared_expert(mtp_.layer, T);
@@ -980,11 +935,7 @@ LoomStatus Qwen4FlashModel::rollback_verify_state(Qwen4SeqState& seq,
       }
       for (uint32_t l = 0; l < active_num_layers_; ++l) {
         if (layers_[l].ple) {
-          if (loom_dev_causal_conv1d_bf16(rb_stream, rollback_.ple_gv_norm_save.ptr, layers_[l].ple->conv1d_w.ptr,
-                                          seq.ple_conv_state.ptr, accepted_input_tokens, HCD,
-                                          static_cast<int32_t>(cfg_.ple_conv_kernel_size),
-                                          static_cast<int32_t>(cfg_.ple_conv_dilation()),
-                                          /*apply_silu=*/1, ple_conv_out) != 0) {
+          if (qwen4_ops_->causal_conv1d_bf16(rb_stream, rollback_.ple_gv_norm_save.ptr, layers_[l].ple->conv1d_w.ptr, seq.ple_conv_state.ptr, accepted_input_tokens, HCD, static_cast<int32_t>(cfg_.ple_conv_kernel_size), static_cast<int32_t>(cfg_.ple_conv_dilation()), /*apply_silu=*/1, ple_conv_out) != 0) {
             return LOOM_ERR_CUDA;
           }
         }
@@ -996,16 +947,8 @@ LoomStatus Qwen4FlashModel::rollback_verify_state(Qwen4SeqState& seq,
       const size_t lin = static_cast<size_t>(lg.linear_idx);
       if (loom_cuda_memcpy_d2d(rb_stream, seq.delta_conv_states[lin].ptr,
                                rollback_.delta_conv_backup[lin].ptr, conv_bytes) != 0 ||
-          loom_dev_causal_conv1d_bf16(rb_stream, rollback_.verify_qkv_save[lin].ptr, lg.conv1d_w.ptr,
-                                      seq.delta_conv_states[lin].ptr,
-                                      accepted_input_tokens, CD, K, /*dilation=*/1, /*apply_silu=*/1,
-                                      qkv_conv_out) != 0 ||
-          loom_dev_gated_delta_rule_bf16(rb_stream, qkv_conv_out,
-                                         rollback_.verify_a_save[lin].ptr, rollback_.verify_b_save[lin].ptr,
-                                         lg.a_log.ptr, lg.dt_bias.ptr,
-                                         static_cast<float*>(seq.delta_states[lin].ptr),
-                                         accepted_input_tokens, Hk, Hv, Dk, Dv, cfg_.rms_norm_eps,
-                                         gdn_out_opt) != 0) {
+          qwen4_ops_->causal_conv1d_bf16(rb_stream, rollback_.verify_qkv_save[lin].ptr, lg.conv1d_w.ptr, seq.delta_conv_states[lin].ptr, accepted_input_tokens, CD, K, /*dilation=*/1, /*apply_silu=*/1, qkv_conv_out) != 0 ||
+          loom::runtime::call_desc(qwen4_ops_->gated_delta_rule_bf16, rb_stream, LoomGatedDeltaRuleDesc{.mixed_qkv_bf16 = qkv_conv_out, .a_bf16 = rollback_.verify_a_save[lin].ptr, .b_bf16 = rollback_.verify_b_save[lin].ptr, .a_log_bf16 = lg.a_log.ptr, .dt_bias_bf16 = lg.dt_bias.ptr, .state_f32 = static_cast<float*>(seq.delta_states[lin].ptr), .num_tokens_or_seqs = accepted_input_tokens, .num_k_heads = Hk, .num_v_heads = Hv, .head_k_dim = Dk, .head_v_dim = Dv, .eps = cfg_.rms_norm_eps, .out_bf16 = gdn_out_opt}) != 0) {
         return LOOM_ERR_CUDA;
       }
     }

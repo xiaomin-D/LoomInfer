@@ -2,7 +2,7 @@
 #include "engram/engram_prefetcher.hpp"
 #include "engram/engram_row_cache.hpp"
 #include "loader/safetensors_loader.hpp"
-#include "loom_cuda_ops.h"
+#include "loom_device_ops.h"
 #include "memory/expert_cache.hpp"
 #include "memory/hisparse_kv.hpp"
 #include "memory/pal.hpp"

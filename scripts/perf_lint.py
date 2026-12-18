@@ -13,7 +13,7 @@ Checks:
      `kernels/`, `server/`, audit `kernel_env_*` names, and verify every `TuningConfig`
      registry entry is documented in `docs/TUNING.md`.
   8. Documentation & asset relative link verification (Markdown, HTML, reference links).
-  9. Optional `--cubin-audit <libloom_cuda_ops.so>`: global deny-by-default 0-byte STACK & LOCAL
+  9. Optional `--cubin-audit <libloom_device_ops.so>`: global deny-by-default 0-byte STACK & LOCAL
      audit across ALL custom Loom kernels (narrowly allowlisting third-party CUTLASS <=16B STACK)
      plus SM120 uninitialized 64-bit UR pair SASS check.
   10. Optional `--self-test`: run negative/positive unit self-tests for the lint guards.
@@ -253,7 +253,7 @@ def check_rust_no_unwrap(root: pathlib.Path) -> list[str]:
 
 def check_cubin_spills(lib_path: pathlib.Path) -> tuple[list[str], int, int, int]:
     """Global deny-by-default cubin spill audit:
-      - LOCAL == 0 on EVERY kernel in libloom_cuda_ops.so (including third-party CUTLASS).
+      - LOCAL == 0 on EVERY kernel in libloom_device_ops.so (including third-party CUTLASS).
       - STACK == 0 on EVERY custom Loom kernel (100% zero-spill invariant).
       - Narrow allowlist ONLY for third-party CUTLASS device_kernel templates (STACK <= 16).
     """

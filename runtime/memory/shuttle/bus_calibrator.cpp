@@ -349,6 +349,7 @@ void ShuttlePager::calibrate_nvme_bus(const blocks::SafetensorsLoader& loader) {
       const double gbps = (static_cast<double>(kThreads) * static_cast<double>(kChunk)) / static_cast<double>(dt_ns);
       if (std::isfinite(gbps) && gbps >= 0.3 && gbps <= 30.0) {
         hw_.bw_l3_nvme_gbps = gbps;
+        hw_.nvme_calibrated = true;
         hw_.buses_calibrated = true;
       }
     }

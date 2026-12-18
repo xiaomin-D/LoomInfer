@@ -1,7 +1,7 @@
 #ifndef LOOM_KERNEL_CUDA_UTILS_CUH
 #define LOOM_KERNEL_CUDA_UTILS_CUH
 
-#include "loom_device_ops.h"
+#include "cuda_internal_ops.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>

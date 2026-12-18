@@ -1,4 +1,5 @@
 #include "loom_device_ops.h"
+#include "loom_ext_qwen4.h"
 #include "memory/pal.hpp"
 #include "runtime/gpu_types.hpp"
 #include "runtime/graph_runner.hpp"
@@ -86,7 +87,7 @@ int main() {
     dx.upload(hx.data(), hx.size() * 2);
     dw.upload(hw.data(), hw.size() * 2);
     dout.alloc(ho.size() * 2);
-    if (loom_dev_rmsnorm_plus1_bf16(stream, dx.ptr, dw.ptr, T * G, D, G, 1e-6f, dout.ptr) != 0 ||
+    if (loom_dev_get_ext_qwen4()->rmsnorm_plus1_bf16(stream, dx.ptr, dw.ptr, T * G, D, G, 1e-6f, dout.ptr) != 0 ||
         loom_cuda_memcpy_d2h(stream, ho.data(), dout.ptr, ho.size() * 2) != 0 ||
         loom_cuda_stream_sync(stream) != 0) {
       std::fprintf(stderr, "FAIL: rmsnorm_plus1 exec\n");
@@ -119,7 +120,7 @@ int main() {
     dw.upload(hw.data(), hw.size() * 2);
     dst.upload(hst.data(), hst.size() * 2);
     dout.alloc(ho.size() * 2);
-    if (loom_dev_causal_conv1d_bf16(stream, dx.ptr, dw.ptr, dst.ptr, T, C, K, DIL, 1, dout.ptr) != 0 ||
+    if (loom_dev_get_ext_qwen4()->causal_conv1d_bf16(stream, dx.ptr, dw.ptr, dst.ptr, T, C, K, DIL, 1, dout.ptr) != 0 ||
         loom_cuda_memcpy_d2h(stream, ho.data(), dout.ptr, ho.size() * 2) != 0 ||
         loom_cuda_stream_sync(stream) != 0) {
       std::fprintf(stderr, "FAIL: causal_conv1d exec\n");
@@ -159,8 +160,7 @@ int main() {
     ddt.upload(hdt.data(), hdt.size() * 2);
     dS.upload(hS.data(), hS.size() * 4);
     dout.alloc(ho.size() * 2);
-    if (loom_dev_gated_delta_rule_bf16(stream, dqkv.ptr, da.ptr, db.ptr, dal.ptr, ddt.ptr,
-                                       static_cast<float*>(dS.ptr), T, Hk, Hv, Dk, Dv, 1e-6f, dout.ptr) != 0 ||
+    if (loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gated_delta_rule_bf16, stream, LoomGatedDeltaRuleDesc{.mixed_qkv_bf16 = dqkv.ptr, .a_bf16 = da.ptr, .b_bf16 = db.ptr, .a_log_bf16 = dal.ptr, .dt_bias_bf16 = ddt.ptr, .state_f32 = static_cast<float*>(dS.ptr), .num_tokens_or_seqs = T, .num_k_heads = Hk, .num_v_heads = Hv, .head_k_dim = Dk, .head_v_dim = Dv, .eps = 1e-6f, .out_bf16 = dout.ptr}) != 0 ||
         loom_cuda_memcpy_d2h(stream, ho.data(), dout.ptr, ho.size() * 2) != 0 ||
         loom_cuda_stream_sync(stream) != 0) {
       std::fprintf(stderr, "FAIL: gated_delta_rule exec\n");
@@ -280,10 +280,7 @@ int main() {
       ptrs[e].down_scale2 = 0.5f;
     }
 
-    if (loom_dev_nvfp4_moe_topk_bf16(stream, dx.ptr, ptrs.data(), E,
-                                     static_cast<const int32_t*>(dids.ptr),
-                                     static_cast<const float*>(dwts.ptr),
-                                     T, K_TOP, D, I, dout.ptr) != 0 ||
+    if (loom_dev_get_ext_qwen4()->nvfp4_moe_topk_bf16(stream, dx.ptr, ptrs.data(), E, static_cast<const int32_t*>(dids.ptr), static_cast<const float*>(dwts.ptr), T, K_TOP, D, I, dout.ptr) != 0 ||
         loom_cuda_memcpy_d2h(stream, ho.data(), dout.ptr, ho.size() * 2) != 0 ||
         loom_cuda_stream_sync(stream) != 0) {
       std::fprintf(stderr, "FAIL: nvfp4_moe_topk exec\n");
@@ -367,19 +364,13 @@ int main() {
     dids_b.upload(hids_b, sizeof(hids_b));
     dwts_b.upload(hwts_b, sizeof(hwts_b));
     /* Warmup once to compile/cache expert desc table */
-    loom_dev_nvfp4_moe_topk_bf16(stream, dx.ptr, ptrs_b.data(), E_b,
-                                 static_cast<const int32_t*>(dids_b.ptr),
-                                 static_cast<const float*>(dwts_b.ptr),
-                                 1, K_b, D, I, dout.ptr);
+    loom_dev_get_ext_qwen4()->nvfp4_moe_topk_bf16(stream, dx.ptr, ptrs_b.data(), E_b, static_cast<const int32_t*>(dids_b.ptr), static_cast<const float*>(dwts_b.ptr), 1, K_b, D, I, dout.ptr);
     loom_cuda_stream_sync(stream);
 
     const int iters = 40;
     const uint64_t t0 = loom::pal::monotonic_ns();
     for (int it = 0; it < iters; ++it) {
-      loom_dev_nvfp4_moe_topk_bf16(stream, dx.ptr, ptrs_b.data(), E_b,
-                                   static_cast<const int32_t*>(dids_b.ptr),
-                                   static_cast<const float*>(dwts_b.ptr),
-                                   1, K_b, D, I, dout.ptr);
+      loom_dev_get_ext_qwen4()->nvfp4_moe_topk_bf16(stream, dx.ptr, ptrs_b.data(), E_b, static_cast<const int32_t*>(dids_b.ptr), static_cast<const float*>(dwts_b.ptr), 1, K_b, D, I, dout.ptr);
     }
     loom_cuda_stream_sync(stream);
     const double dt_s = static_cast<double>(loom::pal::monotonic_ns() - t0) / 1e9;
@@ -467,12 +458,12 @@ int main() {
           do6.alloc(static_cast<size_t>(6) * VN * 4);
           for (int bm : {1, 6}) {
             for (int w = 0; w < 2; ++w) {
-              loom_dev_nvfp4_linear_f32out(stream, da6.ptr, dw4.ptr, dsf.ptr, 0.5f, bm, VN, VK, static_cast<float*>(do6.ptr));
+              loom_dev_get_ext_qwen4()->nvfp4_linear_f32out(stream, da6.ptr, dw4.ptr, dsf.ptr, 0.5f, bm, VN, VK, static_cast<float*>(do6.ptr));
             }
             loom_cuda_stream_sync(stream);
             const uint64_t tn0 = loom::pal::monotonic_ns();
             for (int it = 0; it < 8; ++it) {
-              loom_dev_nvfp4_linear_f32out(stream, da6.ptr, dw4.ptr, dsf.ptr, 0.5f, bm, VN, VK, static_cast<float*>(do6.ptr));
+              loom_dev_get_ext_qwen4()->nvfp4_linear_f32out(stream, da6.ptr, dw4.ptr, dsf.ptr, 0.5f, bm, VN, VK, static_cast<float*>(do6.ptr));
             }
             loom_cuda_stream_sync(stream);
             const double dtn = static_cast<double>(loom::pal::monotonic_ns() - tn0) / 1e9;
@@ -491,12 +482,12 @@ int main() {
           dout_hc.alloc(static_cast<size_t>(8) * HD * 2);
           for (int bm : {1, 8}) {
             for (int w = 0; w < 3; ++w) {
-              loom_dev_hc_up_mix_bf16(stream, dhn.ptr, ddn.ptr, LR + HC, dupw.ptr, bm, HC, HD, LR, dout_hc.ptr);
+              loom_dev_get_ext_qwen4()->hc_up_mix_bf16(stream, dhn.ptr, ddn.ptr, LR + HC, dupw.ptr, bm, HC, HD, LR, dout_hc.ptr);
             }
             loom_cuda_stream_sync(stream);
             const uint64_t th0 = loom::pal::monotonic_ns();
             for (int it = 0; it < 80; ++it) {
-              loom_dev_hc_up_mix_bf16(stream, dhn.ptr, ddn.ptr, LR + HC, dupw.ptr, bm, HC, HD, LR, dout_hc.ptr);
+              loom_dev_get_ext_qwen4()->hc_up_mix_bf16(stream, dhn.ptr, ddn.ptr, LR + HC, dupw.ptr, bm, HC, HD, LR, dout_hc.ptr);
             }
             loom_cuda_stream_sync(stream);
             const double dth = static_cast<double>(loom::pal::monotonic_ns() - th0) / 1e9;
@@ -518,14 +509,12 @@ int main() {
           dout_g.alloc(static_cast<size_t>(8) * Hv * Dv * 2);
           for (int bt : {1, 8}) {
             for (int w = 0; w < 3; ++w) {
-              loom_dev_gated_delta_rule_bf16(stream, dqkv.ptr, da.ptr, db.ptr, dal.ptr, ddt.ptr,
-                                             static_cast<float*>(dS.ptr), bt, Hk, Hv, Dk, Dv, 1e-6f, dout_g.ptr);
+              loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gated_delta_rule_bf16, stream, LoomGatedDeltaRuleDesc{.mixed_qkv_bf16 = dqkv.ptr, .a_bf16 = da.ptr, .b_bf16 = db.ptr, .a_log_bf16 = dal.ptr, .dt_bias_bf16 = ddt.ptr, .state_f32 = static_cast<float*>(dS.ptr), .num_tokens_or_seqs = bt, .num_k_heads = Hk, .num_v_heads = Hv, .head_k_dim = Dk, .head_v_dim = Dv, .eps = 1e-6f, .out_bf16 = dout_g.ptr});
             }
             loom_cuda_stream_sync(stream);
             const uint64_t tg0 = loom::pal::monotonic_ns();
             for (int it = 0; it < 30; ++it) {
-              loom_dev_gated_delta_rule_bf16(stream, dqkv.ptr, da.ptr, db.ptr, dal.ptr, ddt.ptr,
-                                             static_cast<float*>(dS.ptr), bt, Hk, Hv, Dk, Dv, 1e-6f, dout_g.ptr);
+              loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gated_delta_rule_bf16, stream, LoomGatedDeltaRuleDesc{.mixed_qkv_bf16 = dqkv.ptr, .a_bf16 = da.ptr, .b_bf16 = db.ptr, .a_log_bf16 = dal.ptr, .dt_bias_bf16 = ddt.ptr, .state_f32 = static_cast<float*>(dS.ptr), .num_tokens_or_seqs = bt, .num_k_heads = Hk, .num_v_heads = Hv, .head_k_dim = Dk, .head_v_dim = Dv, .eps = 1e-6f, .out_bf16 = dout_g.ptr});
             }
             loom_cuda_stream_sync(stream);
             const double dtg = static_cast<double>(loom::pal::monotonic_ns() - tg0) / 1e9;
@@ -538,18 +527,12 @@ int main() {
         /* 2. NVFP4 MoE T=1 (warm clocks) & T=8 (realistic ~40 unique experts out of 64 slots) */
         {
           for (int w = 0; w < 3; ++w) {
-            loom_dev_nvfp4_moe_topk_bf16(stream, dx.ptr, ptrs_b.data(), E_b,
-                                         static_cast<const int32_t*>(dids_b.ptr),
-                                         static_cast<const float*>(dwts_b.ptr),
-                                         1, K_b, D, I, dout.ptr);
+            loom_dev_get_ext_qwen4()->nvfp4_moe_topk_bf16(stream, dx.ptr, ptrs_b.data(), E_b, static_cast<const int32_t*>(dids_b.ptr), static_cast<const float*>(dwts_b.ptr), 1, K_b, D, I, dout.ptr);
           }
           loom_cuda_stream_sync(stream);
           const uint64_t tm1 = loom::pal::monotonic_ns();
           for (int it = 0; it < 40; ++it) {
-            loom_dev_nvfp4_moe_topk_bf16(stream, dx.ptr, ptrs_b.data(), E_b,
-                                         static_cast<const int32_t*>(dids_b.ptr),
-                                         static_cast<const float*>(dwts_b.ptr),
-                                         1, K_b, D, I, dout.ptr);
+            loom_dev_get_ext_qwen4()->nvfp4_moe_topk_bf16(stream, dx.ptr, ptrs_b.data(), E_b, static_cast<const int32_t*>(dids_b.ptr), static_cast<const float*>(dwts_b.ptr), 1, K_b, D, I, dout.ptr);
           }
           loom_cuda_stream_sync(stream);
           const double dtm1 = static_cast<double>(loom::pal::monotonic_ns() - tm1) / 1e9;
@@ -573,18 +556,12 @@ int main() {
         dids8.upload(hids8, sizeof(hids8));
         dwts8.upload(hwts8, sizeof(hwts8));
         for (int w = 0; w < 3; ++w) {
-          loom_dev_nvfp4_moe_topk_bf16(stream, dx8.ptr, ptrs_b.data(), E_b,
-                                       static_cast<const int32_t*>(dids8.ptr),
-                                       static_cast<const float*>(dwts8.ptr),
-                                       T8, K_b, D, I, dout8.ptr);
+          loom_dev_get_ext_qwen4()->nvfp4_moe_topk_bf16(stream, dx8.ptr, ptrs_b.data(), E_b, static_cast<const int32_t*>(dids8.ptr), static_cast<const float*>(dwts8.ptr), T8, K_b, D, I, dout8.ptr);
         }
         loom_cuda_stream_sync(stream);
         const uint64_t tm0 = loom::pal::monotonic_ns();
         for (int it = 0; it < 20; ++it) {
-          loom_dev_nvfp4_moe_topk_bf16(stream, dx8.ptr, ptrs_b.data(), E_b,
-                                       static_cast<const int32_t*>(dids8.ptr),
-                                       static_cast<const float*>(dwts8.ptr),
-                                       T8, K_b, D, I, dout8.ptr);
+          loom_dev_get_ext_qwen4()->nvfp4_moe_topk_bf16(stream, dx8.ptr, ptrs_b.data(), E_b, static_cast<const int32_t*>(dids8.ptr), static_cast<const float*>(dwts8.ptr), T8, K_b, D, I, dout8.ptr);
         }
         loom_cuda_stream_sync(stream);
         const double dtm = static_cast<double>(loom::pal::monotonic_ns() - tm0) / 1e9;
@@ -603,10 +580,7 @@ int main() {
           const uint64_t tc0 = loom::pal::monotonic_ns();
           for (int it = 0; it < 20; ++it) {
             for (int g = 0; g < 5; ++g) {
-              loom_dev_nvfp4_moe_topk_bf16(stream, dx.ptr, ptrs_b.data(), E_b,
-                                           static_cast<const int32_t*>(dids_c[g].ptr),
-                                           static_cast<const float*>(dwts_b.ptr),
-                                           1, K_b, D, I, dout.ptr);
+              loom_dev_get_ext_qwen4()->nvfp4_moe_topk_bf16(stream, dx.ptr, ptrs_b.data(), E_b, static_cast<const int32_t*>(dids_c[g].ptr), static_cast<const float*>(dwts_b.ptr), 1, K_b, D, I, dout.ptr);
             }
           }
           loom_cuda_stream_sync(stream);
@@ -634,18 +608,12 @@ int main() {
           dtk.upload(htk.data(), htk.size() * sizeof(int32_t));
           for (int bt : {1, 8}) {
             for (int w = 0; w < 3; ++w) {
-              loom_dev_gqa_attn_fp8(stream, dq.ptr, dk.ptr, dks.ptr, dv.ptr, dvs.ptr,
-                                    static_cast<const int32_t*>(dp.ptr),
-                                    static_cast<const int32_t*>(dtk.ptr), TK,
-                                    bt, KV, Hq, Hkv, HD, 1.0f / 16.0f, do1.ptr);
+              loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_fp8, stream, LoomGqaAttnDesc{.q_bf16 = dq.ptr, .k_cache = dk.ptr, .k_sf_cache = dks.ptr, .v_cache = dv.ptr, .v_sf_cache = dvs.ptr, .q_positions_dev = static_cast<const int32_t*>(dp.ptr), .topk_indices_opt = static_cast<const int32_t*>(dtk.ptr), .topk_width = TK, .num_q_tokens = bt, .kv_len = KV, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .attn_scale = 1.0f / 16.0f, .out_bf16 = do1.ptr});
             }
             loom_cuda_stream_sync(stream);
             const uint64_t tg0 = loom::pal::monotonic_ns();
             for (int it = 0; it < 20; ++it) {
-              loom_dev_gqa_attn_fp8(stream, dq.ptr, dk.ptr, dks.ptr, dv.ptr, dvs.ptr,
-                                    static_cast<const int32_t*>(dp.ptr),
-                                    static_cast<const int32_t*>(dtk.ptr), TK,
-                                    bt, KV, Hq, Hkv, HD, 1.0f / 16.0f, do1.ptr);
+              loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_fp8, stream, LoomGqaAttnDesc{.q_bf16 = dq.ptr, .k_cache = dk.ptr, .k_sf_cache = dks.ptr, .v_cache = dv.ptr, .v_sf_cache = dvs.ptr, .q_positions_dev = static_cast<const int32_t*>(dp.ptr), .topk_indices_opt = static_cast<const int32_t*>(dtk.ptr), .topk_width = TK, .num_q_tokens = bt, .kv_len = KV, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .attn_scale = 1.0f / 16.0f, .out_bf16 = do1.ptr});
             }
             loom_cuda_stream_sync(stream);
             const double dtg = static_cast<double>(loom::pal::monotonic_ns() - tg0) / 1e9;
@@ -678,18 +646,12 @@ int main() {
           dip.upload(hpos, sizeof(hpos));
           for (int bt : {1, 8}) {
             for (int w = 0; w < 2; ++w) {
-              loom_dev_qsa_indexer_score_topk_global(
-                  stream, diq.ptr, dik.ptr, static_cast<const int32_t*>(dip.ptr),
-                  bt, NG, NG, IH, ID, R, BUD, static_cast<uint32_t*>(dikeys.ptr),
-                  static_cast<int32_t*>(ditk.ptr));
+              loom_dev_get_ext_qwen4()->qsa_indexer_score_topk_global(stream, diq.ptr, dik.ptr, static_cast<const int32_t*>(dip.ptr), bt, NG, NG, IH, ID, R, BUD, static_cast<uint32_t*>(dikeys.ptr), static_cast<int32_t*>(ditk.ptr));
             }
             loom_cuda_stream_sync(stream);
             const uint64_t ti0 = loom::pal::monotonic_ns();
             for (int it = 0; it < 10; ++it) {
-              loom_dev_qsa_indexer_score_topk_global(
-                  stream, diq.ptr, dik.ptr, static_cast<const int32_t*>(dip.ptr),
-                  bt, NG, NG, IH, ID, R, BUD, static_cast<uint32_t*>(dikeys.ptr),
-                  static_cast<int32_t*>(ditk.ptr));
+              loom_dev_get_ext_qwen4()->qsa_indexer_score_topk_global(stream, diq.ptr, dik.ptr, static_cast<const int32_t*>(dip.ptr), bt, NG, NG, IH, ID, R, BUD, static_cast<uint32_t*>(dikeys.ptr), static_cast<int32_t*>(ditk.ptr));
             }
             loom_cuda_stream_sync(stream);
             const double dti = static_cast<double>(loom::pal::monotonic_ns() - ti0) / 1e9;
@@ -718,9 +680,7 @@ int main() {
     dpos.upload(hpos, sizeof(hpos));
     dout.alloc(ho.size() * 2);
 
-    if (loom_dev_gqa_attn_bf16(stream, dq.ptr, dk.ptr, dv.ptr,
-                               static_cast<const int32_t*>(dpos.ptr), nullptr, 0,
-                               T, KV, Hq, Hkv, D, scale, dout.ptr) != 0 ||
+    if (loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_bf16, stream, LoomGqaAttnDesc{.q_bf16 = dq.ptr, .k_cache = dk.ptr, .v_cache = dv.ptr, .q_positions_dev = static_cast<const int32_t*>(dpos.ptr), .topk_indices_opt = nullptr, .topk_width = 0, .num_q_tokens = T, .kv_len = KV, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = D, .attn_scale = scale, .out_bf16 = dout.ptr}) != 0 ||
         loom_cuda_memcpy_d2h(stream, ho.data(), dout.ptr, ho.size() * 2) != 0 ||
         loom_cuda_stream_sync(stream) != 0) {
       std::fprintf(stderr, "FAIL: gqa_attn_bf16 dense exec\n");
@@ -770,7 +730,7 @@ int main() {
     dup.upload(hup.data(), hup.size() * 2);
     dout.alloc(ho.size() * 2);
 
-    if (loom_dev_hc_up_mix_bf16(stream, dhn.ptr, ddn.ptr, STRIDE, dup.ptr, T, HC, D, LR, dout.ptr) != 0 ||
+    if (loom_dev_get_ext_qwen4()->hc_up_mix_bf16(stream, dhn.ptr, ddn.ptr, STRIDE, dup.ptr, T, HC, D, LR, dout.ptr) != 0 ||
         loom_cuda_memcpy_d2h(stream, ho.data(), dout.ptr, ho.size() * 2) != 0 ||
         loom_cuda_stream_sync(stream) != 0) {
       std::fprintf(stderr, "FAIL: hc_up_mix_bf16 exec\n");
@@ -813,8 +773,7 @@ int main() {
     dsf.upload(hsf.data(), hsf.size());
     dout.alloc(ho.size() * sizeof(float));
 
-    if (loom_dev_nvfp4_linear_f32out(stream, da.ptr, dw.ptr, dsf.ptr, s2, M, N, K,
-                                     static_cast<float*>(dout.ptr)) != 0 ||
+    if (loom_dev_get_ext_qwen4()->nvfp4_linear_f32out(stream, da.ptr, dw.ptr, dsf.ptr, s2, M, N, K, static_cast<float*>(dout.ptr)) != 0 ||
         loom_cuda_memcpy_d2h(stream, ho.data(), dout.ptr, ho.size() * sizeof(float)) != 0 ||
         loom_cuda_stream_sync(stream) != 0) {
       std::fprintf(stderr, "FAIL: nvfp4_linear_f32out exec\n");
@@ -897,12 +856,12 @@ int main() {
 
       std::vector<uint16_t> ho1(N), ho6(6 * N), ho8(8 * N), ho33(33 * N);
       std::vector<float> hof1(N), hof8(8 * N);
-      if (loom_dev_fp8_g32_linear_bf16(stream, da.ptr, dw.ptr, dsf.ptr, 1, N, K, 0.0f, do1.ptr) != 0 ||
-          loom_dev_fp8_g32_linear_bf16(stream, da.ptr, dw.ptr, dsf.ptr, 6, N, K, 0.0f, do6.ptr) != 0 ||
-          loom_dev_fp8_g32_linear_bf16(stream, da.ptr, dw.ptr, dsf.ptr, 8, N, K, 0.0f, do8.ptr) != 0 ||
-          loom_dev_fp8_g32_linear_bf16(stream, da.ptr, dw.ptr, dsf.ptr, 33, N, K, 0.0f, do33.ptr) != 0 ||
-          loom_dev_fp8_g32_linear_f32out(stream, da.ptr, dw.ptr, dsf.ptr, 1, N, K, static_cast<float*>(dof1.ptr)) != 0 ||
-          loom_dev_fp8_g32_linear_f32out(stream, da.ptr, dw.ptr, dsf.ptr, 8, N, K, static_cast<float*>(dof8.ptr)) != 0 ||
+      if (loom_dev_get_ext_qwen4()->fp8_g32_linear_bf16(stream, da.ptr, dw.ptr, dsf.ptr, 1, N, K, 0.0f, do1.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->fp8_g32_linear_bf16(stream, da.ptr, dw.ptr, dsf.ptr, 6, N, K, 0.0f, do6.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->fp8_g32_linear_bf16(stream, da.ptr, dw.ptr, dsf.ptr, 8, N, K, 0.0f, do8.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->fp8_g32_linear_bf16(stream, da.ptr, dw.ptr, dsf.ptr, 33, N, K, 0.0f, do33.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->fp8_g32_linear_f32out(stream, da.ptr, dw.ptr, dsf.ptr, 1, N, K, static_cast<float*>(dof1.ptr)) != 0 ||
+          loom_dev_get_ext_qwen4()->fp8_g32_linear_f32out(stream, da.ptr, dw.ptr, dsf.ptr, 8, N, K, static_cast<float*>(dof8.ptr)) != 0 ||
           loom_cuda_memcpy_d2h(stream, ho1.data(), do1.ptr, ho1.size() * 2) != 0 ||
           loom_cuda_memcpy_d2h(stream, ho6.data(), do6.ptr, ho6.size() * 2) != 0 ||
           loom_cuda_memcpy_d2h(stream, ho8.data(), do8.ptr, ho8.size() * 2) != 0 ||
@@ -973,10 +932,10 @@ int main() {
       do8.alloc(8 * N * 2);
       do33.alloc(33 * N * 2);
       std::vector<uint16_t> ho1(N), ho6(6 * N), ho8(8 * N), ho33(33 * N);
-      if (loom_dev_nvfp4_linear_bf16(stream, da.ptr, dw.ptr, dsf.ptr, s2, 1, N, K, do1.ptr) != 0 ||
-          loom_dev_nvfp4_linear_bf16(stream, da.ptr, dw.ptr, dsf.ptr, s2, 6, N, K, do6.ptr) != 0 ||
-          loom_dev_nvfp4_linear_bf16(stream, da.ptr, dw.ptr, dsf.ptr, s2, 8, N, K, do8.ptr) != 0 ||
-          loom_dev_nvfp4_linear_bf16(stream, da.ptr, dw.ptr, dsf.ptr, s2, 33, N, K, do33.ptr) != 0 ||
+      if (loom_dev_get_ext_qwen4()->nvfp4_linear_bf16(stream, da.ptr, dw.ptr, dsf.ptr, s2, 1, N, K, do1.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->nvfp4_linear_bf16(stream, da.ptr, dw.ptr, dsf.ptr, s2, 6, N, K, do6.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->nvfp4_linear_bf16(stream, da.ptr, dw.ptr, dsf.ptr, s2, 8, N, K, do8.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->nvfp4_linear_bf16(stream, da.ptr, dw.ptr, dsf.ptr, s2, 33, N, K, do33.ptr) != 0 ||
           loom_cuda_memcpy_d2h(stream, ho1.data(), do1.ptr, ho1.size() * 2) != 0 ||
           loom_cuda_memcpy_d2h(stream, ho6.data(), do6.ptr, ho6.size() * 2) != 0 ||
           loom_cuda_memcpy_d2h(stream, ho8.data(), do8.ptr, ho8.size() * 2) != 0 ||
@@ -1020,12 +979,9 @@ int main() {
       dout6.alloc(ho6.size() * 2);
       dout.alloc(ho.size() * 2);
 
-      if (loom_dev_hc_up_mix_fp8_bf16(stream, dhn.ptr, ddn.ptr, STRIDE, dup.ptr, dsf.ptr,
-                                      1, HC, D, LR, dout1.ptr) != 0 ||
-          loom_dev_hc_up_mix_fp8_bf16(stream, dhn.ptr, ddn.ptr, STRIDE, dup.ptr, dsf.ptr,
-                                      6, HC, D, LR, dout6.ptr) != 0 ||
-          loom_dev_hc_up_mix_fp8_bf16(stream, dhn.ptr, ddn.ptr, STRIDE, dup.ptr, dsf.ptr,
-                                      T, HC, D, LR, dout.ptr) != 0 ||
+      if (loom_dev_get_ext_qwen4()->hc_up_mix_fp8_bf16(stream, dhn.ptr, ddn.ptr, STRIDE, dup.ptr, dsf.ptr, 1, HC, D, LR, dout1.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->hc_up_mix_fp8_bf16(stream, dhn.ptr, ddn.ptr, STRIDE, dup.ptr, dsf.ptr, 6, HC, D, LR, dout6.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->hc_up_mix_fp8_bf16(stream, dhn.ptr, ddn.ptr, STRIDE, dup.ptr, dsf.ptr, T, HC, D, LR, dout.ptr) != 0 ||
           loom_cuda_memcpy_d2h(stream, ho1.data(), dout1.ptr, ho1.size() * 2) != 0 ||
           loom_cuda_memcpy_d2h(stream, ho6.data(), dout6.ptr, ho6.size() * 2) != 0 ||
           loom_cuda_memcpy_d2h(stream, ho.data(), dout.ptr, ho.size() * 2) != 0 ||
@@ -1109,18 +1065,10 @@ int main() {
         eps[e].down_w = p + 2 * (gu_w + gu_s); eps[e].down_sf = p + 2 * (gu_w + gu_s) + dn_w; eps[e].down_scale2 = 0.02f;
       }
       std::vector<uint16_t> ho_t1(D), ho_full(T * D), ho_split(T * D);
-      if (loom_dev_nvfp4_moe_topk_bf16(stream, dx.ptr, eps.data(), E,
-                                       static_cast<const int32_t*>(dids.ptr), static_cast<const float*>(dwts.ptr),
-                                       1, K, D, I, dout_t1.ptr) != 0 ||
-          loom_dev_nvfp4_moe_topk_bf16(stream, dx.ptr, eps.data(), E,
-                                       static_cast<const int32_t*>(dids.ptr), static_cast<const float*>(dwts.ptr),
-                                       T, K, D, I, dout_full.ptr) != 0 ||
-          loom_dev_nvfp4_moe_topk_split_bf16(stream, dx.ptr, eps.data(), 8,
-                                             static_cast<const int32_t*>(dhit.ptr), static_cast<const float*>(dwts.ptr),
-                                             T, K, D, I, 1, dout_split.ptr) != 0 ||
-          loom_dev_nvfp4_moe_topk_split_bf16(stream, dx.ptr, eps.data() + 8, 4,
-                                             static_cast<const int32_t*>(dmiss.ptr), static_cast<const float*>(dwts.ptr),
-                                             T, K, D, I, 2, dout_split.ptr) != 0 ||
+      if (loom_dev_get_ext_qwen4()->nvfp4_moe_topk_bf16(stream, dx.ptr, eps.data(), E, static_cast<const int32_t*>(dids.ptr), static_cast<const float*>(dwts.ptr), 1, K, D, I, dout_t1.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->nvfp4_moe_topk_bf16(stream, dx.ptr, eps.data(), E, static_cast<const int32_t*>(dids.ptr), static_cast<const float*>(dwts.ptr), T, K, D, I, dout_full.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->nvfp4_moe_topk_split_bf16(stream, dx.ptr, eps.data(), 8, static_cast<const int32_t*>(dhit.ptr), static_cast<const float*>(dwts.ptr), T, K, D, I, 1, dout_split.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->nvfp4_moe_topk_split_bf16(stream, dx.ptr, eps.data() + 8, 4, static_cast<const int32_t*>(dmiss.ptr), static_cast<const float*>(dwts.ptr), T, K, D, I, 2, dout_split.ptr) != 0 ||
           loom_cuda_memcpy_d2h(stream, ho_t1.data(), dout_t1.ptr, ho_t1.size() * 2) != 0 ||
           loom_cuda_memcpy_d2h(stream, ho_full.data(), dout_full.ptr, ho_full.size() * 2) != 0 ||
           loom_cuda_memcpy_d2h(stream, ho_split.data(), dout_split.ptr, ho_split.size() * 2) != 0 ||
@@ -1161,9 +1109,7 @@ int main() {
     dlog.upload(hlog.data(), hlog.size() * sizeof(float));
     dids.alloc(hids.size() * sizeof(int32_t));
     dwts.alloc(hwts.size() * sizeof(float));
-    if (loom_dev_moe_router_softmax_topk(stream, static_cast<const float*>(dlog.ptr), T, E, K, true,
-                                         static_cast<int32_t*>(dids.ptr),
-                                         static_cast<float*>(dwts.ptr)) != 0 ||
+    if (loom_dev_get_ext_qwen4()->moe_router_softmax_topk(stream, static_cast<const float*>(dlog.ptr), T, E, K, true, static_cast<int32_t*>(dids.ptr), static_cast<float*>(dwts.ptr)) != 0 ||
         loom_cuda_memcpy_d2h(stream, hids.data(), dids.ptr, hids.size() * sizeof(int32_t)) != 0 ||
         loom_cuda_memcpy_d2h(stream, hwts.data(), dwts.ptr, hwts.size() * sizeof(float)) != 0 ||
         loom_cuda_stream_sync(stream) != 0) {
@@ -1206,8 +1152,7 @@ int main() {
     dk.upload(hk.data(), hk.size() * 2);
     dpos.upload(hpos, sizeof(hpos));
     dout.alloc(hout.size() * sizeof(int32_t));
-    if (loom_dev_qsa_indexer_score_topk(stream, dq.ptr, dk.ptr, static_cast<const int32_t*>(dpos.ptr),
-                                        T, NGRP, H, D, R, BUDGET, static_cast<int32_t*>(dout.ptr)) != 0 ||
+    if (loom_dev_get_ext_qwen4()->qsa_indexer_score_topk(stream, dq.ptr, dk.ptr, static_cast<const int32_t*>(dpos.ptr), T, NGRP, H, D, R, BUDGET, static_cast<int32_t*>(dout.ptr)) != 0 ||
         loom_cuda_memcpy_d2h(stream, hout.data(), dout.ptr, hout.size() * sizeof(int32_t)) != 0 ||
         loom_cuda_stream_sync(stream) != 0) {
       std::fprintf(stderr, "FAIL: qsa_indexer_score_topk exec\n");
@@ -1241,8 +1186,8 @@ int main() {
     ddelta.upload(hdelta.data(), hdelta.size() * 2);
     dbase.upload(hbase.data(), hbase.size() * 2);
     dout.alloc(ho.size() * 2);
-    if (loom_dev_dflash_grouped_conv_bf16(stream, dx.ptr, ddelta.ptr, dbase.ptr, T, D, BLK, TAPS, GRP, 1, dout.ptr) != 0 ||
-        loom_dev_clamp_bf16(stream, dout.ptr, static_cast<int64_t>(T) * D, -0.25f, 0.25f) != 0 ||
+    if (loom_dev_get_ext_qwen4()->dflash_grouped_conv_bf16(stream, dx.ptr, ddelta.ptr, dbase.ptr, T, D, BLK, TAPS, GRP, 1, dout.ptr) != 0 ||
+        loom_dev_get_ext_qwen4()->clamp_bf16(stream, dout.ptr, static_cast<int64_t>(T) * D, -0.25f, 0.25f) != 0 ||
         loom_cuda_memcpy_d2h(stream, ho.data(), dout.ptr, ho.size() * 2) != 0 ||
         loom_cuda_stream_sync(stream) != 0) {
       std::fprintf(stderr, "FAIL: dflash_grouped_conv/clamp exec\n");
@@ -1278,9 +1223,7 @@ int main() {
     dbv.upload(bv.data(), bv.size() * 2);
     dbpos.upload(bpos, sizeof(bpos));
     dbo.alloc(bo.size() * 2);
-    if (loom_dev_gqa_attn_dflash_bf16(stream, dbq.ptr, dbk.ptr, dbv.ptr,
-                                      static_cast<const int32_t*>(dbpos.ptr),
-                                      BT, KV, SWA, Hq, Hkv, HD, sc, dbo.ptr) != 0 ||
+    if (loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_dflash_bf16, stream, LoomGqaAttnDesc{.q_bf16 = dbq.ptr, .k_cache = dbk.ptr, .v_cache = dbv.ptr, .q_positions_dev = static_cast<const int32_t*>(dbpos.ptr), .num_q_tokens = BT, .kv_len = KV, .swa_window = SWA, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .attn_scale = sc, .out_bf16 = dbo.ptr}) != 0 ||
         loom_cuda_memcpy_d2h(stream, bo.data(), dbo.ptr, bo.size() * 2) != 0 ||
         loom_cuda_stream_sync(stream) != 0) {
       std::fprintf(stderr, "FAIL: gqa_attn_dflash exec\n");
@@ -1378,19 +1321,11 @@ int main() {
     do_fp8_6.alloc(6ULL * Hq * D * 2);
 
     std::vector<uint16_t> ho_bf16_17(17 * Hq * D), ho_fp8_17(17 * Hq * D), ho_fp8_1(Hq * D), ho_fp8_6(6 * Hq * D);
-    if (loom_dev_quantize_scatter_kv_fp8(stream, dk.ptr, dv.ptr, static_cast<const int32_t*>(dkv_pos.ptr),
-                                         KV, Hkv, D, dk_fp8.ptr, dk_sf.ptr, dv_fp8.ptr, dv_sf.ptr) != 0 ||
-        loom_dev_gqa_attn_bf16(stream, dq.ptr, dk.ptr, dv.ptr, static_cast<const int32_t*>(dq_pos.ptr),
-                               nullptr, 0, 17, KV, Hq, Hkv, D, scale, do_bf16_17.ptr) != 0 ||
-        loom_dev_gqa_attn_fp8(stream, dq.ptr, dk_fp8.ptr, dk_sf.ptr, dv_fp8.ptr, dv_sf.ptr,
-                              static_cast<const int32_t*>(dq_pos.ptr), nullptr, 0,
-                              17, KV, Hq, Hkv, D, scale, do_fp8_17.ptr) != 0 ||
-        loom_dev_gqa_attn_fp8(stream, dq.ptr, dk_fp8.ptr, dk_sf.ptr, dv_fp8.ptr, dv_sf.ptr,
-                              static_cast<const int32_t*>(dq_pos.ptr), nullptr, 0,
-                              1, KV, Hq, Hkv, D, scale, do_fp8_1.ptr) != 0 ||
-        loom_dev_gqa_attn_fp8(stream, dq.ptr, dk_fp8.ptr, dk_sf.ptr, dv_fp8.ptr, dv_sf.ptr,
-                              static_cast<const int32_t*>(dq_pos.ptr), nullptr, 0,
-                              6, KV, Hq, Hkv, D, scale, do_fp8_6.ptr) != 0 ||
+    if (loom_dev_get_ext_qwen4()->quantize_scatter_kv_fp8(stream, dk.ptr, dv.ptr, static_cast<const int32_t*>(dkv_pos.ptr), KV, Hkv, D, dk_fp8.ptr, dk_sf.ptr, dv_fp8.ptr, dv_sf.ptr) != 0 ||
+        loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_bf16, stream, LoomGqaAttnDesc{.q_bf16 = dq.ptr, .k_cache = dk.ptr, .v_cache = dv.ptr, .q_positions_dev = static_cast<const int32_t*>(dq_pos.ptr), .topk_indices_opt = nullptr, .topk_width = 0, .num_q_tokens = 17, .kv_len = KV, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = D, .attn_scale = scale, .out_bf16 = do_bf16_17.ptr}) != 0 ||
+        loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_fp8, stream, LoomGqaAttnDesc{.q_bf16 = dq.ptr, .k_cache = dk_fp8.ptr, .k_sf_cache = dk_sf.ptr, .v_cache = dv_fp8.ptr, .v_sf_cache = dv_sf.ptr, .q_positions_dev = static_cast<const int32_t*>(dq_pos.ptr), .topk_indices_opt = nullptr, .topk_width = 0, .num_q_tokens = 17, .kv_len = KV, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = D, .attn_scale = scale, .out_bf16 = do_fp8_17.ptr}) != 0 ||
+        loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_fp8, stream, LoomGqaAttnDesc{.q_bf16 = dq.ptr, .k_cache = dk_fp8.ptr, .k_sf_cache = dk_sf.ptr, .v_cache = dv_fp8.ptr, .v_sf_cache = dv_sf.ptr, .q_positions_dev = static_cast<const int32_t*>(dq_pos.ptr), .topk_indices_opt = nullptr, .topk_width = 0, .num_q_tokens = 1, .kv_len = KV, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = D, .attn_scale = scale, .out_bf16 = do_fp8_1.ptr}) != 0 ||
+        loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_fp8, stream, LoomGqaAttnDesc{.q_bf16 = dq.ptr, .k_cache = dk_fp8.ptr, .k_sf_cache = dk_sf.ptr, .v_cache = dv_fp8.ptr, .v_sf_cache = dv_sf.ptr, .q_positions_dev = static_cast<const int32_t*>(dq_pos.ptr), .topk_indices_opt = nullptr, .topk_width = 0, .num_q_tokens = 6, .kv_len = KV, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = D, .attn_scale = scale, .out_bf16 = do_fp8_6.ptr}) != 0 ||
         loom_cuda_memcpy_d2h(stream, ho_bf16_17.data(), do_bf16_17.ptr, ho_bf16_17.size() * 2) != 0 ||
         loom_cuda_memcpy_d2h(stream, ho_fp8_17.data(), do_fp8_17.ptr, ho_fp8_17.size() * 2) != 0 ||
         loom_cuda_memcpy_d2h(stream, ho_fp8_1.data(), do_fp8_1.ptr, ho_fp8_1.size() * 2) != 0 ||
@@ -1452,8 +1387,7 @@ int main() {
       draw.upload(hraw.data(), hraw.size() * 2);
       dkw.upload(hkw.data(), hkw.size() * 2);
       dgrp.alloc(hgrp.size() * 2);
-      if (loom_dev_qsa_compress_groups_bf16(stream, draw.ptr, dkw.ptr, 0, NG_C, R, DI, ROT,
-                                            10000000.0f, 0, 1e-6f, dgrp.ptr) != 0 ||
+      if (loom_dev_get_ext_qwen4()->qsa_compress_groups_bf16(stream, draw.ptr, dkw.ptr, 0, NG_C, R, DI, ROT, 10000000.0f, 0, 1e-6f, dgrp.ptr) != 0 ||
           loom_cuda_memcpy_d2h(stream, hgrp.data(), dgrp.ptr, hgrp.size() * 2) != 0 ||
           loom_cuda_stream_sync(stream) != 0) {
         std::fprintf(stderr, "FAIL: qsa_compress_groups exec\n");
@@ -1491,10 +1425,7 @@ int main() {
       dgrp2.alloc(hgrp.size() * 2);
       loom_cuda_memset(stream, dgrp2.ptr, 0, hgrp.size() * 2);
       std::vector<uint16_t> hgrp2(hgrp.size());
-      if (loom_dev_qsa_compress_tail_groups_bf16(stream, draw.ptr, dkw.ptr,
-                                                 static_cast<const int32_t*>(dpos.ptr),
-                                                 static_cast<int32_t>(hpos.size()), R, DI, ROT,
-                                                 10000000.0f, 0, 1e-6f, dgrp2.ptr) != 0 ||
+      if (loom_dev_get_ext_qwen4()->qsa_compress_tail_groups_bf16(stream, draw.ptr, dkw.ptr, static_cast<const int32_t*>(dpos.ptr), static_cast<int32_t>(hpos.size()), R, DI, ROT, 10000000.0f, 0, 1e-6f, dgrp2.ptr) != 0 ||
           loom_cuda_memcpy_d2h(stream, hgrp2.data(), dgrp2.ptr, hgrp2.size() * 2) != 0 ||
           loom_cuda_stream_sync(stream) != 0) {
         std::fprintf(stderr, "FAIL: qsa_compress_tail_groups exec\n");
@@ -1533,9 +1464,8 @@ int main() {
       dsf.upload(hsf.data(), hsf.size() * 2);
       do_tc.alloc(M * N * 2);
       do_m1.alloc(N * 2);
-      if (loom_dev_fp8_g32_linear_bf16(stream, da.ptr, dfp8.ptr, dsf.ptr, M, N, K, 0.0f, do_tc.ptr) != 0 ||
-          loom_dev_fp8_g32_linear_bf16(stream, static_cast<const uint8_t*>(da.ptr) + 16 * K * 2,
-                                       dfp8.ptr, dsf.ptr, 1, N, K, 0.0f, do_m1.ptr) != 0 ||
+      if (loom_dev_get_ext_qwen4()->fp8_g32_linear_bf16(stream, da.ptr, dfp8.ptr, dsf.ptr, M, N, K, 0.0f, do_tc.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->fp8_g32_linear_bf16(stream, static_cast<const uint8_t*>(da.ptr) + 16 * K * 2, dfp8.ptr, dsf.ptr, 1, N, K, 0.0f, do_m1.ptr) != 0 ||
           loom_cuda_memcpy_d2h(stream, ho_tc.data(), do_tc.ptr, ho_tc.size() * 2) != 0 ||
           loom_cuda_memcpy_d2h(stream, ho_m1.data(), do_m1.ptr, ho_m1.size() * 2) != 0 ||
           loom_cuda_stream_sync(stream) != 0) {
@@ -1570,15 +1500,10 @@ int main() {
       dob_tc.alloc(T * D * 2); dob_1.alloc(D * 2);
       dof_tc.alloc(T * D * 2); dof_1.alloc(D * 2);
       std::vector<uint16_t> hob_tc(T * D), hob_1(D), hof_tc(T * D), hof_1(D);
-      if (loom_dev_hc_up_mix_bf16(stream, dhn.ptr, ddn.ptr, STRIDE, dup.ptr, T, HC, D, LR, dob_tc.ptr) != 0 ||
-          loom_dev_hc_up_mix_bf16(stream, static_cast<const uint8_t*>(dhn.ptr) + 16 * HC * D * 2,
-                                  static_cast<const uint8_t*>(ddn.ptr) + 16 * STRIDE * 2, STRIDE,
-                                  dup.ptr, 1, HC, D, LR, dob_1.ptr) != 0 ||
-          loom_dev_hc_up_mix_fp8_bf16(stream, dhn.ptr, ddn.ptr, STRIDE, dup_fp8.ptr, dup_sf.ptr,
-                                       T, HC, D, LR, dof_tc.ptr) != 0 ||
-          loom_dev_hc_up_mix_fp8_bf16(stream, static_cast<const uint8_t*>(dhn.ptr) + 16 * HC * D * 2,
-                                       static_cast<const uint8_t*>(ddn.ptr) + 16 * STRIDE * 2, STRIDE,
-                                       dup_fp8.ptr, dup_sf.ptr, 1, HC, D, LR, dof_1.ptr) != 0 ||
+      if (loom_dev_get_ext_qwen4()->hc_up_mix_bf16(stream, dhn.ptr, ddn.ptr, STRIDE, dup.ptr, T, HC, D, LR, dob_tc.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->hc_up_mix_bf16(stream, static_cast<const uint8_t*>(dhn.ptr) + 16 * HC * D * 2, static_cast<const uint8_t*>(ddn.ptr) + 16 * STRIDE * 2, STRIDE, dup.ptr, 1, HC, D, LR, dob_1.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->hc_up_mix_fp8_bf16(stream, dhn.ptr, ddn.ptr, STRIDE, dup_fp8.ptr, dup_sf.ptr, T, HC, D, LR, dof_tc.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->hc_up_mix_fp8_bf16(stream, static_cast<const uint8_t*>(dhn.ptr) + 16 * HC * D * 2, static_cast<const uint8_t*>(ddn.ptr) + 16 * STRIDE * 2, STRIDE, dup_fp8.ptr, dup_sf.ptr, 1, HC, D, LR, dof_1.ptr) != 0 ||
           loom_cuda_memcpy_d2h(stream, hob_tc.data(), dob_tc.ptr, hob_tc.size() * 2) != 0 ||
           loom_cuda_memcpy_d2h(stream, hob_1.data(), dob_1.ptr, hob_1.size() * 2) != 0 ||
           loom_cuda_memcpy_d2h(stream, hof_tc.data(), dof_tc.ptr, hof_tc.size() * 2) != 0 ||
@@ -1629,13 +1554,8 @@ int main() {
         eps[e].down_w = p + 2 * (gu_w + gu_s); eps[e].down_sf = p + 2 * (gu_w + gu_s) + dn_w; eps[e].down_scale2 = 0.02f;
       }
       std::vector<uint16_t> ho_grp(T * D), ho_1(D);
-      if (loom_dev_nvfp4_moe_topk_bf16(stream, dx.ptr, eps.data(), E,
-                                       static_cast<const int32_t*>(dids.ptr), static_cast<const float*>(dwts.ptr),
-                                       T, K, D, I, dout_grp.ptr) != 0 ||
-          loom_dev_nvfp4_moe_topk_bf16(stream, static_cast<const uint8_t*>(dx.ptr) + 16 * D * 2, eps.data(), E,
-                                       static_cast<const int32_t*>(dids.ptr) + 16 * K,
-                                       static_cast<const float*>(dwts.ptr) + 16 * K,
-                                       1, K, D, I, dout_1.ptr) != 0 ||
+      if (loom_dev_get_ext_qwen4()->nvfp4_moe_topk_bf16(stream, dx.ptr, eps.data(), E, static_cast<const int32_t*>(dids.ptr), static_cast<const float*>(dwts.ptr), T, K, D, I, dout_grp.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->nvfp4_moe_topk_bf16(stream, static_cast<const uint8_t*>(dx.ptr) + 16 * D * 2, eps.data(), E, static_cast<const int32_t*>(dids.ptr) + 16 * K, static_cast<const float*>(dwts.ptr) + 16 * K, 1, K, D, I, dout_1.ptr) != 0 ||
           loom_cuda_memcpy_d2h(stream, ho_grp.data(), dout_grp.ptr, ho_grp.size() * 2) != 0 ||
           loom_cuda_memcpy_d2h(stream, ho_1.data(), dout_1.ptr, ho_1.size() * 2) != 0 ||
           loom_cuda_stream_sync(stream) != 0) {
@@ -1726,20 +1646,12 @@ int main() {
                   p + 2u * (gu_w + gu_s), p + 2u * (gu_w + gu_s) + dn_w};
       }
       std::vector<uint16_t> ho1(D), ho6(T6 * D), hosplit(T6 * D), ho17(T * D), ho1_last(D);
-      if (loom_dev_fp8_moe_topk_bf16(stream, dx.ptr, eps.data(), E, static_cast<const int32_t*>(dids.ptr),
-                                     static_cast<const float*>(dwts.ptr), 1, K, D, I, BM, BK, 0, do1.ptr) != 0 ||
-          loom_dev_fp8_moe_topk_bf16(stream, dx.ptr, eps.data(), E, static_cast<const int32_t*>(dids.ptr),
-                                     static_cast<const float*>(dwts.ptr), T6, K, D, I, BM, BK, 0, do6.ptr) != 0 ||
-          loom_dev_fp8_moe_topk_split_bf16(stream, dx.ptr, eps.data(), 10, static_cast<const int32_t*>(dhit.ptr),
-                                           static_cast<const float*>(dwts.ptr), T6, K, D, I, BM, BK, 0, 1, dosplit.ptr) != 0 ||
-          loom_dev_fp8_moe_topk_split_bf16(stream, dx.ptr, eps.data() + 10, 6, static_cast<const int32_t*>(dmiss.ptr),
-                                           static_cast<const float*>(dwts.ptr), T6, K, D, I, BM, BK, 0, 2, dosplit.ptr) != 0 ||
-          loom_dev_fp8_moe_topk_bf16(stream, dx.ptr, eps.data(), E, static_cast<const int32_t*>(dids.ptr),
-                                     static_cast<const float*>(dwts.ptr), T, K, D, I, BM, BK, 0, do17.ptr) != 0 ||
-          loom_dev_fp8_moe_topk_bf16(stream, static_cast<const uint8_t*>(dx.ptr) + 16 * D * 2, eps.data(), E,
-                                     static_cast<const int32_t*>(dids.ptr) + 16 * K,
-                                     static_cast<const float*>(dwts.ptr) + 16 * K,
-                                     1, K, D, I, BM, BK, 0, do1_last.ptr) != 0 ||
+      if (loom_dev_get_ext_qwen4()->fp8_moe_topk_bf16(stream, dx.ptr, eps.data(), E, static_cast<const int32_t*>(dids.ptr), static_cast<const float*>(dwts.ptr), 1, K, D, I, BM, BK, 0, do1.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->fp8_moe_topk_bf16(stream, dx.ptr, eps.data(), E, static_cast<const int32_t*>(dids.ptr), static_cast<const float*>(dwts.ptr), T6, K, D, I, BM, BK, 0, do6.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->fp8_moe_topk_split_bf16(stream, dx.ptr, eps.data(), 10, static_cast<const int32_t*>(dhit.ptr), static_cast<const float*>(dwts.ptr), T6, K, D, I, BM, BK, 0, 1, dosplit.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->fp8_moe_topk_split_bf16(stream, dx.ptr, eps.data() + 10, 6, static_cast<const int32_t*>(dmiss.ptr), static_cast<const float*>(dwts.ptr), T6, K, D, I, BM, BK, 0, 2, dosplit.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->fp8_moe_topk_bf16(stream, dx.ptr, eps.data(), E, static_cast<const int32_t*>(dids.ptr), static_cast<const float*>(dwts.ptr), T, K, D, I, BM, BK, 0, do17.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->fp8_moe_topk_bf16(stream, static_cast<const uint8_t*>(dx.ptr) + 16 * D * 2, eps.data(), E, static_cast<const int32_t*>(dids.ptr) + 16 * K, static_cast<const float*>(dwts.ptr) + 16 * K, 1, K, D, I, BM, BK, 0, do1_last.ptr) != 0 ||
           loom_cuda_memcpy_d2h(stream, ho1.data(), do1.ptr, ho1.size() * 2) != 0 ||
           loom_cuda_memcpy_d2h(stream, ho6.data(), do6.ptr, ho6.size() * 2) != 0 ||
           loom_cuda_memcpy_d2h(stream, hosplit.data(), dosplit.ptr, hosplit.size() * 2) != 0 ||
@@ -1864,14 +1776,10 @@ int main() {
                   p + 2u * (gu_w + gu_s), p + 2u * (gu_w + gu_s) + dn_w};
       }
       std::vector<uint16_t> ho1(D), ho6(T6 * D), hosplit(T6 * D);
-      if (loom_dev_fp8_moe_topk_bf16(stream, dx.ptr, eps.data(), E, static_cast<const int32_t*>(dids.ptr),
-                                     static_cast<const float*>(dwts.ptr), 1, K, D, I, BM, BK, 0, do1.ptr) != 0 ||
-          loom_dev_fp8_moe_topk_bf16(stream, dx.ptr, eps.data(), E, static_cast<const int32_t*>(dids.ptr),
-                                     static_cast<const float*>(dwts.ptr), T6, K, D, I, BM, BK, 0, do6.ptr) != 0 ||
-          loom_dev_fp8_moe_topk_split_bf16(stream, dx.ptr, eps.data(), 10, static_cast<const int32_t*>(dhit.ptr),
-                                           static_cast<const float*>(dwts.ptr), T6, K, D, I, BM, BK, 0, 1, dosplit.ptr) != 0 ||
-          loom_dev_fp8_moe_topk_split_bf16(stream, dx.ptr, eps.data() + 10, 6, static_cast<const int32_t*>(dmiss.ptr),
-                                           static_cast<const float*>(dwts.ptr), T6, K, D, I, BM, BK, 0, 2, dosplit.ptr) != 0 ||
+      if (loom_dev_get_ext_qwen4()->fp8_moe_topk_bf16(stream, dx.ptr, eps.data(), E, static_cast<const int32_t*>(dids.ptr), static_cast<const float*>(dwts.ptr), 1, K, D, I, BM, BK, 0, do1.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->fp8_moe_topk_bf16(stream, dx.ptr, eps.data(), E, static_cast<const int32_t*>(dids.ptr), static_cast<const float*>(dwts.ptr), T6, K, D, I, BM, BK, 0, do6.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->fp8_moe_topk_split_bf16(stream, dx.ptr, eps.data(), 10, static_cast<const int32_t*>(dhit.ptr), static_cast<const float*>(dwts.ptr), T6, K, D, I, BM, BK, 0, 1, dosplit.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->fp8_moe_topk_split_bf16(stream, dx.ptr, eps.data() + 10, 6, static_cast<const int32_t*>(dmiss.ptr), static_cast<const float*>(dwts.ptr), T6, K, D, I, BM, BK, 0, 2, dosplit.ptr) != 0 ||
           loom_cuda_memcpy_d2h(stream, ho1.data(), do1.ptr, ho1.size() * 2) != 0 ||
           loom_cuda_memcpy_d2h(stream, ho6.data(), do6.ptr, ho6.size() * 2) != 0 ||
           loom_cuda_memcpy_d2h(stream, hosplit.data(), dosplit.ptr, hosplit.size() * 2) != 0 ||
@@ -1990,20 +1898,12 @@ int main() {
                   p + 2u * (gu_w + gu_s), p + 2u * (gu_w + gu_s) + dn_w};
       }
       std::vector<uint16_t> ho1(D), ho6(T6 * D), hosplit(T6 * D), ho17(T * D), ho1_last(D);
-      if (loom_dev_fp8_moe_topk_bf16(stream, dx.ptr, eps.data(), E, static_cast<const int32_t*>(dids.ptr),
-                                     static_cast<const float*>(dwts.ptr), 1, K, D, I, 1, 32, 1, do1.ptr) != 0 ||
-          loom_dev_fp8_moe_topk_bf16(stream, dx.ptr, eps.data(), E, static_cast<const int32_t*>(dids.ptr),
-                                     static_cast<const float*>(dwts.ptr), T6, K, D, I, 1, 32, 1, do6.ptr) != 0 ||
-          loom_dev_fp8_moe_topk_split_bf16(stream, dx.ptr, eps.data(), 9, static_cast<const int32_t*>(dhit.ptr),
-                                           static_cast<const float*>(dwts.ptr), T6, K, D, I, 1, 32, 1, 1, dosplit.ptr) != 0 ||
-          loom_dev_fp8_moe_topk_split_bf16(stream, dx.ptr, eps.data() + 9, 7, static_cast<const int32_t*>(dmiss.ptr),
-                                           static_cast<const float*>(dwts.ptr), T6, K, D, I, 1, 32, 1, 2, dosplit.ptr) != 0 ||
-          loom_dev_fp8_moe_topk_bf16(stream, dx.ptr, eps.data(), E, static_cast<const int32_t*>(dids.ptr),
-                                     static_cast<const float*>(dwts.ptr), T, K, D, I, 1, 32, 1, do17.ptr) != 0 ||
-          loom_dev_fp8_moe_topk_bf16(stream, static_cast<const uint8_t*>(dx.ptr) + 16 * D * 2, eps.data(), E,
-                                     static_cast<const int32_t*>(dids.ptr) + 16 * K,
-                                     static_cast<const float*>(dwts.ptr) + 16 * K,
-                                     1, K, D, I, 1, 32, 1, do1_last.ptr) != 0 ||
+      if (loom_dev_get_ext_qwen4()->fp8_moe_topk_bf16(stream, dx.ptr, eps.data(), E, static_cast<const int32_t*>(dids.ptr), static_cast<const float*>(dwts.ptr), 1, K, D, I, 1, 32, 1, do1.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->fp8_moe_topk_bf16(stream, dx.ptr, eps.data(), E, static_cast<const int32_t*>(dids.ptr), static_cast<const float*>(dwts.ptr), T6, K, D, I, 1, 32, 1, do6.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->fp8_moe_topk_split_bf16(stream, dx.ptr, eps.data(), 9, static_cast<const int32_t*>(dhit.ptr), static_cast<const float*>(dwts.ptr), T6, K, D, I, 1, 32, 1, 1, dosplit.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->fp8_moe_topk_split_bf16(stream, dx.ptr, eps.data() + 9, 7, static_cast<const int32_t*>(dmiss.ptr), static_cast<const float*>(dwts.ptr), T6, K, D, I, 1, 32, 1, 2, dosplit.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->fp8_moe_topk_bf16(stream, dx.ptr, eps.data(), E, static_cast<const int32_t*>(dids.ptr), static_cast<const float*>(dwts.ptr), T, K, D, I, 1, 32, 1, do17.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->fp8_moe_topk_bf16(stream, static_cast<const uint8_t*>(dx.ptr) + 16 * D * 2, eps.data(), E, static_cast<const int32_t*>(dids.ptr) + 16 * K, static_cast<const float*>(dwts.ptr) + 16 * K, 1, K, D, I, 1, 32, 1, do1_last.ptr) != 0 ||
           loom_cuda_memcpy_d2h(stream, ho1.data(), do1.ptr, ho1.size() * 2) != 0 ||
           loom_cuda_memcpy_d2h(stream, ho6.data(), do6.ptr, ho6.size() * 2) != 0 ||
           loom_cuda_memcpy_d2h(stream, hosplit.data(), dosplit.ptr, hosplit.size() * 2) != 0 ||
@@ -2063,10 +1963,7 @@ int main() {
     dpos.upload(hpos, sizeof(hpos));
     dkeys.alloc(static_cast<size_t>(T) * NG * sizeof(uint32_t));
     dout.alloc(hout.size() * sizeof(int32_t));
-    if (loom_dev_qsa_indexer_score_topk_global(stream, dq.ptr, dk.ptr, static_cast<const int32_t*>(dpos.ptr),
-                                               T, NG, NG, H, D, R, BUDGET,
-                                               static_cast<uint32_t*>(dkeys.ptr),
-                                               static_cast<int32_t*>(dout.ptr)) != 0 ||
+    if (loom_dev_get_ext_qwen4()->qsa_indexer_score_topk_global(stream, dq.ptr, dk.ptr, static_cast<const int32_t*>(dpos.ptr), T, NG, NG, H, D, R, BUDGET, static_cast<uint32_t*>(dkeys.ptr), static_cast<int32_t*>(dout.ptr)) != 0 ||
         loom_cuda_memcpy_d2h(stream, hout.data(), dout.ptr, hout.size() * sizeof(int32_t)) != 0 ||
         loom_cuda_stream_sync(stream) != 0) {
       std::fprintf(stderr, "FAIL: qsa_indexer_score_topk_global exec\n");
@@ -2114,13 +2011,9 @@ int main() {
     d_rq.upload(rq.data(), rq.size() * 2);
     d_qpos.upload(qpos_ring, sizeof(qpos_ring));
     d_ro.alloc(ro.size() * 2);
-    if (loom_dev_scatter_rows_ring_bf16(stream, d_src_k.ptr, RKV_DIM, 0, d_ring_k.ptr, RKV_DIM,
-                                        static_cast<const int32_t*>(d_wpos.ptr), RCNT, RKV_DIM, RCAP) != 0 ||
-        loom_dev_scatter_rows_ring_bf16(stream, d_src_v.ptr, RKV_DIM, 0, d_ring_v.ptr, RKV_DIM,
-                                        static_cast<const int32_t*>(d_wpos.ptr), RCNT, RKV_DIM, RCAP) != 0 ||
-        loom_dev_gqa_attn_dflash_ring_bf16(stream, d_rq.ptr, d_ring_k.ptr, d_ring_v.ptr,
-                                           static_cast<const int32_t*>(d_qpos.ptr), RT, RSTART + RCNT, RCAP,
-                                           RSWA, RHq, RHkv, RHD, rsc, d_ro.ptr) != 0 ||
+    if (loom_dev_get_ext_qwen4()->scatter_rows_ring_bf16(stream, d_src_k.ptr, RKV_DIM, 0, d_ring_k.ptr, RKV_DIM, static_cast<const int32_t*>(d_wpos.ptr), RCNT, RKV_DIM, RCAP) != 0 ||
+        loom_dev_get_ext_qwen4()->scatter_rows_ring_bf16(stream, d_src_v.ptr, RKV_DIM, 0, d_ring_v.ptr, RKV_DIM, static_cast<const int32_t*>(d_wpos.ptr), RCNT, RKV_DIM, RCAP) != 0 ||
+        loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_dflash_ring_bf16, stream, LoomGqaAttnDesc{.q_bf16 = d_rq.ptr, .k_cache = d_ring_k.ptr, .v_cache = d_ring_v.ptr, .q_positions_dev = static_cast<const int32_t*>(d_qpos.ptr), .num_q_tokens = RT, .kv_len = RSTART + RCNT, .kv_ring_cap = RCAP, .swa_window = RSWA, .num_q_heads = RHq, .num_kv_heads = RHkv, .head_dim = RHD, .attn_scale = rsc, .out_bf16 = d_ro.ptr}) != 0 ||
         loom_cuda_memcpy_d2h(stream, ro.data(), d_ro.ptr, ro.size() * 2) != 0 ||
         loom_cuda_stream_sync(stream) != 0) {
       std::fprintf(stderr, "FAIL: dflash_ring exec\n");
@@ -2193,18 +2086,9 @@ int main() {
     DevBuf dkpos;
     dkpos.upload(kpos.data(), kpos.size() * sizeof(int32_t));
     std::vector<uint16_t> ho17(static_cast<size_t>(T) * Hq * HD), ho1(static_cast<size_t>(Hq) * HD);
-    if (loom_dev_quantize_scatter_kv_fp8(stream, dkb.ptr, dvb.ptr,
-                                         static_cast<const int32_t*>(dkpos.ptr), KV, Hkv, HD,
-                                         dk_fp8.ptr, dk_sf.ptr, dv_fp8.ptr, dv_sf.ptr) != 0 ||
-        loom_dev_gqa_attn_fp8(stream, dq.ptr, dk_fp8.ptr, dk_sf.ptr, dv_fp8.ptr, dv_sf.ptr,
-                              static_cast<const int32_t*>(dpos.ptr),
-                              static_cast<const int32_t*>(dtopk.ptr), TOPKW,
-                              T, KV, Hq, Hkv, HD, sc, do17.ptr) != 0 ||
-        loom_dev_gqa_attn_fp8(stream, static_cast<const uint8_t*>(dq.ptr) + 16 * Hq * HD * 2,
-                              dk_fp8.ptr, dk_sf.ptr, dv_fp8.ptr, dv_sf.ptr,
-                              static_cast<const int32_t*>(dpos.ptr) + 16,
-                              static_cast<const int32_t*>(dtopk.ptr) + 16 * TOPKW, TOPKW,
-                              1, KV, Hq, Hkv, HD, sc, do1.ptr) != 0 ||
+    if (loom_dev_get_ext_qwen4()->quantize_scatter_kv_fp8(stream, dkb.ptr, dvb.ptr, static_cast<const int32_t*>(dkpos.ptr), KV, Hkv, HD, dk_fp8.ptr, dk_sf.ptr, dv_fp8.ptr, dv_sf.ptr) != 0 ||
+        loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_fp8, stream, LoomGqaAttnDesc{.q_bf16 = dq.ptr, .k_cache = dk_fp8.ptr, .k_sf_cache = dk_sf.ptr, .v_cache = dv_fp8.ptr, .v_sf_cache = dv_sf.ptr, .q_positions_dev = static_cast<const int32_t*>(dpos.ptr), .topk_indices_opt = static_cast<const int32_t*>(dtopk.ptr), .topk_width = TOPKW, .num_q_tokens = T, .kv_len = KV, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .attn_scale = sc, .out_bf16 = do17.ptr}) != 0 ||
+        loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_fp8, stream, LoomGqaAttnDesc{.q_bf16 = static_cast<const uint8_t*>(dq.ptr) + 16 * Hq * HD * 2, .k_cache = dk_fp8.ptr, .k_sf_cache = dk_sf.ptr, .v_cache = dv_fp8.ptr, .v_sf_cache = dv_sf.ptr, .q_positions_dev = static_cast<const int32_t*>(dpos.ptr) + 16, .topk_indices_opt = static_cast<const int32_t*>(dtopk.ptr) + 16 * TOPKW, .topk_width = TOPKW, .num_q_tokens = 1, .kv_len = KV, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .attn_scale = sc, .out_bf16 = do1.ptr}) != 0 ||
         loom_cuda_memcpy_d2h(stream, ho17.data(), do17.ptr, ho17.size() * 2) != 0 ||
         loom_cuda_memcpy_d2h(stream, ho1.data(), do1.ptr, ho1.size() * 2) != 0 ||
         loom_cuda_stream_sync(stream) != 0) {
@@ -2295,31 +2179,12 @@ int main() {
       dd_st0_in.upload(h_dpool.data() + delta_slot, delta_slot * 4); dd_st0_out.alloc(delta_slot * 4);
       dd_st1_in.upload(h_dpool.data() + 3 * delta_slot, delta_slot * 4); dd_st1_out.alloc(delta_slot * 4);
 
-      if (loom_dev_causal_conv1d_batched_bf16(stream, dx.ptr, dw.ptr, dcpool.ptr,
-                                              static_cast<const int32_t*>(din.ptr),
-                                              static_cast<const int32_t*>(dout_s.ptr),
-                                              static_cast<const int32_t*>(dcu.ptr),
-                                              B, CD, 4, 1, 1, dc_bat.ptr) != 0 ||
-          loom_dev_causal_conv1d_bf16(stream, dx.ptr, dw.ptr, d_st0.ptr, T0, CD, 4, 1, 1, dc_ref0.ptr) != 0 ||
-          loom_dev_causal_conv1d_bf16(stream, static_cast<const uint8_t*>(dx.ptr) + T0 * CD * 2, dw.ptr, d_st1.ptr,
-                                      T1, CD, 4, 1, 1, dc_ref1.ptr) != 0 ||
-          loom_dev_gated_delta_rule_batched_bf16(stream, dc_bat.ptr, da.ptr, db.ptr, dalog.ptr, ddt.ptr,
-                                                 static_cast<float*>(ddpool.ptr),
-                                                 static_cast<const int32_t*>(din.ptr),
-                                                 static_cast<const int32_t*>(dout_s.ptr),
-                                                 static_cast<const int32_t*>(dcu.ptr),
-                                                 B, Hk, Hv, Dk, Dv, 1e-6f, dg_bat.ptr) != 0 ||
-          loom_dev_gated_delta_rule_out_bf16(stream, dc_ref0.ptr, da.ptr, db.ptr, dalog.ptr, ddt.ptr,
-                                             static_cast<const float*>(dd_st0_in.ptr),
-                                             static_cast<float*>(dd_st0_out.ptr),
-                                             T0, Hk, Hv, Dk, Dv, 1e-6f, dg_ref0.ptr) != 0 ||
-          loom_dev_gated_delta_rule_out_bf16(stream, dc_ref1.ptr,
-                                             static_cast<const uint8_t*>(da.ptr) + T0 * Hv * 2,
-                                             static_cast<const uint8_t*>(db.ptr) + T0 * Hv * 2,
-                                             dalog.ptr, ddt.ptr,
-                                             static_cast<const float*>(dd_st1_in.ptr),
-                                             static_cast<float*>(dd_st1_out.ptr),
-                                             T1, Hk, Hv, Dk, Dv, 1e-6f, dg_ref1.ptr) != 0) {
+      if (loom_dev_get_ext_qwen4()->causal_conv1d_batched_bf16(stream, dx.ptr, dw.ptr, dcpool.ptr, static_cast<const int32_t*>(din.ptr), static_cast<const int32_t*>(dout_s.ptr), static_cast<const int32_t*>(dcu.ptr), B, CD, 4, 1, 1, dc_bat.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->causal_conv1d_bf16(stream, dx.ptr, dw.ptr, d_st0.ptr, T0, CD, 4, 1, 1, dc_ref0.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->causal_conv1d_bf16(stream, static_cast<const uint8_t*>(dx.ptr) + T0 * CD * 2, dw.ptr, d_st1.ptr, T1, CD, 4, 1, 1, dc_ref1.ptr) != 0 ||
+          loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gated_delta_rule_batched_bf16, stream, LoomGatedDeltaRuleDesc{.mixed_qkv_bf16 = dc_bat.ptr, .a_bf16 = da.ptr, .b_bf16 = db.ptr, .a_log_bf16 = dalog.ptr, .dt_bias_bf16 = ddt.ptr, .state_f32 = static_cast<float*>(ddpool.ptr), .state_in_slots = static_cast<const int32_t*>(din.ptr), .state_out_slots = static_cast<const int32_t*>(dout_s.ptr), .cu_tokens = static_cast<const int32_t*>(dcu.ptr), .num_tokens_or_seqs = B, .num_k_heads = Hk, .num_v_heads = Hv, .head_k_dim = Dk, .head_v_dim = Dv, .eps = 1e-6f, .out_bf16 = dg_bat.ptr}) != 0 ||
+          loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gated_delta_rule_out_bf16, stream, LoomGatedDeltaRuleDesc{.mixed_qkv_bf16 = dc_ref0.ptr, .a_bf16 = da.ptr, .b_bf16 = db.ptr, .a_log_bf16 = dalog.ptr, .dt_bias_bf16 = ddt.ptr, .state_in_f32 = static_cast<const float*>(dd_st0_in.ptr), .state_f32 = static_cast<float*>(dd_st0_out.ptr), .num_tokens_or_seqs = T0, .num_k_heads = Hk, .num_v_heads = Hv, .head_k_dim = Dk, .head_v_dim = Dv, .eps = 1e-6f, .out_bf16 = dg_ref0.ptr}) != 0 ||
+          loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gated_delta_rule_out_bf16, stream, LoomGatedDeltaRuleDesc{.mixed_qkv_bf16 = dc_ref1.ptr, .a_bf16 = static_cast<const uint8_t*>(da.ptr) + T0 * Hv * 2, .b_bf16 = static_cast<const uint8_t*>(db.ptr) + T0 * Hv * 2, .a_log_bf16 = dalog.ptr, .dt_bias_bf16 = ddt.ptr, .state_in_f32 = static_cast<const float*>(dd_st1_in.ptr), .state_f32 = static_cast<float*>(dd_st1_out.ptr), .num_tokens_or_seqs = T1, .num_k_heads = Hk, .num_v_heads = Hv, .head_k_dim = Dk, .head_v_dim = Dv, .eps = 1e-6f, .out_bf16 = dg_ref1.ptr}) != 0) {
         std::fprintf(stderr, "FAIL: batched conv1d/gdn exec\n");
         return 1;
       }
@@ -2426,30 +2291,14 @@ int main() {
       d_tk_p.alloc(BT * OUT_W * 4); d_tk_l.alloc(OUT_W * 4);
       d_o_p.alloc(BT * Hq * HD * 2); d_o_l.alloc(Hq * HD * 2);
 
-      if (loom_dev_quantize_scatter_kv_fp8(stream, d_k0.ptr, d_v0.ptr, static_cast<const int32_t*>(d_slots0.ptr),
-                                           N_SEQ0, Hkv, HD, d_kfp8_p.ptr, d_ksf_p.ptr, d_vfp8_p.ptr, d_vsf_p.ptr) != 0 ||
+      if (loom_dev_get_ext_qwen4()->quantize_scatter_kv_fp8(stream, d_k0.ptr, d_v0.ptr, static_cast<const int32_t*>(d_slots0.ptr), N_SEQ0, Hkv, HD, d_kfp8_p.ptr, d_ksf_p.ptr, d_vfp8_p.ptr, d_vsf_p.ptr) != 0 ||
           loom_dev_scatter_rows_bf16(stream, d_raw0.ptr, IDX_D, 0, d_raw_p.ptr, IDX_D,
                                      static_cast<const int32_t*>(d_slots0.ptr), N_SEQ0, IDX_D) != 0 ||
-          loom_dev_quantize_scatter_kv_fp8(stream, d_k0.ptr, d_v0.ptr, static_cast<const int32_t*>(d_lpos0.ptr),
-                                           N_SEQ0, Hkv, HD, d_kfp8_l.ptr, d_ksf_l.ptr, d_vfp8_l.ptr, d_vsf_l.ptr) != 0 ||
-          loom_dev_qsa_compress_groups_paged_bf16(stream, d_raw_p.ptr, d_kw.ptr,
-                                                  static_cast<const int32_t*>(d_pt.ptr),
-                                                  static_cast<const int32_t*>(d_rslots.ptr),
-                                                  nullptr, nullptr, 0, N_SEQ0 / R, MAX_P, PS, R,
-                                                  IDX_D, 64, 10000000.0f, 0, 1e-6f, d_grp_p.ptr) != 0 ||
-          loom_dev_qsa_compress_groups_bf16(stream, d_raw0.ptr, d_kw.ptr, 0, N_SEQ0 / R, R,
-                                            IDX_D, 64, 10000000.0f, 0, 1e-6f, d_grp_l.ptr) != 0 ||
-          loom_dev_qsa_indexer_score_topk_paged(stream, d_qi.ptr, d_grp_p.ptr,
-                                                static_cast<const int32_t*>(d_pt.ptr),
-                                                static_cast<const int32_t*>(d_rslots.ptr),
-                                                static_cast<const int32_t*>(d_t2s.ptr),
-                                                static_cast<const int32_t*>(d_qpos.ptr),
-                                                MAX_P, PS, BT, 0, IDX_H, IDX_D, R, BUDGET, nullptr,
-                                                static_cast<int32_t*>(d_tk_p.ptr)) != 0 ||
-          loom_dev_qsa_indexer_score_topk(stream, d_qi.ptr, d_grp_l.ptr,
-                                          static_cast<const int32_t*>(d_qpos.ptr),
-                                          1, N_SEQ0 / R, IDX_H, IDX_D, R, BUDGET,
-                                          static_cast<int32_t*>(d_tk_l.ptr)) != 0) {
+          loom_dev_get_ext_qwen4()->quantize_scatter_kv_fp8(stream, d_k0.ptr, d_v0.ptr, static_cast<const int32_t*>(d_lpos0.ptr), N_SEQ0, Hkv, HD, d_kfp8_l.ptr, d_ksf_l.ptr, d_vfp8_l.ptr, d_vsf_l.ptr) != 0 ||
+          loom::runtime::call_desc(loom_dev_get_ext_qwen4()->qsa_compress_groups_paged_bf16, stream, LoomQsaCompressPagedDesc{.idx_k_raw_pool = d_raw_p.ptr, .k_norm_w_bf16 = d_kw.ptr, .req_page_table = static_cast<const int32_t*>(d_pt.ptr), .req_slots = static_cast<const int32_t*>(d_rslots.ptr), .token_to_seq = nullptr, .positions_dev = nullptr, .g0 = 0, .num_groups_or_tokens = N_SEQ0 / R, .max_pages_per_seq = MAX_P, .page_size = PS, .compress_ratio = R, .head_dim = IDX_D, .rotary_dim = 64, .rope_theta = 10000000.0f, .rope_pos_offset = 0, .eps = 1e-6f, .idx_k_grp_pool = d_grp_p.ptr}) != 0 ||
+          loom_dev_get_ext_qwen4()->qsa_compress_groups_bf16(stream, d_raw0.ptr, d_kw.ptr, 0, N_SEQ0 / R, R, IDX_D, 64, 10000000.0f, 0, 1e-6f, d_grp_l.ptr) != 0 ||
+          loom::runtime::call_desc(loom_dev_get_ext_qwen4()->qsa_indexer_score_topk_paged, stream, LoomQsaIndexerPagedDesc{.q_idx_bf16 = d_qi.ptr, .k_grp_pool_bf16 = d_grp_p.ptr, .req_page_table = static_cast<const int32_t*>(d_pt.ptr), .req_slots = static_cast<const int32_t*>(d_rslots.ptr), .token_to_seq = static_cast<const int32_t*>(d_t2s.ptr), .q_positions_dev = static_cast<const int32_t*>(d_qpos.ptr), .max_pages_per_seq = MAX_P, .page_size = PS, .num_q_tokens = BT, .max_groups_cap = 0, .index_n_heads = IDX_H, .index_head_dim = IDX_D, .compress_ratio = R, .token_budget = BUDGET, .keys_scratch_dev = nullptr, .out_topk_indices = static_cast<int32_t*>(d_tk_p.ptr)}) != 0 ||
+          loom_dev_get_ext_qwen4()->qsa_indexer_score_topk(stream, d_qi.ptr, d_grp_l.ptr, static_cast<const int32_t*>(d_qpos.ptr), 1, N_SEQ0 / R, IDX_H, IDX_D, R, BUDGET, static_cast<int32_t*>(d_tk_l.ptr)) != 0) {
         std::fprintf(stderr, "FAIL: paged qsa/indexer exec\n");
         return 1;
       }
@@ -2486,24 +2335,9 @@ int main() {
         std::copy(hq.begin(), hq.end(), hq9.begin());
         d_q.upload(hq.data(), hq.size() * 2);
         d_q9.upload(hq9.data(), hq9.size() * 2);
-        if (loom_dev_gqa_attn_paged_fp8(stream, d_q.ptr, d_kfp8_p.ptr, d_ksf_p.ptr, d_vfp8_p.ptr, d_vsf_p.ptr,
-                                        static_cast<const int32_t*>(d_pt.ptr),
-                                        static_cast<const int32_t*>(d_rslots.ptr),
-                                        static_cast<const int32_t*>(d_t2s.ptr),
-                                        static_cast<const int32_t*>(d_qpos.ptr),
-                                        static_cast<const int32_t*>(d_tk_p.ptr), OUT_W, BUDGET,
-                                        MAX_P, PS, BT, Hq, Hkv, HD, sc, d_o_p.ptr) != 0 ||
-            loom_dev_gqa_attn_paged_fp8(stream, d_q9.ptr, d_kfp8_p.ptr, d_ksf_p.ptr, d_vfp8_p.ptr, d_vsf_p.ptr,
-                                        static_cast<const int32_t*>(d_pt.ptr),
-                                        static_cast<const int32_t*>(d_rslots.ptr),
-                                        static_cast<const int32_t*>(d_t2s9.ptr),
-                                        static_cast<const int32_t*>(d_qpos9.ptr),
-                                        static_cast<const int32_t*>(d_tk_p9.ptr), OUT_W, BUDGET,
-                                        MAX_P, PS, BT9, Hq, Hkv, HD, sc, d_o_p9.ptr) != 0 ||
-            loom_dev_gqa_attn_fp8(stream, d_q.ptr, d_kfp8_l.ptr, d_ksf_l.ptr, d_vfp8_l.ptr, d_vsf_l.ptr,
-                                  static_cast<const int32_t*>(d_qpos.ptr),
-                                  static_cast<const int32_t*>(d_tk_l.ptr), OUT_W,
-                                  1, N_SEQ0, Hq, Hkv, HD, sc, d_o_l.ptr) != 0) {
+        if (loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_paged_fp8, stream, LoomGqaPagedDesc{.q_bf16 = d_q.ptr, .k_pool = d_kfp8_p.ptr, .k_sf_pool = d_ksf_p.ptr, .v_pool = d_vfp8_p.ptr, .v_sf_pool = d_vsf_p.ptr, .req_page_table = static_cast<const int32_t*>(d_pt.ptr), .req_slots = static_cast<const int32_t*>(d_rslots.ptr), .token_to_seq = static_cast<const int32_t*>(d_t2s.ptr), .q_positions_dev = static_cast<const int32_t*>(d_qpos.ptr), .topk_indices_opt = static_cast<const int32_t*>(d_tk_p.ptr), .topk_width = OUT_W, .sparse_budget = BUDGET, .max_pages_per_seq = MAX_P, .page_size = PS, .num_q_tokens = BT, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .attn_scale = sc, .out_bf16 = d_o_p.ptr}) != 0 ||
+            loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_paged_fp8, stream, LoomGqaPagedDesc{.q_bf16 = d_q9.ptr, .k_pool = d_kfp8_p.ptr, .k_sf_pool = d_ksf_p.ptr, .v_pool = d_vfp8_p.ptr, .v_sf_pool = d_vsf_p.ptr, .req_page_table = static_cast<const int32_t*>(d_pt.ptr), .req_slots = static_cast<const int32_t*>(d_rslots.ptr), .token_to_seq = static_cast<const int32_t*>(d_t2s9.ptr), .q_positions_dev = static_cast<const int32_t*>(d_qpos9.ptr), .topk_indices_opt = static_cast<const int32_t*>(d_tk_p9.ptr), .topk_width = OUT_W, .sparse_budget = BUDGET, .max_pages_per_seq = MAX_P, .page_size = PS, .num_q_tokens = BT9, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .attn_scale = sc, .out_bf16 = d_o_p9.ptr}) != 0 ||
+            loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_fp8, stream, LoomGqaAttnDesc{.q_bf16 = d_q.ptr, .k_cache = d_kfp8_l.ptr, .k_sf_cache = d_ksf_l.ptr, .v_cache = d_vfp8_l.ptr, .v_sf_cache = d_vsf_l.ptr, .q_positions_dev = static_cast<const int32_t*>(d_qpos.ptr), .topk_indices_opt = static_cast<const int32_t*>(d_tk_l.ptr), .topk_width = OUT_W, .num_q_tokens = 1, .kv_len = N_SEQ0, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .attn_scale = sc, .out_bf16 = d_o_l.ptr}) != 0) {
           std::fprintf(stderr, "FAIL: paged qsa/attn exec (phase=%d)\n", phase);
           return 1;
         }
@@ -2583,10 +2417,8 @@ int main() {
         d_kbf_p.alloc(NUM_PAGES * PS * KV_DIM * 2);
         d_vbf_p.alloc(NUM_PAGES * PS * KV_DIM * 2);
 
-        if (loom_dev_quantize_scatter_kv_fp8(stream, d_k1.ptr, d_v1.ptr, static_cast<const int32_t*>(d_slots1.ptr),
-                                             N_SEQ1, Hkv, HD, d_kfp8_p.ptr, d_ksf_p.ptr, d_vfp8_p.ptr, d_vsf_p.ptr) != 0 ||
-            loom_dev_quantize_scatter_kv_fp8(stream, d_k1.ptr, d_v1.ptr, static_cast<const int32_t*>(d_lpos1.ptr),
-                                             N_SEQ1, Hkv, HD, d_kfp8_l1.ptr, d_ksf_l1.ptr, d_vfp8_l1.ptr, d_vsf_l1.ptr) != 0 ||
+        if (loom_dev_get_ext_qwen4()->quantize_scatter_kv_fp8(stream, d_k1.ptr, d_v1.ptr, static_cast<const int32_t*>(d_slots1.ptr), N_SEQ1, Hkv, HD, d_kfp8_p.ptr, d_ksf_p.ptr, d_vfp8_p.ptr, d_vsf_p.ptr) != 0 ||
+            loom_dev_get_ext_qwen4()->quantize_scatter_kv_fp8(stream, d_k1.ptr, d_v1.ptr, static_cast<const int32_t*>(d_lpos1.ptr), N_SEQ1, Hkv, HD, d_kfp8_l1.ptr, d_ksf_l1.ptr, d_vfp8_l1.ptr, d_vsf_l1.ptr) != 0 ||
             loom_dev_scatter_rows_bf16(stream, d_k0.ptr, KV_DIM, 0, d_kbf_p.ptr, KV_DIM,
                                        static_cast<const int32_t*>(d_slots0.ptr), N_SEQ0, KV_DIM) != 0 ||
             loom_dev_scatter_rows_bf16(stream, d_v0.ptr, KV_DIM, 0, d_vbf_p.ptr, KV_DIM,
@@ -2631,20 +2463,8 @@ int main() {
         d_o17_bf16.upload(sentinel17.data(), sentinel17.size() * 2);
         d_o_ref.alloc(Hq * HD * 2);
 
-        if (loom_dev_gqa_attn_paged_fp8(stream, d_q17.ptr, d_kfp8_p.ptr, d_ksf_p.ptr, d_vfp8_p.ptr, d_vsf_p.ptr,
-                                        static_cast<const int32_t*>(d_pt.ptr),
-                                        static_cast<const int32_t*>(d_rslots.ptr),
-                                        static_cast<const int32_t*>(d_t2s17.ptr),
-                                        static_cast<const int32_t*>(d_qpos17.ptr),
-                                        static_cast<const int32_t*>(d_tk_p17.ptr), OUT_W, BUDGET,
-                                        MAX_P, PS, BT_C, Hq, Hkv, HD, sc, d_o17_fp8.ptr) != 0 ||
-            loom_dev_gqa_attn_paged_bf16(stream, d_q17.ptr, d_kbf_p.ptr, d_vbf_p.ptr,
-                                         static_cast<const int32_t*>(d_pt.ptr),
-                                         static_cast<const int32_t*>(d_rslots.ptr),
-                                         static_cast<const int32_t*>(d_t2s17.ptr),
-                                         static_cast<const int32_t*>(d_qpos17.ptr),
-                                         static_cast<const int32_t*>(d_tk_p17.ptr), OUT_W, BUDGET,
-                                         MAX_P, PS, BT_C, Hq, Hkv, HD, sc, d_o17_bf16.ptr) != 0) {
+        if (loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_paged_fp8, stream, LoomGqaPagedDesc{.q_bf16 = d_q17.ptr, .k_pool = d_kfp8_p.ptr, .k_sf_pool = d_ksf_p.ptr, .v_pool = d_vfp8_p.ptr, .v_sf_pool = d_vsf_p.ptr, .req_page_table = static_cast<const int32_t*>(d_pt.ptr), .req_slots = static_cast<const int32_t*>(d_rslots.ptr), .token_to_seq = static_cast<const int32_t*>(d_t2s17.ptr), .q_positions_dev = static_cast<const int32_t*>(d_qpos17.ptr), .topk_indices_opt = static_cast<const int32_t*>(d_tk_p17.ptr), .topk_width = OUT_W, .sparse_budget = BUDGET, .max_pages_per_seq = MAX_P, .page_size = PS, .num_q_tokens = BT_C, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .attn_scale = sc, .out_bf16 = d_o17_fp8.ptr}) != 0 ||
+            loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_paged_bf16, stream, LoomGqaPagedDesc{.q_bf16 = d_q17.ptr, .k_pool = d_kbf_p.ptr, .v_pool = d_vbf_p.ptr, .req_page_table = static_cast<const int32_t*>(d_pt.ptr), .req_slots = static_cast<const int32_t*>(d_rslots.ptr), .token_to_seq = static_cast<const int32_t*>(d_t2s17.ptr), .q_positions_dev = static_cast<const int32_t*>(d_qpos17.ptr), .topk_indices_opt = static_cast<const int32_t*>(d_tk_p17.ptr), .topk_width = OUT_W, .sparse_budget = BUDGET, .max_pages_per_seq = MAX_P, .page_size = PS, .num_q_tokens = BT_C, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .attn_scale = sc, .out_bf16 = d_o17_bf16.ptr}) != 0) {
           std::fprintf(stderr, "FAIL: paged 18c exec\n");
           return 1;
         }
@@ -2664,15 +2484,7 @@ int main() {
           d_pos_row.upload(&pos_val, sizeof(pos_val));
 
           /* Per-row (T=1) linear decode FP8 reference */
-          if (loom_dev_gqa_attn_fp8(stream, d_q_row.ptr,
-                                    is_sparse ? d_kfp8_l.ptr : d_kfp8_l1.ptr,
-                                    is_sparse ? d_ksf_l.ptr : d_ksf_l1.ptr,
-                                    is_sparse ? d_vfp8_l.ptr : d_vfp8_l1.ptr,
-                                    is_sparse ? d_vsf_l.ptr : d_vsf_l1.ptr,
-                                    static_cast<const int32_t*>(d_pos_row.ptr),
-                                    is_sparse ? static_cast<const int32_t*>(d_tk_l.ptr) : nullptr,
-                                    is_sparse ? OUT_W : 0,
-                                    1, is_sparse ? N_SEQ0 : N_SEQ1, Hq, Hkv, HD, sc, d_o_ref.ptr) != 0 ||
+          if (loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_fp8, stream, LoomGqaAttnDesc{.q_bf16 = d_q_row.ptr, .k_cache = is_sparse ? d_kfp8_l.ptr : d_kfp8_l1.ptr, .k_sf_cache = is_sparse ? d_ksf_l.ptr : d_ksf_l1.ptr, .v_cache = is_sparse ? d_vfp8_l.ptr : d_vfp8_l1.ptr, .v_sf_cache = is_sparse ? d_vsf_l.ptr : d_vsf_l1.ptr, .q_positions_dev = static_cast<const int32_t*>(d_pos_row.ptr), .topk_indices_opt = is_sparse ? static_cast<const int32_t*>(d_tk_l.ptr) : nullptr, .topk_width = is_sparse ? OUT_W : 0, .num_q_tokens = 1, .kv_len = is_sparse ? N_SEQ0 : N_SEQ1, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .attn_scale = sc, .out_bf16 = d_o_ref.ptr}) != 0 ||
               loom_cuda_memcpy_d2h(stream, ho_ref.data(), d_o_ref.ptr, ho_ref.size() * 2) != 0 ||
               loom_cuda_stream_sync(stream) != 0) {
             std::fprintf(stderr, "FAIL: paged 18c fp8 linear ref row=%d\n", row);
@@ -2693,13 +2505,7 @@ int main() {
           }
 
           /* Per-row (T=1) linear decode BF16 reference */
-          if (loom_dev_gqa_attn_bf16(stream, d_q_row.ptr,
-                                     is_sparse ? d_k0.ptr : d_k1.ptr,
-                                     is_sparse ? d_v0.ptr : d_v1.ptr,
-                                     static_cast<const int32_t*>(d_pos_row.ptr),
-                                     is_sparse ? static_cast<const int32_t*>(d_tk_l.ptr) : nullptr,
-                                     is_sparse ? OUT_W : 0,
-                                     1, is_sparse ? N_SEQ0 : N_SEQ1, Hq, Hkv, HD, sc, d_o_ref.ptr) != 0 ||
+          if (loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_bf16, stream, LoomGqaAttnDesc{.q_bf16 = d_q_row.ptr, .k_cache = is_sparse ? d_k0.ptr : d_k1.ptr, .v_cache = is_sparse ? d_v0.ptr : d_v1.ptr, .q_positions_dev = static_cast<const int32_t*>(d_pos_row.ptr), .topk_indices_opt = is_sparse ? static_cast<const int32_t*>(d_tk_l.ptr) : nullptr, .topk_width = is_sparse ? OUT_W : 0, .num_q_tokens = 1, .kv_len = is_sparse ? N_SEQ0 : N_SEQ1, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .attn_scale = sc, .out_bf16 = d_o_ref.ptr}) != 0 ||
               loom_cuda_memcpy_d2h(stream, ho_ref.data(), d_o_ref.ptr, ho_ref.size() * 2) != 0 ||
               loom_cuda_stream_sync(stream) != 0) {
             std::fprintf(stderr, "FAIL: paged 18c bf16 linear ref row=%d\n", row);
@@ -2750,10 +2556,9 @@ int main() {
       do_bf_f.alloc(ROWS * D * 2); do_fp8_f.alloc(ROWS * D); do_sc_f.alloc(ROWS * (D / 32));
       do_bf_r.alloc(ROWS * D * 2); do_fp8_r.alloc(ROWS * D); do_sc_r.alloc(ROWS * (D / 32));
 
-      if (loom_dev_rmsnorm_plus1_mxfp8_bf16(stream, dx.ptr, dw.ptr, ROWS, D, HC, 1e-6f,
-                                            do_bf_f.ptr, do_fp8_f.ptr, do_sc_f.ptr) != 0 ||
-          loom_dev_rmsnorm_plus1_bf16(stream, dx.ptr, dw.ptr, ROWS, D, HC, 1e-6f, do_bf_r.ptr) != 0 ||
-          loom_cuda_quantize_bf16_to_mxfp8(stream, do_bf_r.ptr, T, HC * D, do_fp8_r.ptr, do_sc_r.ptr) != 0) {
+      if ((loom_dev_get_ext_qwen4()->rmsnorm_plus1_mxfp8_bf16 ? loom_dev_get_ext_qwen4()->rmsnorm_plus1_mxfp8_bf16(stream, dx.ptr, dw.ptr, ROWS, D, HC, 1e-6f, do_bf_f.ptr, do_fp8_f.ptr, do_sc_f.ptr) : -1) != 0 ||
+          loom_dev_get_ext_qwen4()->rmsnorm_plus1_bf16(stream, dx.ptr, dw.ptr, ROWS, D, HC, 1e-6f, do_bf_r.ptr) != 0 ||
+          (loom_dev_get_ext_qwen4()->quantize_bf16_to_mxfp8 ? loom_dev_get_ext_qwen4()->quantize_bf16_to_mxfp8(stream, do_bf_r.ptr, T, HC * D, do_fp8_r.ptr, do_sc_r.ptr) : -1) != 0) {
         std::fprintf(stderr, "FAIL [19a] rmsnorm_plus1_mxfp8 exec\n");
         return 1;
       }
@@ -2794,10 +2599,9 @@ int main() {
       do_fp8_f.alloc(ROWS * DV); do_sc_f.alloc(ROWS * (DV / 32));
       do_fp8_r.alloc(ROWS * DV); do_sc_r.alloc(ROWS * (DV / 32));
 
-      if (loom_dev_rmsnorm_gated_mxfp8_bf16(stream, dx.ptr, dg.ptr, dw.ptr, ROWS, DV, 1e-6f, 0,
-                                            do_fp8_f.ptr, do_sc_f.ptr) != 0 ||
-          loom_dev_rmsnorm_gated_bf16(stream, dx.ptr, dg.ptr, dw.ptr, ROWS, DV, 1e-6f, 0, do_bf_r.ptr) != 0 ||
-          loom_cuda_quantize_bf16_to_mxfp8(stream, do_bf_r.ptr, T, HV * DV, do_fp8_r.ptr, do_sc_r.ptr) != 0) {
+      if ((loom_dev_get_ext_qwen4()->rmsnorm_gated_mxfp8_bf16 ? loom_dev_get_ext_qwen4()->rmsnorm_gated_mxfp8_bf16(stream, dx.ptr, dg.ptr, dw.ptr, ROWS, DV, 1e-6f, 0, do_fp8_f.ptr, do_sc_f.ptr) : -1) != 0 ||
+          loom_dev_get_ext_qwen4()->rmsnorm_gated_bf16(stream, dx.ptr, dg.ptr, dw.ptr, ROWS, DV, 1e-6f, 0, do_bf_r.ptr) != 0 ||
+          (loom_dev_get_ext_qwen4()->quantize_bf16_to_mxfp8 ? loom_dev_get_ext_qwen4()->quantize_bf16_to_mxfp8(stream, do_bf_r.ptr, T, HV * DV, do_fp8_r.ptr, do_sc_r.ptr) : -1) != 0) {
         std::fprintf(stderr, "FAIL [19b] rmsnorm_gated_mxfp8 exec\n");
         return 1;
       }
@@ -2866,11 +2670,8 @@ int main() {
       dtab.upload(htab.data(), htab.size() * sizeof(LoomFp8ExpertPtrs));
 
       /* Reference with host ptrs + capture 1 CUDA graph with dev ptrs + replay AFTER 48B live patch! */
-      if (loom_dev_fp8_moe_topk_bf16(stream, dx.ptr, htab.data(), E, static_cast<const int32_t*>(dids.ptr),
-                                     static_cast<const float*>(dwts.ptr), T, K, D, I, BM, BK, 0, dout_ref.ptr) != 0 ||
-          loom_dev_fp8_moe_topk_devptrs_bf16(stream, dx.ptr, static_cast<const LoomFp8ExpertPtrs*>(dtab.ptr), E,
-                                             static_cast<const int32_t*>(dids.ptr), static_cast<const float*>(dwts.ptr),
-                                             T, K, D, I, BM, BK, 0, static_cast<uint32_t*>(dhits.ptr), dout_g.ptr) != 0 ||
+      if (loom_dev_get_ext_qwen4()->fp8_moe_topk_bf16(stream, dx.ptr, htab.data(), E, static_cast<const int32_t*>(dids.ptr), static_cast<const float*>(dwts.ptr), T, K, D, I, BM, BK, 0, dout_ref.ptr) != 0 ||
+          (loom_dev_get_ext_qwen4()->fp8_moe_topk_devptrs_bf16 ? loom_dev_get_ext_qwen4()->fp8_moe_topk_devptrs_bf16(stream, dx.ptr, static_cast<const LoomFp8ExpertPtrs*>(dtab.ptr), E, static_cast<const int32_t*>(dids.ptr), static_cast<const float*>(dwts.ptr), T, K, D, I, BM, BK, 0, static_cast<uint32_t*>(dhits.ptr), dout_g.ptr) : -1) != 0 ||
           loom_cuda_stream_sync(stream) != 0) {
         std::fprintf(stderr, "FAIL [19c] warmup\n");
         return 1;
@@ -2878,10 +2679,7 @@ int main() {
       loom_cuda_memset(stream, dhits.ptr, 0, E * sizeof(uint32_t));
       void* gexec = nullptr;
       if (loom_cuda_graph_begin_capture(stream) != 0) return 1;
-      int32_t cap_rc = loom_dev_fp8_moe_topk_devptrs_bf16(
-          stream, dx.ptr, static_cast<const LoomFp8ExpertPtrs*>(dtab.ptr), E,
-          static_cast<const int32_t*>(dids.ptr), static_cast<const float*>(dwts.ptr),
-          T, K, D, I, BM, BK, 0, static_cast<uint32_t*>(dhits.ptr), dout_g.ptr);
+      int32_t cap_rc = (loom_dev_get_ext_qwen4()->fp8_moe_topk_devptrs_bf16 ? loom_dev_get_ext_qwen4()->fp8_moe_topk_devptrs_bf16(stream, dx.ptr, static_cast<const LoomFp8ExpertPtrs*>(dtab.ptr), E, static_cast<const int32_t*>(dids.ptr), static_cast<const float*>(dwts.ptr), T, K, D, I, BM, BK, 0, static_cast<uint32_t*>(dhits.ptr), dout_g.ptr) : -1);
       int32_t end_rc = loom_cuda_graph_end_capture(stream, &gexec);
       if (cap_rc != 0 || end_rc != 0 || !gexec) {
         std::fprintf(stderr, "FAIL [19c] graph capture rc=%d end=%d\n", cap_rc, end_rc);
@@ -2942,21 +2740,13 @@ int main() {
           do_batch.alloc(static_cast<size_t>(M) * N * 2);
           do_ref.alloc(static_cast<size_t>(M) * N * 2);
 
-          if (loom_cuda_quantize_bf16_to_mxfp8(stream, da.ptr, M, K, da_fp8.ptr, da_sc.ptr) != 0 ||
-              loom_cuda_gemm_mxfp8_decode_bf16(stream, da_fp8.ptr, da_sc.ptr, db.ptr,
-                                               static_cast<const float*>(dsc.ptr), nullptr,
-                                               M, N, K, 1.0f, 0.0f, do_batch.ptr) != 0) {
+          if ((loom_dev_get_ext_qwen4()->quantize_bf16_to_mxfp8 ? loom_dev_get_ext_qwen4()->quantize_bf16_to_mxfp8(stream, da.ptr, M, K, da_fp8.ptr, da_sc.ptr) : -1) != 0 ||
+              (loom_dev_get_ext_qwen4()->gemm_mxfp8_decode_bf16 ? loom_dev_get_ext_qwen4()->gemm_mxfp8_decode_bf16(stream, da_fp8.ptr, da_sc.ptr, db.ptr, static_cast<const float*>(dsc.ptr), nullptr, M, N, K, 1.0f, 0.0f, do_batch.ptr) : -1) != 0) {
             std::fprintf(stderr, "FAIL [19d] batched mxfp8 decode M=%d N=%d\n", M, N);
             return 1;
           }
           for (int32_t m = 0; m < M; ++m) {
-            if (loom_cuda_gemm_mxfp8_decode_bf16(
-                    stream,
-                    static_cast<const uint8_t*>(da_fp8.ptr) + static_cast<size_t>(m) * K,
-                    static_cast<const uint8_t*>(da_sc.ptr) + static_cast<size_t>(m) * (K / 32),
-                    db.ptr, static_cast<const float*>(dsc.ptr), nullptr,
-                    1, N, K, 1.0f, 0.0f,
-                    static_cast<uint8_t*>(do_ref.ptr) + static_cast<size_t>(m) * N * 2) != 0) {
+            if ((loom_dev_get_ext_qwen4()->gemm_mxfp8_decode_bf16 ? loom_dev_get_ext_qwen4()->gemm_mxfp8_decode_bf16(stream, static_cast<const uint8_t*>(da_fp8.ptr) + static_cast<size_t>(m) * K, static_cast<const uint8_t*>(da_sc.ptr) + static_cast<size_t>(m) * (K / 32), db.ptr, static_cast<const float*>(dsc.ptr), nullptr, 1, N, K, 1.0f, 0.0f, static_cast<uint8_t*>(do_ref.ptr) + static_cast<size_t>(m) * N * 2) : -1) != 0) {
               std::fprintf(stderr, "FAIL [19d] ref M=1 m=%d N=%d\n", m, N);
               return 1;
             }
@@ -3006,10 +2796,7 @@ int main() {
       dSin.upload(hS_in.data(), hS_in.size() * 4);
       dSout.alloc(hS_out.size() * 4);
       dout.alloc(ho.size() * 2);
-      if (loom_dev_gated_delta_rule_out_bf16(stream, dqkv.ptr, da.ptr, db.ptr, dal.ptr, ddt.ptr,
-                                             static_cast<const float*>(dSin.ptr),
-                                             static_cast<float*>(dSout.ptr),
-                                             T, Hk, Hv, Dk, Dv, 1e-6f, dout.ptr) != 0 ||
+      if (loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gated_delta_rule_out_bf16, stream, LoomGatedDeltaRuleDesc{.mixed_qkv_bf16 = dqkv.ptr, .a_bf16 = da.ptr, .b_bf16 = db.ptr, .a_log_bf16 = dal.ptr, .dt_bias_bf16 = ddt.ptr, .state_in_f32 = static_cast<const float*>(dSin.ptr), .state_f32 = static_cast<float*>(dSout.ptr), .num_tokens_or_seqs = T, .num_k_heads = Hk, .num_v_heads = Hv, .head_k_dim = Dk, .head_v_dim = Dv, .eps = 1e-6f, .out_bf16 = dout.ptr}) != 0 ||
           loom_cuda_memcpy_d2h(stream, ho.data(), dout.ptr, ho.size() * 2) != 0 ||
           loom_cuda_memcpy_d2h(stream, hS_out.data(), dSout.ptr, hS_out.size() * 4) != 0 ||
           loom_cuda_stream_sync(stream) != 0) {
@@ -3021,10 +2808,7 @@ int main() {
         DevBuf dSout_no;
         dSout_no.alloc(hS_out.size() * 4);
         std::vector<float> hS_no(hS_out.size());
-        if (loom_dev_gated_delta_rule_out_bf16(stream, dqkv.ptr, da.ptr, db.ptr, dal.ptr, ddt.ptr,
-                                               static_cast<const float*>(dSin.ptr),
-                                               static_cast<float*>(dSout_no.ptr),
-                                               T, Hk, Hv, Dk, Dv, 1e-6f, nullptr) != 0 ||
+        if (loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gated_delta_rule_out_bf16, stream, LoomGatedDeltaRuleDesc{.mixed_qkv_bf16 = dqkv.ptr, .a_bf16 = da.ptr, .b_bf16 = db.ptr, .a_log_bf16 = dal.ptr, .dt_bias_bf16 = ddt.ptr, .state_in_f32 = static_cast<const float*>(dSin.ptr), .state_f32 = static_cast<float*>(dSout_no.ptr), .num_tokens_or_seqs = T, .num_k_heads = Hk, .num_v_heads = Hv, .head_k_dim = Dk, .head_v_dim = Dv, .eps = 1e-6f, .out_bf16 = nullptr}) != 0 ||
             loom_cuda_memcpy_d2h(stream, hS_no.data(), dSout_no.ptr, hS_no.size() * 4) != 0 ||
             loom_cuda_stream_sync(stream) != 0) {
           std::fprintf(stderr, "FAIL [20a] gdn T=10 EmitOut=false exec\n");
@@ -3096,9 +2880,7 @@ int main() {
       dlog.upload(hlog.data(), hlog.size() * sizeof(float));
       dids.alloc(hids.size() * sizeof(int32_t));
       dwts.alloc(hwts.size() * sizeof(float));
-      if (loom_dev_moe_router_softmax_topk(stream, static_cast<const float*>(dlog.ptr), T, E, K, true,
-                                           static_cast<int32_t*>(dids.ptr),
-                                           static_cast<float*>(dwts.ptr)) != 0 ||
+      if (loom_dev_get_ext_qwen4()->moe_router_softmax_topk(stream, static_cast<const float*>(dlog.ptr), T, E, K, true, static_cast<int32_t*>(dids.ptr), static_cast<float*>(dwts.ptr)) != 0 ||
           loom_cuda_memcpy_d2h(stream, hids.data(), dids.ptr, hids.size() * sizeof(int32_t)) != 0 ||
           loom_cuda_memcpy_d2h(stream, hwts.data(), dwts.ptr, hwts.size() * sizeof(float)) != 0 ||
           loom_cuda_stream_sync(stream) != 0) {
@@ -3268,38 +3050,21 @@ int main() {
       dr1.alloc(T1 * C * 2);
       dst0.upload(hpool.data() + 1 * slot_e, alloc_slot_e * 2);
       dst1.upload(hpool.data() + 3 * slot_e, alloc_slot_e * 2);
-      if (loom_dev_causal_conv1d_batched_bf16(stream, dx.ptr, dw.ptr, dpool.ptr,
-                                              static_cast<const int32_t*>(din.ptr),
-                                              static_cast<const int32_t*>(douts.ptr),
-                                              static_cast<const int32_t*>(dcu.ptr),
-                                              B, C, K, DIL, 1, dbat.ptr) != 0 ||
-          loom_dev_causal_conv1d_bf16(stream, dx.ptr, dw.ptr, dst0.ptr, T0, C, K, DIL, 1, dr0.ptr) != 0 ||
-          loom_dev_causal_conv1d_bf16(stream, static_cast<const uint8_t*>(dx.ptr) + T0 * C * 2,
-                                      dw.ptr, dst1.ptr, T1, C, K, DIL, 1, dr1.ptr) != 0) {
+      if (loom_dev_get_ext_qwen4()->causal_conv1d_batched_bf16(stream, dx.ptr, dw.ptr, dpool.ptr, static_cast<const int32_t*>(din.ptr), static_cast<const int32_t*>(douts.ptr), static_cast<const int32_t*>(dcu.ptr), B, C, K, DIL, 1, dbat.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->causal_conv1d_bf16(stream, dx.ptr, dw.ptr, dst0.ptr, T0, C, K, DIL, 1, dr0.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->causal_conv1d_bf16(stream, static_cast<const uint8_t*>(dx.ptr) + T0 * C * 2, dw.ptr, dst1.ptr, T1, C, K, DIL, 1, dr1.ptr) != 0) {
         std::fprintf(stderr, "FAIL [20d] conv1d batched K=%d dil=%d exec\n", K, DIL);
         return 1;
       }
       /* Verify invalid lower/upper parameter guards cleanly return -1 (checked once on first iteration). */
       if (K == 4 && DIL == 3) {
-        if (loom_dev_causal_conv1d_bf16(stream, dx.ptr, dw.ptr, dst0.ptr, T0, C, 0, 1, 1, dr0.ptr) != -1 ||
-            loom_dev_causal_conv1d_bf16(stream, dx.ptr, dw.ptr, dst0.ptr, T0, C, 4, 0, 1, dr0.ptr) != -1 ||
-            loom_dev_causal_conv1d_bf16(stream, dx.ptr, dw.ptr, dst0.ptr, T0, C, 9, 1, 1, dr0.ptr) != -1 ||
-            loom_dev_causal_conv1d_bf16(stream, dx.ptr, dw.ptr, dst0.ptr, T0, C, 5, 5, 1, dr0.ptr) != -1 ||
-            loom_dev_causal_conv1d_batched_bf16(stream, dx.ptr, dw.ptr, dpool.ptr,
-                                                static_cast<const int32_t*>(din.ptr),
-                                                static_cast<const int32_t*>(douts.ptr),
-                                                static_cast<const int32_t*>(dcu.ptr),
-                                                B, C, 0, 1, 1, dbat.ptr) != -1 ||
-            loom_dev_causal_conv1d_batched_bf16(stream, dx.ptr, dw.ptr, dpool.ptr,
-                                                static_cast<const int32_t*>(din.ptr),
-                                                static_cast<const int32_t*>(douts.ptr),
-                                                static_cast<const int32_t*>(dcu.ptr),
-                                                B, C, 4, 0, 1, dbat.ptr) != -1 ||
-            loom_dev_causal_conv1d_batched_bf16(stream, dx.ptr, dw.ptr, dpool.ptr,
-                                                static_cast<const int32_t*>(din.ptr),
-                                                static_cast<const int32_t*>(douts.ptr),
-                                                static_cast<const int32_t*>(dcu.ptr),
-                                                B, C, 9, 1, 1, dbat.ptr) != -1) {
+        if (loom_dev_get_ext_qwen4()->causal_conv1d_bf16(stream, dx.ptr, dw.ptr, dst0.ptr, T0, C, 0, 1, 1, dr0.ptr) != -1 ||
+            loom_dev_get_ext_qwen4()->causal_conv1d_bf16(stream, dx.ptr, dw.ptr, dst0.ptr, T0, C, 4, 0, 1, dr0.ptr) != -1 ||
+            loom_dev_get_ext_qwen4()->causal_conv1d_bf16(stream, dx.ptr, dw.ptr, dst0.ptr, T0, C, 9, 1, 1, dr0.ptr) != -1 ||
+            loom_dev_get_ext_qwen4()->causal_conv1d_bf16(stream, dx.ptr, dw.ptr, dst0.ptr, T0, C, 5, 5, 1, dr0.ptr) != -1 ||
+            loom_dev_get_ext_qwen4()->causal_conv1d_batched_bf16(stream, dx.ptr, dw.ptr, dpool.ptr, static_cast<const int32_t*>(din.ptr), static_cast<const int32_t*>(douts.ptr), static_cast<const int32_t*>(dcu.ptr), B, C, 0, 1, 1, dbat.ptr) != -1 ||
+            loom_dev_get_ext_qwen4()->causal_conv1d_batched_bf16(stream, dx.ptr, dw.ptr, dpool.ptr, static_cast<const int32_t*>(din.ptr), static_cast<const int32_t*>(douts.ptr), static_cast<const int32_t*>(dcu.ptr), B, C, 4, 0, 1, dbat.ptr) != -1 ||
+            loom_dev_get_ext_qwen4()->causal_conv1d_batched_bf16(stream, dx.ptr, dw.ptr, dpool.ptr, static_cast<const int32_t*>(din.ptr), static_cast<const int32_t*>(douts.ptr), static_cast<const int32_t*>(dcu.ptr), B, C, 9, 1, 1, dbat.ptr) != -1) {
           std::fprintf(stderr, "FAIL [20d] conv1d invalid K/dil guard did not return -1!\n");
           ++g_fail;
         }
@@ -3345,8 +3110,7 @@ int main() {
       DevBuf dx, dpos;
       dx.upload(hx.data(), hx.size() * 2);
       dpos.upload(hpos, sizeof(hpos));
-      if (loom_dev_rope_neox_partial_bf16(stream, dx.ptr, static_cast<const int32_t*>(dpos.ptr),
-                                          T, H, D, ROT, THETA) != 0 ||
+      if (loom_dev_get_ext_qwen4()->rope_neox_partial_bf16(stream, dx.ptr, static_cast<const int32_t*>(dpos.ptr), T, H, D, ROT, THETA) != 0 ||
           loom_cuda_memcpy_d2h(stream, ho.data(), dx.ptr, ho.size() * 2) != 0 ||
           loom_cuda_stream_sync(stream) != 0) {
         std::fprintf(stderr, "FAIL [20e] rope_neox_partial exec\n");
@@ -3423,12 +3187,9 @@ int main() {
       dpos.upload(hpos.data(), hpos.size() * sizeof(int32_t));
 
       /* 1) Linear qsa_compress_groups_bf16 (D=100, threads=128) */
-      if (loom_dev_qsa_compress_groups_bf16(stream, draw.ptr, dkw.ptr, 0, NG_C, R, DI, ROT,
-                                            THETA, 0, EPS, dgrp1.ptr) != 0 ||
+      if (loom_dev_get_ext_qwen4()->qsa_compress_groups_bf16(stream, draw.ptr, dkw.ptr, 0, NG_C, R, DI, ROT, THETA, 0, EPS, dgrp1.ptr) != 0 ||
           /* 2) Tail qsa_compress_tail_groups_bf16 (D=100, threads=128) */
-          loom_dev_qsa_compress_tail_groups_bf16(stream, draw.ptr, dkw.ptr,
-                                                 static_cast<const int32_t*>(dpos.ptr), NTOK, R, DI, ROT,
-                                                 THETA, 0, EPS, dgrp2.ptr) != 0) {
+          loom_dev_get_ext_qwen4()->qsa_compress_tail_groups_bf16(stream, draw.ptr, dkw.ptr, static_cast<const int32_t*>(dpos.ptr), NTOK, R, DI, ROT, THETA, 0, EPS, dgrp2.ptr) != 0) {
         std::fprintf(stderr, "FAIL [20f] qsa_compress linear/tail D=100 exec\n");
         return 1;
       }
@@ -3444,11 +3205,7 @@ int main() {
       dgrp_p.alloc(4 * GPP * DI * 2);
       dpt.upload(hpt, sizeof(hpt));
       dreq.upload(hreq, sizeof(hreq));
-      if (loom_dev_qsa_compress_groups_paged_bf16(stream, draw_p.ptr, dkw.ptr,
-                                                  static_cast<const int32_t*>(dpt.ptr),
-                                                  static_cast<const int32_t*>(dreq.ptr),
-                                                  nullptr, nullptr, 0, NG_C, MAX_PAGES, PAGE_SZ,
-                                                  R, DI, ROT, THETA, 0, EPS, dgrp_p.ptr) != 0) {
+      if (loom::runtime::call_desc(loom_dev_get_ext_qwen4()->qsa_compress_groups_paged_bf16, stream, LoomQsaCompressPagedDesc{.idx_k_raw_pool = draw_p.ptr, .k_norm_w_bf16 = dkw.ptr, .req_page_table = static_cast<const int32_t*>(dpt.ptr), .req_slots = static_cast<const int32_t*>(dreq.ptr), .token_to_seq = nullptr, .positions_dev = nullptr, .g0 = 0, .num_groups_or_tokens = NG_C, .max_pages_per_seq = MAX_PAGES, .page_size = PAGE_SZ, .compress_ratio = R, .head_dim = DI, .rotary_dim = ROT, .rope_theta = THETA, .rope_pos_offset = 0, .eps = EPS, .idx_k_grp_pool = dgrp_p.ptr}) != 0) {
         std::fprintf(stderr, "FAIL [20f] qsa_compress paged D=100 exec\n");
         return 1;
       }
@@ -3552,15 +3309,13 @@ int main() {
         loom_cuda_memset(stream, dr1.ptr, 0, static_cast<size_t>(CAP) * ID * 2);
         loom_cuda_memset(stream, dr2.ptr, 0, static_cast<size_t>(CAP) * ID * 2);
 
-        if (loom_dev_split_qsa_in_bf16(stream, df.ptr, T, Hq, Hkv, HD, IQK, dq1.ptr, dg1.ptr, dk1.ptr, dv1.ptr, di1.ptr) != 0 ||
-            loom_dev_rmsnorm_plus1_bf16(stream, dq1.ptr, dqn.ptr, T * Hq, HD, 1, EPS, dq1.ptr) != 0 ||
-            loom_dev_rmsnorm_plus1_bf16(stream, dk1.ptr, dkn.ptr, T * Hkv, HD, 1, EPS, dk1.ptr) != 0 ||
-            loom_dev_rope_neox_partial_bf16(stream, dq1.ptr, static_cast<const int32_t*>(dpos.ptr), T, Hq, HD, ROT, THETA) != 0 ||
-            loom_dev_rope_neox_partial_bf16(stream, dk1.ptr, static_cast<const int32_t*>(dpos.ptr), T, Hkv, HD, ROT, THETA) != 0 ||
+        if (loom_dev_get_ext_qwen4()->split_qsa_in_bf16(stream, df.ptr, T, Hq, Hkv, HD, IQK, dq1.ptr, dg1.ptr, dk1.ptr, dv1.ptr, di1.ptr) != 0 ||
+            loom_dev_get_ext_qwen4()->rmsnorm_plus1_bf16(stream, dq1.ptr, dqn.ptr, T * Hq, HD, 1, EPS, dq1.ptr) != 0 ||
+            loom_dev_get_ext_qwen4()->rmsnorm_plus1_bf16(stream, dk1.ptr, dkn.ptr, T * Hkv, HD, 1, EPS, dk1.ptr) != 0 ||
+            loom_dev_get_ext_qwen4()->rope_neox_partial_bf16(stream, dq1.ptr, static_cast<const int32_t*>(dpos.ptr), T, Hq, HD, ROT, THETA) != 0 ||
+            loom_dev_get_ext_qwen4()->rope_neox_partial_bf16(stream, dk1.ptr, static_cast<const int32_t*>(dpos.ptr), T, Hkv, HD, ROT, THETA) != 0 ||
             loom_dev_scatter_rows_bf16(stream, di1.ptr, IQK, IQ, dr1.ptr, ID, static_cast<const int32_t*>(dslot.ptr), T, ID) != 0 ||
-            loom_dev_qsa_qkv_prep_bf16(stream, df.ptr, dqn.ptr, dkn.ptr, static_cast<const int32_t*>(dpos.ptr),
-                                       static_cast<const int32_t*>(dslot.ptr), T, Hq, Hkv, HD, ROT, IQ, ID,
-                                       THETA, EPS, dq2.ptr, dg2.ptr, dk2.ptr, dv2.ptr, di2.ptr, dr2.ptr) != 0) {
+            loom::runtime::call_desc(loom_dev_get_ext_qwen4()->qsa_qkv_prep_bf16, stream, LoomQkvPrepDesc{.fused_bf16 = df.ptr, .q_norm_w_bf16 = dqn.ptr, .k_norm_w_bf16 = dkn.ptr, .pos_dev = static_cast<const int32_t*>(dpos.ptr), .slot_map_opt = static_cast<const int32_t*>(dslot.ptr), .num_tokens = T, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .rotary_dim = ROT, .idx_q_dim = IQ, .idx_d = ID, .rope_theta = THETA, .eps = EPS, .q_out_bf16 = dq2.ptr, .gate_out_bf16 = dg2.ptr, .k_out_bf16 = dk2.ptr, .v_out_bf16 = dv2.ptr, .idx_qk_out_opt = di2.ptr, .idx_k_raw_dst_opt = dr2.ptr}) != 0) {
           std::fprintf(stderr, "FAIL [20h-a] qsa_qkv_prep T=%d exec\n", T);
           return 1;
         }
@@ -3625,15 +3380,13 @@ int main() {
             loom_cuda_copy_strided_bf16(stream, df.ptr, FUSED, QDIM, dk1.ptr, KVDIM, 0, B, KVDIM) != 0 ||
             loom_cuda_copy_strided_bf16(stream, df.ptr, FUSED, QDIM + KVDIM, dv1.ptr, KVDIM, 0, B, KVDIM) != 0 ||
             loom_cuda_copy_strided_bf16(stream, df.ptr, FUSED, QDIM + KVDIM * 2, dg1.ptr, QDIM, 0, B, QDIM) != 0 ||
-            loom_dev_rmsnorm_plus1_bf16(stream, dq1.ptr, dqn.ptr, B * Hq, HD, 1, EPS, dq1.ptr) != 0 ||
-            loom_dev_rmsnorm_plus1_bf16(stream, dk1.ptr, dkn.ptr, B * Hkv, HD, 1, EPS, dk1.ptr) != 0 ||
-            loom_dev_rope_neox_partial_bf16(stream, dq1.ptr, static_cast<const int32_t*>(dpos.ptr), B, Hq, HD, ROT, THETA) != 0 ||
-            loom_dev_rope_neox_partial_bf16(stream, dk1.ptr, static_cast<const int32_t*>(dpos.ptr), B, Hkv, HD, ROT, THETA) != 0 ||
+            loom_dev_get_ext_qwen4()->rmsnorm_plus1_bf16(stream, dq1.ptr, dqn.ptr, B * Hq, HD, 1, EPS, dq1.ptr) != 0 ||
+            loom_dev_get_ext_qwen4()->rmsnorm_plus1_bf16(stream, dk1.ptr, dkn.ptr, B * Hkv, HD, 1, EPS, dk1.ptr) != 0 ||
+            loom_dev_get_ext_qwen4()->rope_neox_partial_bf16(stream, dq1.ptr, static_cast<const int32_t*>(dpos.ptr), B, Hq, HD, ROT, THETA) != 0 ||
+            loom_dev_get_ext_qwen4()->rope_neox_partial_bf16(stream, dk1.ptr, static_cast<const int32_t*>(dpos.ptr), B, Hkv, HD, ROT, THETA) != 0 ||
             loom_dev_scatter_rows_bf16(stream, dk1.ptr, KVDIM, 0, dkc1.ptr, KVDIM, static_cast<const int32_t*>(dring.ptr), B, KVDIM) != 0 ||
             loom_dev_scatter_rows_bf16(stream, dv1.ptr, KVDIM, 0, dvc1.ptr, KVDIM, static_cast<const int32_t*>(dring.ptr), B, KVDIM) != 0 ||
-            loom_dev_dflash_qkvg_prep_ring_bf16(stream, df.ptr, dqn.ptr, dkn.ptr, static_cast<const int32_t*>(dpos.ptr),
-                                                B, Hq, Hkv, HD, ROT, ring_cap, THETA, EPS,
-                                                dq2.ptr, dg2.ptr, dkc2.ptr, dvc2.ptr) != 0) {
+            loom::runtime::call_desc(loom_dev_get_ext_qwen4()->dflash_qkvg_prep_ring_bf16, stream, LoomQkvPrepDesc{.fused_bf16 = df.ptr, .q_norm_w_bf16 = dqn.ptr, .k_norm_w_bf16 = dkn.ptr, .pos_dev = static_cast<const int32_t*>(dpos.ptr), .num_tokens = B, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .rotary_dim = ROT, .ring_cap = ring_cap, .rope_theta = THETA, .eps = EPS, .q_out_bf16 = dq2.ptr, .gate_out_bf16 = dg2.ptr, .k_out_bf16 = dkc2.ptr, .v_out_bf16 = dvc2.ptr}) != 0) {
           std::fprintf(stderr, "FAIL [20h-b] dflash_qkvg_prep ring=%d exec\n", ring_cap);
           return 1;
         }
@@ -3673,8 +3426,8 @@ int main() {
         if (loom_cuda_copy_strided_bf16(stream, dgu.ptr, 2 * I, 0, dg.ptr, I, 0, B, I) != 0 ||
             loom_cuda_copy_strided_bf16(stream, dgu.ptr, 2 * I, I, du.ptr, I, 0, B, I) != 0 ||
             loom_cuda_swiglu_bf16(stream, dg.ptr, du.ptr, static_cast<int64_t>(B) * I, 0.0f, dmid.ptr) != 0 ||
-            loom_cuda_quantize_bf16_to_mxfp8(stream, dmid.ptr, B, I, dfp1.ptr, dsc1.ptr) != 0 ||
-            loom_dev_swiglu_split_mxfp8(stream, dgu.ptr, B, I, dfp2.ptr, dsc2.ptr) != 0) {
+            (loom_dev_get_ext_qwen4()->quantize_bf16_to_mxfp8 ? loom_dev_get_ext_qwen4()->quantize_bf16_to_mxfp8(stream, dmid.ptr, B, I, dfp1.ptr, dsc1.ptr) : -1) != 0 ||
+            (loom_dev_get_ext_qwen4()->swiglu_split_mxfp8 ? loom_dev_get_ext_qwen4()->swiglu_split_mxfp8(stream, dgu.ptr, B, I, dfp2.ptr, dsc2.ptr) : -1) != 0) {
           std::fprintf(stderr, "FAIL [20h-c] swiglu_split_mxfp8 exec\n");
           return 1;
         }
@@ -3714,10 +3467,9 @@ int main() {
         db1.alloc(static_cast<size_t>(T) * Hv * 2); db2.alloc(static_cast<size_t>(T) * Hv * 2);
         da1.alloc(static_cast<size_t>(T) * Hv * 2); da2.alloc(static_cast<size_t>(T) * Hv * 2);
 
-        if (loom_dev_split_gdn_in_bf16(stream, df.ptr, T, CD, VD, Hv, dqkv1.ptr, dz1.ptr, db1.ptr, da1.ptr) != 0 ||
-            loom_dev_causal_conv1d_bf16(stream, dqkv1.ptr, dw.ptr, dst1.ptr, T, CD, K, 1, 1, dconv1.ptr) != 0 ||
-            loom_dev_split_gdn_conv1d_k4_bf16(stream, df.ptr, dw.ptr, dst2.ptr, T, CD, VD, Hv, 1,
-                                              dqkv2.ptr, dconv2.ptr, dz2.ptr, db2.ptr, da2.ptr) != 0) {
+        if (loom_dev_get_ext_qwen4()->split_gdn_in_bf16(stream, df.ptr, T, CD, VD, Hv, dqkv1.ptr, dz1.ptr, db1.ptr, da1.ptr) != 0 ||
+            loom_dev_get_ext_qwen4()->causal_conv1d_bf16(stream, dqkv1.ptr, dw.ptr, dst1.ptr, T, CD, K, 1, 1, dconv1.ptr) != 0 ||
+            loom::runtime::call_desc(loom_dev_get_ext_qwen4()->split_gdn_conv1d_k4_bf16, stream, LoomSplitGdnConvDesc{.fused_bf16 = df.ptr, .conv_weight_bf16 = dw.ptr, .conv_state_bf16 = dst2.ptr, .num_tokens = T, .conv_dim = CD, .val_dim = VD, .num_v_heads = Hv, .apply_silu = 1, .qkv_save_opt = dqkv2.ptr, .qkv_conv_out_bf16 = dconv2.ptr, .z_out_bf16 = dz2.ptr, .b_out_bf16 = db2.ptr, .a_out_bf16 = da2.ptr}) != 0) {
           std::fprintf(stderr, "FAIL [20h-d] split_gdn_conv1d_k4 exec\n");
           return 1;
         }
@@ -3749,17 +3501,9 @@ int main() {
         din.upload(h_in, sizeof(h_in));
         dout.upload(h_out, sizeof(h_out));
         dcu.upload(h_cu, sizeof(h_cu));
-        if (loom_dev_split_gdn_in_bf16(stream, df.ptr, T, CD, VD, Hv, dqkv1.ptr, dz1.ptr, db1.ptr, da1.ptr) != 0 ||
-            loom_dev_causal_conv1d_batched_bf16(stream, dqkv1.ptr, dw.ptr, dpool1.ptr,
-                                                static_cast<const int32_t*>(din.ptr),
-                                                static_cast<const int32_t*>(dout.ptr),
-                                                static_cast<const int32_t*>(dcu.ptr), 1, CD, K, 1, 1,
-                                                dconv1.ptr) != 0 ||
-            loom_dev_split_gdn_conv1d_k4_pooled_bf16(stream, df.ptr, dw.ptr, dpool2.ptr,
-                                                     static_cast<const int32_t*>(din.ptr),
-                                                     static_cast<const int32_t*>(dout.ptr),
-                                                     static_cast<const int32_t*>(dcu.ptr), T, CD, VD, Hv, 1,
-                                                     dqkv2.ptr, dconv2.ptr, dz2.ptr, db2.ptr, da2.ptr) != 0) {
+        if (loom_dev_get_ext_qwen4()->split_gdn_in_bf16(stream, df.ptr, T, CD, VD, Hv, dqkv1.ptr, dz1.ptr, db1.ptr, da1.ptr) != 0 ||
+            loom_dev_get_ext_qwen4()->causal_conv1d_batched_bf16(stream, dqkv1.ptr, dw.ptr, dpool1.ptr, static_cast<const int32_t*>(din.ptr), static_cast<const int32_t*>(dout.ptr), static_cast<const int32_t*>(dcu.ptr), 1, CD, K, 1, 1, dconv1.ptr) != 0 ||
+            loom::runtime::call_desc(loom_dev_get_ext_qwen4()->split_gdn_conv1d_k4_pooled_bf16, stream, LoomSplitGdnConvDesc{.fused_bf16 = df.ptr, .conv_weight_bf16 = dw.ptr, .conv_state_bf16 = dpool2.ptr, .state_in_slots = static_cast<const int32_t*>(din.ptr), .state_out_slots = static_cast<const int32_t*>(dout.ptr), .cu_tokens = static_cast<const int32_t*>(dcu.ptr), .num_tokens = T, .conv_dim = CD, .val_dim = VD, .num_v_heads = Hv, .apply_silu = 1, .qkv_save_opt = dqkv2.ptr, .qkv_conv_out_bf16 = dconv2.ptr, .z_out_bf16 = dz2.ptr, .b_out_bf16 = db2.ptr, .a_out_bf16 = da2.ptr}) != 0) {
           std::fprintf(stderr, "FAIL [20h-e] split_gdn_conv1d_k4_pooled exec\n");
           return 1;
         }
@@ -3799,12 +3543,8 @@ int main() {
           dinj1.alloc(static_cast<size_t>(T) * HC * 2);
           dinj2.alloc(static_cast<size_t>(T) * HC * 2);
 
-          if (loom_dev_hc_up_mix_fp8_splitk16_bf16(stream, dhn.ptr, static_cast<const float*>(dpart.ptr),
-                                                   static_cast<const float*>(dsc.ptr), DS, dup.ptr, dupsf.ptr,
-                                                   T, HC, D, LR, do1.ptr, dinj1.ptr) != 0 ||
-              loom_dev_hc_up_mix_fp8_splitk16_prequant_bf16(stream, dhn.ptr, static_cast<const float*>(dpart.ptr),
-                                                            static_cast<const float*>(dsc.ptr), DS, dup.ptr, dupsf.ptr,
-                                                            T, HC, D, LR, dtmp.ptr, do2.ptr, dinj2.ptr) != 0) {
+          if ((loom_dev_get_ext_qwen4()->hc_up_mix_fp8_splitk16_bf16 ? loom_dev_get_ext_qwen4()->hc_up_mix_fp8_splitk16_bf16(stream, dhn.ptr, static_cast<const float*>(dpart.ptr), static_cast<const float*>(dsc.ptr), DS, dup.ptr, dupsf.ptr, T, HC, D, LR, do1.ptr, dinj1.ptr) : -1) != 0 ||
+              (loom_dev_get_ext_qwen4()->hc_up_mix_fp8_splitk16_prequant_bf16 ? loom_dev_get_ext_qwen4()->hc_up_mix_fp8_splitk16_prequant_bf16(stream, dhn.ptr, static_cast<const float*>(dpart.ptr), static_cast<const float*>(dsc.ptr), DS, dup.ptr, dupsf.ptr, T, HC, D, LR, dtmp.ptr, do2.ptr, dinj2.ptr) : -1) != 0) {
             std::fprintf(stderr, "FAIL [20h-f] hc_up_mix_fp8_splitk16_prequant T=%d exec\n", T);
             return 1;
           }
@@ -3867,21 +3607,8 @@ int main() {
           drs.upload(hrslots.data(), hrslots.size() * 4);
           dt2s.upload(ht2s.data(), ht2s.size() * 4);
           dpos.upload(hpos.data(), hpos.size() * 4);
-          if (loom_dev_qsa_indexer_score_topk_paged(stream, dqi.ptr, dgrp.ptr,
-                                                    static_cast<const int32_t*>(dpt.ptr),
-                                                    static_cast<const int32_t*>(drs.ptr),
-                                                    static_cast<const int32_t*>(dt2s.ptr),
-                                                    static_cast<const int32_t*>(dpos.ptr),
-                                                    MAX_P, PS, BT, 0, IDX_H, IDX_D, R, BUDGET, nullptr,
-                                                    static_cast<int32_t*>(dtk_smem.ptr)) != 0 ||
-              loom_dev_qsa_indexer_score_topk_paged(stream, dqi.ptr, dgrp.ptr,
-                                                    static_cast<const int32_t*>(dpt.ptr),
-                                                    static_cast<const int32_t*>(drs.ptr),
-                                                    static_cast<const int32_t*>(dt2s.ptr),
-                                                    static_cast<const int32_t*>(dpos.ptr),
-                                                    MAX_P, PS, BT, MAX_G, IDX_H, IDX_D, R, BUDGET,
-                                                    static_cast<uint32_t*>(dkeys.ptr),
-                                                    static_cast<int32_t*>(dtk_glob.ptr)) != 0) {
+          if (loom::runtime::call_desc(loom_dev_get_ext_qwen4()->qsa_indexer_score_topk_paged, stream, LoomQsaIndexerPagedDesc{.q_idx_bf16 = dqi.ptr, .k_grp_pool_bf16 = dgrp.ptr, .req_page_table = static_cast<const int32_t*>(dpt.ptr), .req_slots = static_cast<const int32_t*>(drs.ptr), .token_to_seq = static_cast<const int32_t*>(dt2s.ptr), .q_positions_dev = static_cast<const int32_t*>(dpos.ptr), .max_pages_per_seq = MAX_P, .page_size = PS, .num_q_tokens = BT, .max_groups_cap = 0, .index_n_heads = IDX_H, .index_head_dim = IDX_D, .compress_ratio = R, .token_budget = BUDGET, .keys_scratch_dev = nullptr, .out_topk_indices = static_cast<int32_t*>(dtk_smem.ptr)}) != 0 ||
+              loom::runtime::call_desc(loom_dev_get_ext_qwen4()->qsa_indexer_score_topk_paged, stream, LoomQsaIndexerPagedDesc{.q_idx_bf16 = dqi.ptr, .k_grp_pool_bf16 = dgrp.ptr, .req_page_table = static_cast<const int32_t*>(dpt.ptr), .req_slots = static_cast<const int32_t*>(drs.ptr), .token_to_seq = static_cast<const int32_t*>(dt2s.ptr), .q_positions_dev = static_cast<const int32_t*>(dpos.ptr), .max_pages_per_seq = MAX_P, .page_size = PS, .num_q_tokens = BT, .max_groups_cap = MAX_G, .index_n_heads = IDX_H, .index_head_dim = IDX_D, .compress_ratio = R, .token_budget = BUDGET, .keys_scratch_dev = static_cast<uint32_t*>(dkeys.ptr), .out_topk_indices = static_cast<int32_t*>(dtk_glob.ptr)}) != 0) {
             std::fprintf(stderr, "FAIL [20h-g] tiled8 paged indexer exec mode=%d\n", mode);
             return 1;
           }
@@ -3914,8 +3641,7 @@ int main() {
         dvsf.alloc(static_cast<size_t>(NUM_P) * PS * Hkv * (HD / 32) * 2);
         dslots_all.upload(hslots_all.data(), hslots_all.size() * 4);
         dws.alloc(static_cast<size_t>(BT) * Hq * 16 * 258 * sizeof(float));
-        if (loom_dev_quantize_scatter_kv_fp8(stream, dkbf.ptr, dvbf.ptr, static_cast<const int32_t*>(dslots_all.ptr),
-                                             NUM_P * PS, Hkv, HD, dkfp8.ptr, dksf.ptr, dvfp8.ptr, dvsf.ptr) != 0) {
+        if (loom_dev_get_ext_qwen4()->quantize_scatter_kv_fp8(stream, dkbf.ptr, dvbf.ptr, static_cast<const int32_t*>(dslots_all.ptr), NUM_P * PS, Hkv, HD, dkfp8.ptr, dksf.ptr, dvfp8.ptr, dvsf.ptr) != 0) {
           std::fprintf(stderr, "FAIL [20h-g] quantize_scatter_kv_fp8 exec\n");
           return 1;
         }
@@ -3949,25 +3675,11 @@ int main() {
             sh.l1_num_pages = l1_pages;
             sh.page_size = PS;
             const int rc_ref = fp8_kv
-                ? loom_dev_gqa_attn_paged_fp8_shuttle(stream, dq.ptr, &sh, static_cast<const int32_t*>(dpt.ptr),
-                                                       static_cast<const int32_t*>(drs.ptr), static_cast<const int32_t*>(dt2s.ptr),
-                                                       static_cast<const int32_t*>(dpos8.ptr), static_cast<const int32_t*>(dtk_glob.ptr),
-                                                       OUT_W, BUDGET, MAX_P, BT, Hq, Hkv, HD, sc, do_ref.ptr)
-                : loom_dev_gqa_attn_paged_bf16_shuttle(stream, dq.ptr, &sh, static_cast<const int32_t*>(dpt.ptr),
-                                                       static_cast<const int32_t*>(drs.ptr), static_cast<const int32_t*>(dt2s.ptr),
-                                                       static_cast<const int32_t*>(dpos8.ptr), static_cast<const int32_t*>(dtk_glob.ptr),
-                                                       OUT_W, BUDGET, MAX_P, BT, Hq, Hkv, HD, sc, do_ref.ptr);
+                ? loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_paged_fp8_shuttle, stream, LoomGqaPagedDesc{.q_bf16 = dq.ptr, .shuttle = &sh, .req_page_table = static_cast<const int32_t*>(dpt.ptr), .req_slots = static_cast<const int32_t*>(drs.ptr), .token_to_seq = static_cast<const int32_t*>(dt2s.ptr), .q_positions_dev = static_cast<const int32_t*>(dpos8.ptr), .topk_indices_opt = static_cast<const int32_t*>(dtk_glob.ptr), .topk_width = OUT_W, .sparse_budget = BUDGET, .max_pages_per_seq = MAX_P, .num_q_tokens = BT, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .attn_scale = sc, .out_bf16 = do_ref.ptr})
+                : loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_paged_bf16_shuttle, stream, LoomGqaPagedDesc{.q_bf16 = dq.ptr, .shuttle = &sh, .req_page_table = static_cast<const int32_t*>(dpt.ptr), .req_slots = static_cast<const int32_t*>(drs.ptr), .token_to_seq = static_cast<const int32_t*>(dt2s.ptr), .q_positions_dev = static_cast<const int32_t*>(dpos8.ptr), .topk_indices_opt = static_cast<const int32_t*>(dtk_glob.ptr), .topk_width = OUT_W, .sparse_budget = BUDGET, .max_pages_per_seq = MAX_P, .num_q_tokens = BT, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .attn_scale = sc, .out_bf16 = do_ref.ptr});
             if (rc_ref != 0 ||
-                loom_dev_gqa_attn_paged_splitk_shuttle(stream, dq.ptr, &sh, static_cast<const int32_t*>(dpt.ptr),
-                                                       static_cast<const int32_t*>(drs.ptr), static_cast<const int32_t*>(dt2s.ptr),
-                                                       static_cast<const int32_t*>(dpos8.ptr), static_cast<const int32_t*>(dtk_glob.ptr),
-                                                       OUT_W, BUDGET, MAX_P, BT, Hq, Hkv, HD, sc, fp8_kv, 16,
-                                                       static_cast<float*>(dws.ptr), do_sp8.ptr) != 0 ||
-                loom_dev_gqa_attn_paged_splitk_shuttle(stream, dq.ptr, &sh, static_cast<const int32_t*>(dpt.ptr),
-                                                       static_cast<const int32_t*>(drs.ptr), static_cast<const int32_t*>(dt2s.ptr),
-                                                       static_cast<const int32_t*>(dpos8.ptr), static_cast<const int32_t*>(dtk_glob.ptr),
-                                                       OUT_W, BUDGET, MAX_P, 1, Hq, Hkv, HD, sc, fp8_kv, 16,
-                                                       static_cast<float*>(dws.ptr), do_sp1.ptr) != 0) {
+                loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_paged_splitk_shuttle, stream, LoomGqaPagedDesc{.q_bf16 = dq.ptr, .shuttle = &sh, .req_page_table = static_cast<const int32_t*>(dpt.ptr), .req_slots = static_cast<const int32_t*>(drs.ptr), .token_to_seq = static_cast<const int32_t*>(dt2s.ptr), .q_positions_dev = static_cast<const int32_t*>(dpos8.ptr), .topk_indices_opt = static_cast<const int32_t*>(dtk_glob.ptr), .topk_width = OUT_W, .sparse_budget = BUDGET, .max_pages_per_seq = MAX_P, .num_q_tokens = BT, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .attn_scale = sc, .fp8_kv = fp8_kv, .split_k = 16, .split_workspace_f32 = static_cast<float*>(dws.ptr), .out_bf16 = do_sp8.ptr}) != 0 ||
+                loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_paged_splitk_shuttle, stream, LoomGqaPagedDesc{.q_bf16 = dq.ptr, .shuttle = &sh, .req_page_table = static_cast<const int32_t*>(dpt.ptr), .req_slots = static_cast<const int32_t*>(drs.ptr), .token_to_seq = static_cast<const int32_t*>(dt2s.ptr), .q_positions_dev = static_cast<const int32_t*>(dpos8.ptr), .topk_indices_opt = static_cast<const int32_t*>(dtk_glob.ptr), .topk_width = OUT_W, .sparse_budget = BUDGET, .max_pages_per_seq = MAX_P, .num_q_tokens = 1, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .attn_scale = sc, .fp8_kv = fp8_kv, .split_k = 16, .split_workspace_f32 = static_cast<float*>(dws.ptr), .out_bf16 = do_sp1.ptr}) != 0) {
               std::fprintf(stderr, "FAIL [20h-g] splitk paged attn exec fp8=%d l2=%d\n", fp8_kv, has_l2);
               return 1;
             }
@@ -4001,23 +3713,11 @@ int main() {
               sv_c.k_sf_l1 = fp8_kv ? dksf.ptr : nullptr;
               sv_c.v_sf_l1 = fp8_kv ? dvsf.ptr : nullptr;
               const int rc_c_ref = fp8_kv
-                  ? loom_dev_gqa_attn_fp8(stream, dq.ptr, sv_c.k_l1, sv_c.k_sf_l1, sv_c.v_l1, sv_c.v_sf_l1,
-                                          static_cast<const int32_t*>(dpos8.ptr), static_cast<const int32_t*>(dtk_glob.ptr),
-                                          OUT_W, BT, 0, Hq, Hkv, HD, sc, do_ref.ptr)
-                  : loom_dev_gqa_attn_bf16(stream, dq.ptr, sv_c.k_l1, sv_c.v_l1,
-                                           static_cast<const int32_t*>(dpos8.ptr), static_cast<const int32_t*>(dtk_glob.ptr),
-                                           OUT_W, BT, 0, Hq, Hkv, HD, sc, do_ref.ptr);
+                  ? loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_fp8, stream, LoomGqaAttnDesc{.q_bf16 = dq.ptr, .k_cache = sv_c.k_l1, .k_sf_cache = sv_c.k_sf_l1, .v_cache = sv_c.v_l1, .v_sf_cache = sv_c.v_sf_l1, .q_positions_dev = static_cast<const int32_t*>(dpos8.ptr), .topk_indices_opt = static_cast<const int32_t*>(dtk_glob.ptr), .topk_width = OUT_W, .num_q_tokens = BT, .kv_len = 0, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .attn_scale = sc, .out_bf16 = do_ref.ptr})
+                  : loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_bf16, stream, LoomGqaAttnDesc{.q_bf16 = dq.ptr, .k_cache = sv_c.k_l1, .v_cache = sv_c.v_l1, .q_positions_dev = static_cast<const int32_t*>(dpos8.ptr), .topk_indices_opt = static_cast<const int32_t*>(dtk_glob.ptr), .topk_width = OUT_W, .num_q_tokens = BT, .kv_len = 0, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .attn_scale = sc, .out_bf16 = do_ref.ptr});
               if (rc_c_ref != 0 ||
-                  loom_dev_gqa_attn_paged_splitk_shuttle(stream, dq.ptr, &sv_c, nullptr, nullptr, nullptr,
-                                                         static_cast<const int32_t*>(dpos8.ptr),
-                                                         static_cast<const int32_t*>(dtk_glob.ptr),
-                                                         OUT_W, BUDGET, 0, BT, Hq, Hkv, HD, sc, fp8_kv, 16,
-                                                         static_cast<float*>(dws.ptr), do_sp8.ptr) != 0 ||
-                  loom_dev_gqa_attn_paged_splitk_shuttle(stream, dq.ptr, &sv_c, nullptr, nullptr, nullptr,
-                                                         static_cast<const int32_t*>(dpos8.ptr),
-                                                         static_cast<const int32_t*>(dtk_glob.ptr),
-                                                         OUT_W, BUDGET, 0, 1, Hq, Hkv, HD, sc, fp8_kv, 16,
-                                                         static_cast<float*>(dws.ptr), do_sp1.ptr) != 0) {
+                  loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_paged_splitk_shuttle, stream, LoomGqaPagedDesc{.q_bf16 = dq.ptr, .shuttle = &sv_c, .req_page_table = nullptr, .req_slots = nullptr, .token_to_seq = nullptr, .q_positions_dev = static_cast<const int32_t*>(dpos8.ptr), .topk_indices_opt = static_cast<const int32_t*>(dtk_glob.ptr), .topk_width = OUT_W, .sparse_budget = BUDGET, .max_pages_per_seq = 0, .num_q_tokens = BT, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .attn_scale = sc, .fp8_kv = fp8_kv, .split_k = 16, .split_workspace_f32 = static_cast<float*>(dws.ptr), .out_bf16 = do_sp8.ptr}) != 0 ||
+                  loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_paged_splitk_shuttle, stream, LoomGqaPagedDesc{.q_bf16 = dq.ptr, .shuttle = &sv_c, .req_page_table = nullptr, .req_slots = nullptr, .token_to_seq = nullptr, .q_positions_dev = static_cast<const int32_t*>(dpos8.ptr), .topk_indices_opt = static_cast<const int32_t*>(dtk_glob.ptr), .topk_width = OUT_W, .sparse_budget = BUDGET, .max_pages_per_seq = 0, .num_q_tokens = 1, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .attn_scale = sc, .fp8_kv = fp8_kv, .split_k = 16, .split_workspace_f32 = static_cast<float*>(dws.ptr), .out_bf16 = do_sp1.ptr}) != 0) {
                 std::fprintf(stderr, "FAIL [20h-g] splitk contiguous attn exec fp8=%d\n", fp8_kv);
                 return 1;
               }
@@ -4088,17 +3788,10 @@ int main() {
               int rc_ref = 0;
               if (p + 1 <= BUDGET) {
                 rc_ref = fp8_kv
-                    ? loom_dev_gqa_attn_paged_fp8_shuttle(stream, q_row, &sh, static_cast<const int32_t*>(dpt.ptr),
-                                                          static_cast<const int32_t*>(drs.ptr), t2s_row, pos_row,
-                                                          nullptr, 0, BUDGET, MAX_P, 1, Hq, Hkv, HD, sc, do_row1.ptr)
-                    : loom_dev_gqa_attn_paged_bf16_shuttle(stream, q_row, &sh, static_cast<const int32_t*>(dpt.ptr),
-                                                           static_cast<const int32_t*>(drs.ptr), t2s_row, pos_row,
-                                                           nullptr, 0, BUDGET, MAX_P, 1, Hq, Hkv, HD, sc, do_row1.ptr);
+                    ? loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_paged_fp8_shuttle, stream, LoomGqaPagedDesc{.q_bf16 = q_row, .shuttle = &sh, .req_page_table = static_cast<const int32_t*>(dpt.ptr), .req_slots = static_cast<const int32_t*>(drs.ptr), .token_to_seq = t2s_row, .q_positions_dev = pos_row, .topk_indices_opt = nullptr, .topk_width = 0, .sparse_budget = BUDGET, .max_pages_per_seq = MAX_P, .num_q_tokens = 1, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .attn_scale = sc, .out_bf16 = do_row1.ptr})
+                    : loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_paged_bf16_shuttle, stream, LoomGqaPagedDesc{.q_bf16 = q_row, .shuttle = &sh, .req_page_table = static_cast<const int32_t*>(dpt.ptr), .req_slots = static_cast<const int32_t*>(drs.ptr), .token_to_seq = t2s_row, .q_positions_dev = pos_row, .topk_indices_opt = nullptr, .topk_width = 0, .sparse_budget = BUDGET, .max_pages_per_seq = MAX_P, .num_q_tokens = 1, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .attn_scale = sc, .out_bf16 = do_row1.ptr});
               } else {
-                rc_ref = loom_dev_gqa_attn_paged_splitk_shuttle(
-                    stream, q_row, &sh, static_cast<const int32_t*>(dpt.ptr),
-                    static_cast<const int32_t*>(drs.ptr), t2s_row, pos_row, tk_row, OUT_W, BUDGET, MAX_P,
-                    1, Hq, Hkv, HD, sc, fp8_kv, 16, static_cast<float*>(dws.ptr), do_row1.ptr);
+                rc_ref = loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_paged_splitk_shuttle, stream, LoomGqaPagedDesc{.q_bf16 = q_row, .shuttle = &sh, .req_page_table = static_cast<const int32_t*>(dpt.ptr), .req_slots = static_cast<const int32_t*>(drs.ptr), .token_to_seq = t2s_row, .q_positions_dev = pos_row, .topk_indices_opt = tk_row, .topk_width = OUT_W, .sparse_budget = BUDGET, .max_pages_per_seq = MAX_P, .num_q_tokens = 1, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .attn_scale = sc, .fp8_kv = fp8_kv, .split_k = 16, .split_workspace_f32 = static_cast<float*>(dws.ptr), .out_bf16 = do_row1.ptr});
               }
               std::fill(hrow_want.begin(), hrow_want.end(), static_cast<uint16_t>(0xBEEFu));
               if (rc_ref != 0 ||
@@ -4120,14 +3813,7 @@ int main() {
             return true;
           };
 
-          if (loom_dev_qsa_indexer_score_topk_paged(stream, dqi.ptr, dgrp.ptr,
-                                                    static_cast<const int32_t*>(dpt.ptr),
-                                                    static_cast<const int32_t*>(drs.ptr),
-                                                    static_cast<const int32_t*>(dt2s_mix.ptr),
-                                                    static_cast<const int32_t*>(dpos_mix.ptr),
-                                                    MAX_P, PS, BT, MAX_G, IDX_H, IDX_D, R, BUDGET,
-                                                    static_cast<uint32_t*>(dkeys.ptr),
-                                                    static_cast<int32_t*>(dtk_mix.ptr)) != 0) {
+          if (loom::runtime::call_desc(loom_dev_get_ext_qwen4()->qsa_indexer_score_topk_paged, stream, LoomQsaIndexerPagedDesc{.q_idx_bf16 = dqi.ptr, .k_grp_pool_bf16 = dgrp.ptr, .req_page_table = static_cast<const int32_t*>(dpt.ptr), .req_slots = static_cast<const int32_t*>(drs.ptr), .token_to_seq = static_cast<const int32_t*>(dt2s_mix.ptr), .q_positions_dev = static_cast<const int32_t*>(dpos_mix.ptr), .max_pages_per_seq = MAX_P, .page_size = PS, .num_q_tokens = BT, .max_groups_cap = MAX_G, .index_n_heads = IDX_H, .index_head_dim = IDX_D, .compress_ratio = R, .token_budget = BUDGET, .keys_scratch_dev = static_cast<uint32_t*>(dkeys.ptr), .out_topk_indices = static_cast<int32_t*>(dtk_mix.ptr)}) != 0) {
             std::fprintf(stderr, "FAIL [20h-h] mixed indexer exec\n");
             return 1;
           }
@@ -4152,13 +3838,7 @@ int main() {
               sh.page_size = PS;
               std::vector<uint16_t> hmix(static_cast<size_t>(BT) * Hq * HD, 0xBEEFu);
               if (loom_cuda_memset(stream, do_mix.ptr, 0x5A, hmix.size() * 2) != 0 ||
-                  loom_dev_gqa_attn_paged_mixed_splitk_shuttle(stream, dq.ptr, &sh, static_cast<const int32_t*>(dpt.ptr),
-                                                               static_cast<const int32_t*>(drs.ptr),
-                                                               static_cast<const int32_t*>(dt2s_mix.ptr),
-                                                               static_cast<const int32_t*>(dpos_mix.ptr),
-                                                               static_cast<const int32_t*>(dtk_mix.ptr),
-                                                               OUT_W, BUDGET, MAX_P, BT, Hq, Hkv, HD, sc, fp8_kv, 16,
-                                                               static_cast<float*>(dws.ptr), do_mix.ptr) != 0 ||
+                  loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_paged_mixed_splitk_shuttle, stream, LoomGqaPagedDesc{.q_bf16 = dq.ptr, .shuttle = &sh, .req_page_table = static_cast<const int32_t*>(dpt.ptr), .req_slots = static_cast<const int32_t*>(drs.ptr), .token_to_seq = static_cast<const int32_t*>(dt2s_mix.ptr), .q_positions_dev = static_cast<const int32_t*>(dpos_mix.ptr), .topk_indices_opt = static_cast<const int32_t*>(dtk_mix.ptr), .topk_width = OUT_W, .sparse_budget = BUDGET, .max_pages_per_seq = MAX_P, .num_q_tokens = BT, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .attn_scale = sc, .fp8_kv = fp8_kv, .split_k = 16, .split_workspace_f32 = static_cast<float*>(dws.ptr), .out_bf16 = do_mix.ptr}) != 0 ||
                   loom_cuda_memcpy_d2h(stream, hmix.data(), do_mix.ptr, hmix.size() * 2) != 0 ||
                   loom_cuda_stream_sync(stream) != 0) {
                 std::fprintf(stderr, "FAIL [20h-h] mixed splitk exec/d2h fp8=%d l2=%d\n", fp8_kv, has_l2);
@@ -4178,12 +3858,7 @@ int main() {
                   std::fprintf(stderr, "FAIL [20h-h] mixed splitk graph begin_capture\n");
                   return 1;
                 }
-                const int cap_rc = loom_dev_gqa_attn_paged_mixed_splitk_shuttle(
-                    stream, dq.ptr, &sh, static_cast<const int32_t*>(dpt.ptr),
-                    static_cast<const int32_t*>(drs.ptr), static_cast<const int32_t*>(dt2s_mix.ptr),
-                    static_cast<const int32_t*>(dpos_mix.ptr), static_cast<const int32_t*>(dtk_mix.ptr),
-                    OUT_W, BUDGET, MAX_P, BT, Hq, Hkv, HD, sc, fp8_kv, 16,
-                    static_cast<float*>(dws.ptr), do_mix.ptr);
+                const int cap_rc = loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_paged_mixed_splitk_shuttle, stream, LoomGqaPagedDesc{.q_bf16 = dq.ptr, .shuttle = &sh, .req_page_table = static_cast<const int32_t*>(dpt.ptr), .req_slots = static_cast<const int32_t*>(drs.ptr), .token_to_seq = static_cast<const int32_t*>(dt2s_mix.ptr), .q_positions_dev = static_cast<const int32_t*>(dpos_mix.ptr), .topk_indices_opt = static_cast<const int32_t*>(dtk_mix.ptr), .topk_width = OUT_W, .sparse_budget = BUDGET, .max_pages_per_seq = MAX_P, .num_q_tokens = BT, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .attn_scale = sc, .fp8_kv = fp8_kv, .split_k = 16, .split_workspace_f32 = static_cast<float*>(dws.ptr), .out_bf16 = do_mix.ptr});
                 const int end_rc = loom_cuda_graph_end_capture(stream, &gg.exec);
                 if (cap_rc != 0 || end_rc != 0 || !gg.exec) {
                   std::fprintf(stderr, "FAIL [20h-h] mixed splitk graph capture rc=%d end=%d\n", cap_rc, end_rc);
@@ -4192,14 +3867,7 @@ int main() {
                 std::fill(hmix.begin(), hmix.end(), static_cast<uint16_t>(0xBEEFu));
                 if (loom_cuda_memcpy_h2d(stream, dpos_mix.ptr, hpos_mix2.data(), hpos_mix2.size() * 4) != 0 ||
                     loom_cuda_memcpy_h2d(stream, dt2s_mix.ptr, ht2s_mix2.data(), ht2s_mix2.size() * 4) != 0 ||
-                    loom_dev_qsa_indexer_score_topk_paged(stream, dqi.ptr, dgrp.ptr,
-                                                          static_cast<const int32_t*>(dpt.ptr),
-                                                          static_cast<const int32_t*>(drs.ptr),
-                                                          static_cast<const int32_t*>(dt2s_mix.ptr),
-                                                          static_cast<const int32_t*>(dpos_mix.ptr),
-                                                          MAX_P, PS, BT, MAX_G, IDX_H, IDX_D, R, BUDGET,
-                                                          static_cast<uint32_t*>(dkeys.ptr),
-                                                          static_cast<int32_t*>(dtk_mix.ptr)) != 0 ||
+                    loom::runtime::call_desc(loom_dev_get_ext_qwen4()->qsa_indexer_score_topk_paged, stream, LoomQsaIndexerPagedDesc{.q_idx_bf16 = dqi.ptr, .k_grp_pool_bf16 = dgrp.ptr, .req_page_table = static_cast<const int32_t*>(dpt.ptr), .req_slots = static_cast<const int32_t*>(drs.ptr), .token_to_seq = static_cast<const int32_t*>(dt2s_mix.ptr), .q_positions_dev = static_cast<const int32_t*>(dpos_mix.ptr), .max_pages_per_seq = MAX_P, .page_size = PS, .num_q_tokens = BT, .max_groups_cap = MAX_G, .index_n_heads = IDX_H, .index_head_dim = IDX_D, .compress_ratio = R, .token_budget = BUDGET, .keys_scratch_dev = static_cast<uint32_t*>(dkeys.ptr), .out_topk_indices = static_cast<int32_t*>(dtk_mix.ptr)}) != 0 ||
                     loom_cuda_memset(stream, do_mix.ptr, 0x5A, hmix.size() * 2) != 0 ||
                     loom_cuda_graph_launch(gg.exec, stream) != 0 ||
                     loom_cuda_memcpy_d2h(stream, hmix.data(), do_mix.ptr, hmix.size() * 2) != 0 ||
@@ -4232,13 +3900,8 @@ int main() {
           ddf_pos.upload(df_pos.data(), df_pos.size() * 4);
           ddf_ref.alloc(static_cast<size_t>(BT) * Hq * HD * 2);
           ddf_tc.alloc(static_cast<size_t>(BT) * Hq * HD * 2);
-          if (loom_dev_gqa_attn_dflash_ring_bf16(stream, dq.ptr, dkbf.ptr, dvbf.ptr,
-                                                 static_cast<const int32_t*>(ddf_pos.ptr), BT, kv_len_arg,
-                                                 ring_cap, swa_win, Hq, Hkv, HD, sc, ddf_ref.ptr) != 0 ||
-              loom_dev_gqa_attn_dflash_ring_tc_splitk_bf16(stream, dq.ptr, dkbf.ptr, dvbf.ptr,
-                                                           static_cast<const int32_t*>(ddf_pos.ptr), BT, kv_len_arg,
-                                                           ring_cap, swa_win, Hq, Hkv, HD, sc, 16,
-                                                           static_cast<float*>(dws.ptr), ddf_tc.ptr) != 0) {
+          if (loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_dflash_ring_bf16, stream, LoomGqaAttnDesc{.q_bf16 = dq.ptr, .k_cache = dkbf.ptr, .v_cache = dvbf.ptr, .q_positions_dev = static_cast<const int32_t*>(ddf_pos.ptr), .num_q_tokens = BT, .kv_len = kv_len_arg, .kv_ring_cap = ring_cap, .swa_window = swa_win, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .attn_scale = sc, .out_bf16 = ddf_ref.ptr}) != 0 ||
+              loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_dflash_ring_tc_splitk_bf16, stream, LoomGqaAttnDesc{.q_bf16 = dq.ptr, .k_cache = dkbf.ptr, .v_cache = dvbf.ptr, .q_positions_dev = static_cast<const int32_t*>(ddf_pos.ptr), .num_q_tokens = BT, .kv_len = kv_len_arg, .kv_ring_cap = ring_cap, .swa_window = swa_win, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .attn_scale = sc, .split_k = 16, .split_workspace_f32 = static_cast<float*>(dws.ptr), .out_bf16 = ddf_tc.ptr}) != 0) {
             std::fprintf(stderr, "FAIL [20h-g] dflash tc splitk exec case=%d\n", df_case);
             return 1;
           }
@@ -4282,9 +3945,7 @@ int main() {
       LoomSpecPipeState got{};
       if (loom_cuda_memcpy_h2d(stream, dv.ptr, sc.verify, sizeof(sc.verify)) != 0 ||
           loom_cuda_memcpy_h2d(stream, da.ptr, sc.argmax, sizeof(sc.argmax)) != 0 ||
-          loom_dev_spec_greedy_accept(stream, static_cast<const int32_t*>(da.ptr),
-                                      static_cast<const int32_t*>(dv.ptr), sc.k, sc.start_pos,
-                                      static_cast<LoomSpecPipeState*>(ds.ptr)) != 0 ||
+          loom_dev_get_ext_qwen4()->spec_greedy_accept(stream, static_cast<const int32_t*>(da.ptr), static_cast<const int32_t*>(dv.ptr), sc.k, sc.start_pos, static_cast<LoomSpecPipeState*>(ds.ptr)) != 0 ||
           loom_cuda_memcpy_d2h(stream, &got, ds.ptr, sizeof(got)) != 0 ||
           loom_cuda_stream_sync(stream) != 0) {
         std::fprintf(stderr, "FAIL [21a] spec_greedy_accept exec case=%d\n", ci);
@@ -4317,49 +3978,6 @@ int main() {
       }
     }
 
-    /* 21b. Mechanism #2 (0-ULP): Metal UMA bounded atomic-spin gated CB pre-submission + clean settle. */
-    if (loom_device_backend_kind() == LOOM_DEVICE_BACKEND_METAL) {
-      DevBuf d_tok, d_stat;
-      d_tok.alloc(sizeof(int32_t));
-      d_stat.alloc(sizeof(uint32_t));
-      for (int32_t round = 0; round < 3; ++round) {
-        const int32_t expected_tok = 12345 + round * 1001;
-        if (loom_metal_gate_begin(stream, static_cast<int32_t*>(d_tok.ptr),
-                                  static_cast<uint32_t*>(d_stat.ptr), 5000000u) != 0) {
-          std::fprintf(stderr, "FAIL [21b] metal_gate_begin round=%d\n", round);
-          return 1;
-        }
-        /* Pre-submit the gated command buffer onto the GPU queue before releasing the UMA gate word! */
-        (void)loom_cuda_stream_query(stream);
-        if (loom_metal_gate_release(stream, expected_tok) != 0 ||
-            loom_metal_gate_settle(stream) != 0) {
-          std::fprintf(stderr, "FAIL [21b] metal_gate_release/settle round=%d\n", round);
-          return 1;
-        }
-        const int32_t got_tok = *static_cast<const int32_t*>(d_tok.ptr);
-        const uint32_t got_stat = *static_cast<const uint32_t*>(d_stat.ptr);
-        if (got_stat != 1u || got_tok != expected_tok) {
-          std::fprintf(stderr, "FAIL [21b] metal_gate round=%d stat=%u tok=%d exp=%d\n",
-                       round, got_stat, got_tok, expected_tok);
-          ++g_fail;
-        }
-      }
-      /* Verify settling an armed unreleased gate + double-arm + bounds checks work cleanly without hanging. */
-      if (loom_metal_gate_release(stream, -1) == 0 ||
-          loom_metal_gate_release(stream, (1 << 20)) == 0) {
-        std::fprintf(stderr, "FAIL [21b] metal_gate_release accepted out-of-range token_id\n");
-        ++g_fail;
-      }
-      if (loom_metal_gate_begin(stream, static_cast<int32_t*>(d_tok.ptr),
-                                static_cast<uint32_t*>(d_stat.ptr), 5000000u) != 0 ||
-          loom_metal_gate_begin(stream, static_cast<int32_t*>(d_tok.ptr),
-                                static_cast<uint32_t*>(d_stat.ptr), 5000000u) != 0 ||
-          loom_metal_gate_settle(stream) != 0) {
-        std::fprintf(stderr, "FAIL [21b] metal_gate armed re-arm/settle\n");
-        return 1;
-      }
-    }
-
     /* 21c. Fused DFlash2 QKVG Prep + Ring KV Scatter parity (Metal & CUDA). */
     {
       constexpr int T = 4, Hq = 4, Hkv = 2, HD = 64, ROT = 32, RING = 16;
@@ -4380,10 +3998,7 @@ int main() {
       dg.alloc(T * Q_DIM * 2);
       dkc.alloc(RING * KV_DIM * 2);
       dvc.alloc(RING * KV_DIM * 2);
-      if (loom_dev_dflash_qkvg_prep_ring_bf16(stream, df.ptr, dqn.ptr, dkn.ptr,
-                                              static_cast<const int32_t*>(dpos.ptr),
-                                              T, Hq, Hkv, HD, ROT, RING, 1000000.0f, 1e-6f,
-                                              dq.ptr, dg.ptr, dkc.ptr, dvc.ptr) != 0) {
+      if (loom::runtime::call_desc(loom_dev_get_ext_qwen4()->dflash_qkvg_prep_ring_bf16, stream, LoomQkvPrepDesc{.fused_bf16 = df.ptr, .q_norm_w_bf16 = dqn.ptr, .k_norm_w_bf16 = dkn.ptr, .pos_dev = static_cast<const int32_t*>(dpos.ptr), .num_tokens = T, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .rotary_dim = ROT, .ring_cap = RING, .rope_theta = 1000000.0f, .eps = 1e-6f, .q_out_bf16 = dq.ptr, .gate_out_bf16 = dg.ptr, .k_out_bf16 = dkc.ptr, .v_out_bf16 = dvc.ptr}) != 0) {
         std::fprintf(stderr, "FAIL [21c] dflash_qkvg_prep_ring exec\n");
         return 1;
       }
@@ -4481,11 +4096,7 @@ int main() {
       dpos.upload(h_pos, sizeof(h_pos));
       dkeys.alloc(static_cast<size_t>(T) * NG * sizeof(uint32_t));
       dout.alloc(static_cast<size_t>(T) * OUT_W * sizeof(int32_t));
-      if (loom_dev_qsa_indexer_score_topk_global(stream, dq.ptr, dkg.ptr,
-                                                 static_cast<const int32_t*>(dpos.ptr),
-                                                 T, NG, NG, H, D, R, BUDGET,
-                                                 static_cast<uint32_t*>(dkeys.ptr),
-                                                 static_cast<int32_t*>(dout.ptr)) != 0) {
+      if (loom_dev_get_ext_qwen4()->qsa_indexer_score_topk_global(stream, dq.ptr, dkg.ptr, static_cast<const int32_t*>(dpos.ptr), T, NG, NG, H, D, R, BUDGET, static_cast<uint32_t*>(dkeys.ptr), static_cast<int32_t*>(dout.ptr)) != 0) {
         std::fprintf(stderr, "FAIL [21d] qsa_indexer_score_topk_global 131K exec\n");
         return 1;
       }
@@ -4563,11 +4174,7 @@ int main() {
         dpos.upload(h_pos.data(), h_pos.size() * sizeof(int32_t));
         dkeys.alloc(static_cast<size_t>(T) * NG * sizeof(uint32_t));
         dout.alloc(static_cast<size_t>(T) * OUT_W * sizeof(int32_t));
-        if (loom_dev_qsa_indexer_score_topk_global(stream, dq.ptr, dkg.ptr,
-                                                   static_cast<const int32_t*>(dpos.ptr),
-                                                   T, NG, NG, H, D, R, BUDGET,
-                                                   static_cast<uint32_t*>(dkeys.ptr),
-                                                   static_cast<int32_t*>(dout.ptr)) != 0) {
+        if (loom_dev_get_ext_qwen4()->qsa_indexer_score_topk_global(stream, dq.ptr, dkg.ptr, static_cast<const int32_t*>(dpos.ptr), T, NG, NG, H, D, R, BUDGET, static_cast<uint32_t*>(dkeys.ptr), static_cast<int32_t*>(dout.ptr)) != 0) {
           std::fprintf(stderr, "FAIL [21e] qsa_indexer_score_topk_global NG=%d exec\n", NG);
           return 1;
         }
@@ -4619,14 +4226,7 @@ int main() {
           dpt.upload(h_pt.data(), h_pt.size() * sizeof(int32_t));
           drs.upload(h_rslots, sizeof(h_rslots));
           dt2s.upload(h_t2s.data(), h_t2s.size() * sizeof(int32_t));
-          if (loom_dev_qsa_indexer_score_topk_paged(stream, dq.ptr, dkg_p.ptr,
-                                                    static_cast<const int32_t*>(dpt.ptr),
-                                                    static_cast<const int32_t*>(drs.ptr),
-                                                    static_cast<const int32_t*>(dt2s.ptr),
-                                                    static_cast<const int32_t*>(dpos.ptr),
-                                                    num_pages, PAGE_SIZE, T, NG, H, D, R, BUDGET,
-                                                    static_cast<uint32_t*>(dkeys.ptr),
-                                                    static_cast<int32_t*>(dout.ptr)) != 0) {
+          if (loom::runtime::call_desc(loom_dev_get_ext_qwen4()->qsa_indexer_score_topk_paged, stream, LoomQsaIndexerPagedDesc{.q_idx_bf16 = dq.ptr, .k_grp_pool_bf16 = dkg_p.ptr, .req_page_table = static_cast<const int32_t*>(dpt.ptr), .req_slots = static_cast<const int32_t*>(drs.ptr), .token_to_seq = static_cast<const int32_t*>(dt2s.ptr), .q_positions_dev = static_cast<const int32_t*>(dpos.ptr), .max_pages_per_seq = num_pages, .page_size = PAGE_SIZE, .num_q_tokens = T, .max_groups_cap = NG, .index_n_heads = H, .index_head_dim = D, .compress_ratio = R, .token_budget = BUDGET, .keys_scratch_dev = static_cast<uint32_t*>(dkeys.ptr), .out_topk_indices = static_cast<int32_t*>(dout.ptr)}) != 0) {
             std::fprintf(stderr, "FAIL [21e] paged global NG=%d exec\n", NG);
             return 1;
           }
@@ -4650,21 +4250,13 @@ int main() {
           dkeys_g.alloc(static_cast<size_t>(T) * NG * sizeof(uint32_t));
           dout_g.alloc(static_cast<size_t>(T) * OUT_W * sizeof(int32_t));
           /* Defensive bounds check: num_groups > keys_stride MUST fail cleanly instead of OOB GPU read! */
-          if (loom_dev_qsa_indexer_gemm_topk_global(stream, static_cast<const float*>(ddots.ptr),
-                                                    static_cast<const int32_t*>(dpos.ptr),
-                                                    T, NG + 1, NG, H, D, R, BUDGET,
-                                                    static_cast<uint32_t*>(dkeys_g.ptr),
-                                                    static_cast<int32_t*>(dout_g.ptr)) == 0) {
+          if (loom_dev_get_ext_qwen4()->qsa_indexer_gemm_topk_global(stream, static_cast<const float*>(ddots.ptr), static_cast<const int32_t*>(dpos.ptr), T, NG + 1, NG, H, D, R, BUDGET, static_cast<uint32_t*>(dkeys_g.ptr), static_cast<int32_t*>(dout_g.ptr)) == 0) {
             std::fprintf(stderr, "FAIL [21e] gemm_topk_global allowed num_groups > keys_stride!\n");
             ++g_fail;
           }
           if (loom_cuda_gemm_bf16_f32out(stream, dq.ptr, dkg.ptr, T * H, NG, D, 1.0f, 0.0f,
                                          static_cast<float*>(ddots.ptr)) != 0 ||
-              loom_dev_qsa_indexer_gemm_topk_global(stream, static_cast<const float*>(ddots.ptr),
-                                                    static_cast<const int32_t*>(dpos.ptr),
-                                                    T, NG, NG, H, D, R, BUDGET,
-                                                    static_cast<uint32_t*>(dkeys_g.ptr),
-                                                    static_cast<int32_t*>(dout_g.ptr)) != 0) {
+              loom_dev_get_ext_qwen4()->qsa_indexer_gemm_topk_global(stream, static_cast<const float*>(ddots.ptr), static_cast<const int32_t*>(dpos.ptr), T, NG, NG, H, D, R, BUDGET, static_cast<uint32_t*>(dkeys_g.ptr), static_cast<int32_t*>(dout_g.ptr)) != 0) {
             std::fprintf(stderr, "FAIL [21e] gemm_topk_global NG=%d exec\n", NG);
             return 1;
           }
@@ -4723,13 +4315,9 @@ int main() {
         d_grp_ref.alloc(static_cast<size_t>(D_I) * 2);
         const int32_t h_p4[4] = {G_TARGET * R_I, G_TARGET * R_I + 1, G_TARGET * R_I + 2, G_TARGET * R_I + 3};
         d_p4.upload(h_p4, sizeof(h_p4));
-        if (loom_dev_qsa_compress_groups_ring_bf16(stream, d_ring.ptr, d_kw.ptr, G_TARGET, 1, R_I, D_I, ROT_I,
-                                                   10000000.0f, 0, 1e-6f, RING_CAP, d_grp_ring.ptr) != 0 ||
-            loom_dev_qsa_compress_tail_groups_ring_bf16(stream, d_ring.ptr, d_kw.ptr,
-                                                        static_cast<const int32_t*>(d_p4.ptr), 4, R_I, D_I, ROT_I,
-                                                        10000000.0f, 0, 1e-6f, RING_CAP, d_grp_tail.ptr) != 0 ||
-            loom_dev_qsa_compress_groups_bf16(stream, d_lin.ptr, d_kw.ptr, 0, 1, R_I, D_I, ROT_I,
-                                              10000000.0f, G_TARGET * R_I, 1e-6f, d_grp_ref.ptr) != 0) {
+        if (loom_dev_get_ext_qwen4()->qsa_compress_groups_ring_bf16(stream, d_ring.ptr, d_kw.ptr, G_TARGET, 1, R_I, D_I, ROT_I, 10000000.0f, 0, 1e-6f, RING_CAP, d_grp_ring.ptr) != 0 ||
+            loom_dev_get_ext_qwen4()->qsa_compress_tail_groups_ring_bf16(stream, d_ring.ptr, d_kw.ptr, static_cast<const int32_t*>(d_p4.ptr), 4, R_I, D_I, ROT_I, 10000000.0f, 0, 1e-6f, RING_CAP, d_grp_tail.ptr) != 0 ||
+            loom_dev_get_ext_qwen4()->qsa_compress_groups_bf16(stream, d_lin.ptr, d_kw.ptr, 0, 1, R_I, D_I, ROT_I, 10000000.0f, G_TARGET * R_I, 1e-6f, d_grp_ref.ptr) != 0) {
           std::fprintf(stderr, "FAIL [21e] qsa_compress_groups_ring 1M exec\n");
           return 1;
         }
@@ -4762,8 +4350,7 @@ int main() {
         DevBuf dx, dpos;
         dx.upload(hx.data(), hx.size() * 2);
         dpos.upload(h_pos, sizeof(h_pos));
-        if (loom_dev_rope_neox_partial_bf16(stream, dx.ptr, static_cast<const int32_t*>(dpos.ptr),
-                                            T, Hq, HD, ROT, theta) != 0) {
+        if (loom_dev_get_ext_qwen4()->rope_neox_partial_bf16(stream, dx.ptr, static_cast<const int32_t*>(dpos.ptr), T, Hq, HD, ROT, theta) != 0) {
           std::fprintf(stderr, "FAIL [21e] 1M rope exec\n");
           return 1;
         }
@@ -4864,16 +4451,9 @@ int main() {
       d_out_dec.alloc(static_cast<size_t>(T_IDX) * OUT_W * sizeof(int32_t));
       d_out_fused.alloc(static_cast<size_t>(T_IDX) * OUT_W * sizeof(int32_t));
 
-      if (loom_dev_qsa_indexer_relu_sum_global(stream, static_cast<const float*>(d_dots.ptr),
-                                               static_cast<const int32_t*>(d_pos.ptr), T_IDX, NG, NG, H, D, R, BUDGET,
-                                               static_cast<uint32_t*>(d_keys.ptr)) != 0 ||
-          loom_dev_qsa_indexer_radix_select_global(stream, static_cast<const uint32_t*>(d_keys.ptr),
-                                                   static_cast<const int32_t*>(d_pos.ptr), T_IDX, NG, NG, R, BUDGET,
-                                                   static_cast<int32_t*>(d_out_dec.ptr)) != 0 ||
-          loom_dev_qsa_indexer_gemm_topk_global(stream, static_cast<const float*>(d_dots.ptr),
-                                                static_cast<const int32_t*>(d_pos.ptr), T_IDX, NG, NG, H, D, R, BUDGET,
-                                                static_cast<uint32_t*>(d_keys.ptr),
-                                                static_cast<int32_t*>(d_out_fused.ptr)) != 0) {
+      if (loom_dev_get_ext_qwen4()->qsa_indexer_relu_sum_global(stream, static_cast<const float*>(d_dots.ptr), static_cast<const int32_t*>(d_pos.ptr), T_IDX, NG, NG, H, D, R, BUDGET, static_cast<uint32_t*>(d_keys.ptr)) != 0 ||
+          loom_dev_get_ext_qwen4()->qsa_indexer_radix_select_global(stream, static_cast<const uint32_t*>(d_keys.ptr), static_cast<const int32_t*>(d_pos.ptr), T_IDX, NG, NG, R, BUDGET, static_cast<int32_t*>(d_out_dec.ptr)) != 0 ||
+          loom_dev_get_ext_qwen4()->qsa_indexer_gemm_topk_global(stream, static_cast<const float*>(d_dots.ptr), static_cast<const int32_t*>(d_pos.ptr), T_IDX, NG, NG, H, D, R, BUDGET, static_cast<uint32_t*>(d_keys.ptr), static_cast<int32_t*>(d_out_fused.ptr)) != 0) {
         std::fprintf(stderr, "FAIL [21g] decoupled qsa indexer exec\n");
         return 1;
       }
@@ -4978,29 +4558,12 @@ int main() {
       s_topk.alloc(static_cast<size_t>(T_Q) * TOPK_W * sizeof(int32_t));
       loom_cuda_memset(stream, s_remap.ptr, 0, kRemapG * sizeof(uint32_t));
 
-      if (loom_dev_quantize_scatter_kv_fp8(stream, dk.ptr, dv.ptr, static_cast<const int32_t*>(dkv_pos.ptr),
-                                           KV_LEN, Hkv, D, dk_fp8.ptr, dk_sf.ptr, dv_fp8.ptr, dv_sf.ptr) != 0 ||
-          loom_dev_gqa_attn_fp8(stream, dq.ptr, dk_fp8.ptr, dk_sf.ptr, dv_fp8.ptr, dv_sf.ptr,
-                                static_cast<const int32_t*>(dq_pos.ptr), static_cast<const int32_t*>(dtk.ptr),
-                                TOPK_W, T_Q, KV_LEN, Hq, Hkv, D, scale, do_ref.ptr) != 0 ||
+      if (loom_dev_get_ext_qwen4()->quantize_scatter_kv_fp8(stream, dk.ptr, dv.ptr, static_cast<const int32_t*>(dkv_pos.ptr), KV_LEN, Hkv, D, dk_fp8.ptr, dk_sf.ptr, dv_fp8.ptr, dv_sf.ptr) != 0 ||
+          loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_fp8, stream, LoomGqaAttnDesc{.q_bf16 = dq.ptr, .k_cache = dk_fp8.ptr, .k_sf_cache = dk_sf.ptr, .v_cache = dv_fp8.ptr, .v_sf_cache = dv_sf.ptr, .q_positions_dev = static_cast<const int32_t*>(dq_pos.ptr), .topk_indices_opt = static_cast<const int32_t*>(dtk.ptr), .topk_width = TOPK_W, .num_q_tokens = T_Q, .kv_len = KV_LEN, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = D, .attn_scale = scale, .out_bf16 = do_ref.ptr}) != 0 ||
           /* Case A: normal L1 staging (max_stage_groups = 128 >= total 65 groups) */
-          loom_dev_gqa_attn_staged_l2(stream, dq.ptr, dk_fp8.ptr, dk_sf.ptr, dv_fp8.ptr, dv_sf.ptr,
-                                      static_cast<const int32_t*>(dq_pos.ptr), static_cast<const int32_t*>(dtk.ptr),
-                                      TOPK_W, T_Q, KV_LEN, Hq, Hkv, D, scale, 1,
-                                      sk.ptr, s_ksf.ptr, sv.ptr, s_vsf.ptr,
-                                      static_cast<uint32_t*>(s_remap.ptr), kRemapG,
-                                      static_cast<int32_t*>(s_uniq.ptr), kCapG,
-                                      static_cast<uint32_t*>(s_meta.ptr), static_cast<int32_t*>(s_topk.ptr),
-                                      /*epoch_tag=*/1u, do_stg_ok.ptr) != 0 ||
+          loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_staged_l2, stream, LoomGqaStagedL2Desc{.q_bf16 = dq.ptr, .l2_k = dk_fp8.ptr, .l2_k_sf_opt = dk_sf.ptr, .l2_v = dv_fp8.ptr, .l2_v_sf_opt = dv_sf.ptr, .q_positions_dev = static_cast<const int32_t*>(dq_pos.ptr), .topk_indices_dev = static_cast<const int32_t*>(dtk.ptr), .topk_width = TOPK_W, .num_q_tokens = T_Q, .kv_len = KV_LEN, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = D, .attn_scale = scale, .fp8_kv = 1, .stage_k_l1 = sk.ptr, .stage_k_sf_l1_opt = s_ksf.ptr, .stage_v_l1 = sv.ptr, .stage_v_sf_l1_opt = s_vsf.ptr, .stage_remap_u32 = static_cast<uint32_t*>(s_remap.ptr), .stage_remap_cap = kRemapG, .stage_uniq_groups = static_cast<int32_t*>(s_uniq.ptr), .max_stage_groups = kCapG, .stage_meta_u32 = static_cast<uint32_t*>(s_meta.ptr), .stage_topk_i32 = static_cast<int32_t*>(s_topk.ptr), .epoch_tag = /*epoch_tag=*/1u, .out_bf16 = do_stg_ok.ptr}) != 0 ||
           /* Case B: forced overflow fallback (max_stage_groups = 4 < U -> zero-sync GPU L2 fallback!) */
-          loom_dev_gqa_attn_staged_l2(stream, dq.ptr, dk_fp8.ptr, dk_sf.ptr, dv_fp8.ptr, dv_sf.ptr,
-                                      static_cast<const int32_t*>(dq_pos.ptr), static_cast<const int32_t*>(dtk.ptr),
-                                      TOPK_W, T_Q, KV_LEN, Hq, Hkv, D, scale, 1,
-                                      sk.ptr, s_ksf.ptr, sv.ptr, s_vsf.ptr,
-                                      static_cast<uint32_t*>(s_remap.ptr), kRemapG,
-                                      static_cast<int32_t*>(s_uniq.ptr), /*max_stage_groups=*/4,
-                                      static_cast<uint32_t*>(s_meta.ptr), static_cast<int32_t*>(s_topk.ptr),
-                                      /*epoch_tag=*/2u, do_stg_ovf.ptr) != 0) {
+          loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_staged_l2, stream, LoomGqaStagedL2Desc{.q_bf16 = dq.ptr, .l2_k = dk_fp8.ptr, .l2_k_sf_opt = dk_sf.ptr, .l2_v = dv_fp8.ptr, .l2_v_sf_opt = dv_sf.ptr, .q_positions_dev = static_cast<const int32_t*>(dq_pos.ptr), .topk_indices_dev = static_cast<const int32_t*>(dtk.ptr), .topk_width = TOPK_W, .num_q_tokens = T_Q, .kv_len = KV_LEN, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = D, .attn_scale = scale, .fp8_kv = 1, .stage_k_l1 = sk.ptr, .stage_k_sf_l1_opt = s_ksf.ptr, .stage_v_l1 = sv.ptr, .stage_v_sf_l1_opt = s_vsf.ptr, .stage_remap_u32 = static_cast<uint32_t*>(s_remap.ptr), .stage_remap_cap = kRemapG, .stage_uniq_groups = static_cast<int32_t*>(s_uniq.ptr), .max_stage_groups = /*max_stage_groups=*/4, .stage_meta_u32 = static_cast<uint32_t*>(s_meta.ptr), .stage_topk_i32 = static_cast<int32_t*>(s_topk.ptr), .epoch_tag = /*epoch_tag=*/2u, .out_bf16 = do_stg_ovf.ptr}) != 0) {
         std::fprintf(stderr, "FAIL [21h] gqa_attn_staged_l2 exec\n");
         return 1;
       }
@@ -5030,41 +4593,11 @@ int main() {
       do_d.alloc(static_cast<size_t>(T_Q) * Hq * D * 2);
       do_e1.alloc(static_cast<size_t>(T_Q) * Hq * D * 2);
       do_e2.alloc(static_cast<size_t>(T_Q) * Hq * D * 2);
-      if (loom_dev_gqa_attn_fp8(stream, dq.ptr, dk_fp8.ptr, dk_sf.ptr, dv_fp8.ptr, dv_sf.ptr,
-                                static_cast<const int32_t*>(dq_pos_neg.ptr), static_cast<const int32_t*>(dtk.ptr),
-                                TOPK_W, T_Q, KV_LEN, Hq, Hkv, D, scale, do_ref_neg.ptr) != 0 ||
-          loom_dev_gqa_attn_staged_l2(stream, dq.ptr, dk_fp8.ptr, dk_sf.ptr, dv_fp8.ptr, dv_sf.ptr,
-                                      static_cast<const int32_t*>(dq_pos_neg.ptr), static_cast<const int32_t*>(dtk.ptr),
-                                      TOPK_W, T_Q, KV_LEN, Hq, Hkv, D, scale, 1,
-                                      sk.ptr, s_ksf.ptr, sv.ptr, s_vsf.ptr,
-                                      static_cast<uint32_t*>(s_remap.ptr), kRemapG,
-                                      static_cast<int32_t*>(s_uniq.ptr), /*max_stage_groups=*/70000,
-                                      static_cast<uint32_t*>(s_meta.ptr), static_cast<int32_t*>(s_topk.ptr),
-                                      /*epoch_tag=*/3u, do_c.ptr) != 0 ||
-          loom_dev_gqa_attn_staged_l2(stream, dq.ptr, dk_fp8.ptr, dk_sf.ptr, dv_fp8.ptr, dv_sf.ptr,
-                                      static_cast<const int32_t*>(dq_pos_neg.ptr), static_cast<const int32_t*>(dtk.ptr),
-                                      TOPK_W, T_Q, KV_LEN, Hq, Hkv, D, scale, 1,
-                                      sk.ptr, s_ksf.ptr, sv.ptr, s_vsf.ptr,
-                                      static_cast<uint32_t*>(s_remap.ptr), /*remap_cap=*/16,
-                                      static_cast<int32_t*>(s_uniq.ptr), kCapG,
-                                      static_cast<uint32_t*>(s_meta.ptr), static_cast<int32_t*>(s_topk.ptr),
-                                      /*epoch_tag=*/4u, do_d.ptr) != 0 ||
-          loom_dev_gqa_attn_staged_l2(stream, dq.ptr, dk_fp8.ptr, dk_sf.ptr, dv_fp8.ptr, dv_sf.ptr,
-                                      static_cast<const int32_t*>(dq_pos_neg.ptr), static_cast<const int32_t*>(dtk.ptr),
-                                      TOPK_W, T_Q, KV_LEN, Hq, Hkv, D, scale, 1,
-                                      sk.ptr, s_ksf.ptr, sv.ptr, s_vsf.ptr,
-                                      static_cast<uint32_t*>(s_remap.ptr), kRemapG,
-                                      static_cast<int32_t*>(s_uniq.ptr), kCapG,
-                                      static_cast<uint32_t*>(s_meta.ptr), static_cast<int32_t*>(s_topk.ptr),
-                                      /*epoch_tag=*/65534u, do_e1.ptr) != 0 ||
-          loom_dev_gqa_attn_staged_l2(stream, dq.ptr, dk_fp8.ptr, dk_sf.ptr, dv_fp8.ptr, dv_sf.ptr,
-                                      static_cast<const int32_t*>(dq_pos_neg.ptr), static_cast<const int32_t*>(dtk.ptr),
-                                      TOPK_W, T_Q, KV_LEN, Hq, Hkv, D, scale, 1,
-                                      sk.ptr, s_ksf.ptr, sv.ptr, s_vsf.ptr,
-                                      static_cast<uint32_t*>(s_remap.ptr), kRemapG,
-                                      static_cast<int32_t*>(s_uniq.ptr), kCapG,
-                                      static_cast<uint32_t*>(s_meta.ptr), static_cast<int32_t*>(s_topk.ptr),
-                                      /*epoch_tag=*/65535u, do_e2.ptr) != 0) {
+      if (loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_fp8, stream, LoomGqaAttnDesc{.q_bf16 = dq.ptr, .k_cache = dk_fp8.ptr, .k_sf_cache = dk_sf.ptr, .v_cache = dv_fp8.ptr, .v_sf_cache = dv_sf.ptr, .q_positions_dev = static_cast<const int32_t*>(dq_pos_neg.ptr), .topk_indices_opt = static_cast<const int32_t*>(dtk.ptr), .topk_width = TOPK_W, .num_q_tokens = T_Q, .kv_len = KV_LEN, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = D, .attn_scale = scale, .out_bf16 = do_ref_neg.ptr}) != 0 ||
+          loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_staged_l2, stream, LoomGqaStagedL2Desc{.q_bf16 = dq.ptr, .l2_k = dk_fp8.ptr, .l2_k_sf_opt = dk_sf.ptr, .l2_v = dv_fp8.ptr, .l2_v_sf_opt = dv_sf.ptr, .q_positions_dev = static_cast<const int32_t*>(dq_pos_neg.ptr), .topk_indices_dev = static_cast<const int32_t*>(dtk.ptr), .topk_width = TOPK_W, .num_q_tokens = T_Q, .kv_len = KV_LEN, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = D, .attn_scale = scale, .fp8_kv = 1, .stage_k_l1 = sk.ptr, .stage_k_sf_l1_opt = s_ksf.ptr, .stage_v_l1 = sv.ptr, .stage_v_sf_l1_opt = s_vsf.ptr, .stage_remap_u32 = static_cast<uint32_t*>(s_remap.ptr), .stage_remap_cap = kRemapG, .stage_uniq_groups = static_cast<int32_t*>(s_uniq.ptr), .max_stage_groups = /*max_stage_groups=*/70000, .stage_meta_u32 = static_cast<uint32_t*>(s_meta.ptr), .stage_topk_i32 = static_cast<int32_t*>(s_topk.ptr), .epoch_tag = /*epoch_tag=*/3u, .out_bf16 = do_c.ptr}) != 0 ||
+          loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_staged_l2, stream, LoomGqaStagedL2Desc{.q_bf16 = dq.ptr, .l2_k = dk_fp8.ptr, .l2_k_sf_opt = dk_sf.ptr, .l2_v = dv_fp8.ptr, .l2_v_sf_opt = dv_sf.ptr, .q_positions_dev = static_cast<const int32_t*>(dq_pos_neg.ptr), .topk_indices_dev = static_cast<const int32_t*>(dtk.ptr), .topk_width = TOPK_W, .num_q_tokens = T_Q, .kv_len = KV_LEN, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = D, .attn_scale = scale, .fp8_kv = 1, .stage_k_l1 = sk.ptr, .stage_k_sf_l1_opt = s_ksf.ptr, .stage_v_l1 = sv.ptr, .stage_v_sf_l1_opt = s_vsf.ptr, .stage_remap_u32 = static_cast<uint32_t*>(s_remap.ptr), .stage_remap_cap = /*remap_cap=*/16, .stage_uniq_groups = static_cast<int32_t*>(s_uniq.ptr), .max_stage_groups = kCapG, .stage_meta_u32 = static_cast<uint32_t*>(s_meta.ptr), .stage_topk_i32 = static_cast<int32_t*>(s_topk.ptr), .epoch_tag = /*epoch_tag=*/4u, .out_bf16 = do_d.ptr}) != 0 ||
+          loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_staged_l2, stream, LoomGqaStagedL2Desc{.q_bf16 = dq.ptr, .l2_k = dk_fp8.ptr, .l2_k_sf_opt = dk_sf.ptr, .l2_v = dv_fp8.ptr, .l2_v_sf_opt = dv_sf.ptr, .q_positions_dev = static_cast<const int32_t*>(dq_pos_neg.ptr), .topk_indices_dev = static_cast<const int32_t*>(dtk.ptr), .topk_width = TOPK_W, .num_q_tokens = T_Q, .kv_len = KV_LEN, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = D, .attn_scale = scale, .fp8_kv = 1, .stage_k_l1 = sk.ptr, .stage_k_sf_l1_opt = s_ksf.ptr, .stage_v_l1 = sv.ptr, .stage_v_sf_l1_opt = s_vsf.ptr, .stage_remap_u32 = static_cast<uint32_t*>(s_remap.ptr), .stage_remap_cap = kRemapG, .stage_uniq_groups = static_cast<int32_t*>(s_uniq.ptr), .max_stage_groups = kCapG, .stage_meta_u32 = static_cast<uint32_t*>(s_meta.ptr), .stage_topk_i32 = static_cast<int32_t*>(s_topk.ptr), .epoch_tag = /*epoch_tag=*/65534u, .out_bf16 = do_e1.ptr}) != 0 ||
+          loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_staged_l2, stream, LoomGqaStagedL2Desc{.q_bf16 = dq.ptr, .l2_k = dk_fp8.ptr, .l2_k_sf_opt = dk_sf.ptr, .l2_v = dv_fp8.ptr, .l2_v_sf_opt = dv_sf.ptr, .q_positions_dev = static_cast<const int32_t*>(dq_pos_neg.ptr), .topk_indices_dev = static_cast<const int32_t*>(dtk.ptr), .topk_width = TOPK_W, .num_q_tokens = T_Q, .kv_len = KV_LEN, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = D, .attn_scale = scale, .fp8_kv = 1, .stage_k_l1 = sk.ptr, .stage_k_sf_l1_opt = s_ksf.ptr, .stage_v_l1 = sv.ptr, .stage_v_sf_l1_opt = s_vsf.ptr, .stage_remap_u32 = static_cast<uint32_t*>(s_remap.ptr), .stage_remap_cap = kRemapG, .stage_uniq_groups = static_cast<int32_t*>(s_uniq.ptr), .max_stage_groups = kCapG, .stage_meta_u32 = static_cast<uint32_t*>(s_meta.ptr), .stage_topk_i32 = static_cast<int32_t*>(s_topk.ptr), .epoch_tag = /*epoch_tag=*/65535u, .out_bf16 = do_e2.ptr}) != 0) {
         std::fprintf(stderr, "FAIL [21h edge] gqa_attn_staged_l2 guard/wrap/neg-pos exec\n");
         return 1;
       }
@@ -5114,10 +4647,7 @@ int main() {
       dk_b.upload(h_keys.data(), h_keys.size() * sizeof(uint32_t));
       dp_b.upload(h_pos_b, sizeof(h_pos_b));
       do_b.alloc(static_cast<size_t>(T_B) * OUT_WB * sizeof(int32_t));
-      if (loom_dev_qsa_indexer_radix_select_global(stream, static_cast<const uint32_t*>(dk_b.ptr),
-                                                   static_cast<const int32_t*>(dp_b.ptr),
-                                                   T_B, NG_B, NG_B, R_B, BUD_B,
-                                                   static_cast<int32_t*>(do_b.ptr)) != 0) {
+      if (loom_dev_get_ext_qwen4()->qsa_indexer_radix_select_global(stream, static_cast<const uint32_t*>(dk_b.ptr), static_cast<const int32_t*>(dp_b.ptr), T_B, NG_B, NG_B, R_B, BUD_B, static_cast<int32_t*>(do_b.ptr)) != 0) {
         std::fprintf(stderr, "FAIL [21i-A] radix_select eq0=2048/2049 exec\n");
         return 1;
       }
@@ -5204,10 +4734,7 @@ int main() {
         }
         loom_cuda_memcpy_h2d(stream, dids_m.ptr, hids.data(), hids.size() * 4);
         loom_cuda_memcpy_h2d(stream, dwts_m.ptr, hwts.data(), hwts.size() * 4);
-        if (loom_dev_nvfp4_moe_topk_bf16(stream, dx_m.ptr, eps_m.data(), E_M,
-                                         static_cast<const int32_t*>(dids_m.ptr),
-                                         static_cast<const float*>(dwts_m.ptr),
-                                         T_M, K_M, D_M, I_M, do_batch.ptr) != 0) {
+        if (loom_dev_get_ext_qwen4()->nvfp4_moe_topk_bf16(stream, dx_m.ptr, eps_m.data(), E_M, static_cast<const int32_t*>(dids_m.ptr), static_cast<const float*>(dwts_m.ptr), T_M, K_M, D_M, I_M, do_batch.ptr) != 0) {
           std::fprintf(stderr, "FAIL [21i-B] nvfp4_moe pat=%d batch exec\n", pat);
           return 1;
         }
@@ -5215,11 +4742,7 @@ int main() {
         loom_cuda_memcpy_d2h(stream, ho_b.data(), do_batch.ptr, ho_b.size() * 2);
         loom_cuda_stream_sync(stream);
         for (int32_t t = 0; t < T_M; ++t) {
-          if (loom_dev_nvfp4_moe_topk_bf16(stream, static_cast<const uint8_t*>(dx_m.ptr) + static_cast<size_t>(t) * D_M * 2,
-                                           eps_m.data(), E_M,
-                                           static_cast<const int32_t*>(dids_m.ptr) + t * K_M,
-                                           static_cast<const float*>(dwts_m.ptr) + t * K_M,
-                                           1, K_M, D_M, I_M, do_t1.ptr) != 0 ||
+          if (loom_dev_get_ext_qwen4()->nvfp4_moe_topk_bf16(stream, static_cast<const uint8_t*>(dx_m.ptr) + static_cast<size_t>(t) * D_M * 2, eps_m.data(), E_M, static_cast<const int32_t*>(dids_m.ptr) + t * K_M, static_cast<const float*>(dwts_m.ptr) + t * K_M, 1, K_M, D_M, I_M, do_t1.ptr) != 0 ||
               loom_cuda_memcpy_d2h(stream, ho_1.data(), do_t1.ptr, ho_1.size() * 2) != 0 ||
               loom_cuda_stream_sync(stream) != 0) {
             std::fprintf(stderr, "FAIL [21i-B] nvfp4_moe pat=%d t=%d ref exec\n", pat, t);
@@ -5259,8 +4782,7 @@ int main() {
       dvs.alloc(static_cast<size_t>(KV) * Hkv * (D / 32) * 2);
       do1.alloc(static_cast<size_t>(Hq) * D * 2);
       do8.alloc(static_cast<size_t>(8) * Hq * D * 2);
-      if (loom_dev_quantize_scatter_kv_fp8(stream, dk.ptr, dv.ptr, static_cast<const int32_t*>(dkpos.ptr),
-                                           KV, Hkv, D, dkf.ptr, dks.ptr, dvf.ptr, dvs.ptr) != 0) {
+      if (loom_dev_get_ext_qwen4()->quantize_scatter_kv_fp8(stream, dk.ptr, dv.ptr, static_cast<const int32_t*>(dkpos.ptr), KV, Hkv, D, dkf.ptr, dks.ptr, dvf.ptr, dvs.ptr) != 0) {
         std::fprintf(stderr, "FAIL [21j] quantize_scatter_kv_fp8 exec\n");
         return 1;
       }
@@ -5297,19 +4819,11 @@ int main() {
         }
         for (int fp8_mode = 0; fp8_mode < 2; ++fp8_mode) {
           const int rc1 = fp8_mode
-              ? loom_dev_gqa_attn_fp8(stream, dq.ptr, dkf.ptr, dks.ptr, dvf.ptr, dvs.ptr,
-                                      static_cast<const int32_t*>(dqp.ptr), nullptr, 0,
-                                      1, bc.kv1, Hq, Hkv, D, sc, do1.ptr)
-              : loom_dev_gqa_attn_bf16(stream, dq.ptr, dk.ptr, dv.ptr,
-                                       static_cast<const int32_t*>(dqp.ptr), nullptr, 0,
-                                       1, bc.kv1, Hq, Hkv, D, sc, do1.ptr);
+              ? loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_fp8, stream, LoomGqaAttnDesc{.q_bf16 = dq.ptr, .k_cache = dkf.ptr, .k_sf_cache = dks.ptr, .v_cache = dvf.ptr, .v_sf_cache = dvs.ptr, .q_positions_dev = static_cast<const int32_t*>(dqp.ptr), .topk_indices_opt = nullptr, .topk_width = 0, .num_q_tokens = 1, .kv_len = bc.kv1, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = D, .attn_scale = sc, .out_bf16 = do1.ptr})
+              : loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_bf16, stream, LoomGqaAttnDesc{.q_bf16 = dq.ptr, .k_cache = dk.ptr, .v_cache = dv.ptr, .q_positions_dev = static_cast<const int32_t*>(dqp.ptr), .topk_indices_opt = nullptr, .topk_width = 0, .num_q_tokens = 1, .kv_len = bc.kv1, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = D, .attn_scale = sc, .out_bf16 = do1.ptr});
           const int rc8 = fp8_mode
-              ? loom_dev_gqa_attn_fp8(stream, dq.ptr, dkf.ptr, dks.ptr, dvf.ptr, dvs.ptr,
-                                      static_cast<const int32_t*>(dqp.ptr), tk_ptr, bc.tk8_w,
-                                      8, bc.kv8, Hq, Hkv, D, sc, do8.ptr)
-              : loom_dev_gqa_attn_bf16(stream, dq.ptr, dk.ptr, dv.ptr,
-                                       static_cast<const int32_t*>(dqp.ptr), tk_ptr, bc.tk8_w,
-                                       8, bc.kv8, Hq, Hkv, D, sc, do8.ptr);
+              ? loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_fp8, stream, LoomGqaAttnDesc{.q_bf16 = dq.ptr, .k_cache = dkf.ptr, .k_sf_cache = dks.ptr, .v_cache = dvf.ptr, .v_sf_cache = dvs.ptr, .q_positions_dev = static_cast<const int32_t*>(dqp.ptr), .topk_indices_opt = tk_ptr, .topk_width = bc.tk8_w, .num_q_tokens = 8, .kv_len = bc.kv8, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = D, .attn_scale = sc, .out_bf16 = do8.ptr})
+              : loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_bf16, stream, LoomGqaAttnDesc{.q_bf16 = dq.ptr, .k_cache = dk.ptr, .v_cache = dv.ptr, .q_positions_dev = static_cast<const int32_t*>(dqp.ptr), .topk_indices_opt = tk_ptr, .topk_width = bc.tk8_w, .num_q_tokens = 8, .kv_len = bc.kv8, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = D, .attn_scale = sc, .out_bf16 = do8.ptr});
           if (rc1 != 0 || rc8 != 0 ||
               loom_cuda_memcpy_d2h(stream, ho1.data(), do1.ptr, ho1.size() * 2) != 0 ||
               loom_cuda_memcpy_d2h(stream, ho8.data(), do8.ptr, ho8.size() * 2) != 0 ||
@@ -5377,15 +4891,9 @@ int main() {
       dor0.upload(init0.data(), init0.size() * sizeof(int32_t));
       dor2.alloc(67 * sizeof(int32_t));
       std::vector<int32_t> hr1(67), hr0(16), hr2(67);
-      if (loom_dev_qsa_indexer_radix_select_global(stream, static_cast<const uint32_t*>(dkr.ptr),
-                                                   static_cast<const int32_t*>(dpr.ptr), 1, kNG, kNG, 4, 64,
-                                                   static_cast<int32_t*>(dor1.ptr)) != 0 ||
-          loom_dev_qsa_indexer_radix_select_global(stream, static_cast<const uint32_t*>(dkr.ptr),
-                                                   static_cast<const int32_t*>(dpr.ptr), 1, kNG, kNG, 4, 2,
-                                                   static_cast<int32_t*>(dor0.ptr)) != 0 ||
-          loom_dev_qsa_indexer_radix_select_global(stream, static_cast<const uint32_t*>(dkr.ptr),
-                                                   static_cast<const int32_t*>(dpr.ptr), 1, kNG, kNG, 4, 64,
-                                                   static_cast<int32_t*>(dor2.ptr)) != 0 ||
+      if (loom_dev_get_ext_qwen4()->qsa_indexer_radix_select_global(stream, static_cast<const uint32_t*>(dkr.ptr), static_cast<const int32_t*>(dpr.ptr), 1, kNG, kNG, 4, 64, static_cast<int32_t*>(dor1.ptr)) != 0 ||
+          loom_dev_get_ext_qwen4()->qsa_indexer_radix_select_global(stream, static_cast<const uint32_t*>(dkr.ptr), static_cast<const int32_t*>(dpr.ptr), 1, kNG, kNG, 4, 2, static_cast<int32_t*>(dor0.ptr)) != 0 ||
+          loom_dev_get_ext_qwen4()->qsa_indexer_radix_select_global(stream, static_cast<const uint32_t*>(dkr.ptr), static_cast<const int32_t*>(dpr.ptr), 1, kNG, kNG, 4, 64, static_cast<int32_t*>(dor2.ptr)) != 0 ||
           loom_cuda_memcpy_d2h(stream, hr1.data(), dor1.ptr, hr1.size() * sizeof(int32_t)) != 0 ||
           loom_cuda_memcpy_d2h(stream, hr0.data(), dor0.ptr, hr0.size() * sizeof(int32_t)) != 0 ||
           loom_cuda_memcpy_d2h(stream, hr2.data(), dor2.ptr, hr2.size() * sizeof(int32_t)) != 0 ||
@@ -5430,10 +4938,9 @@ int main() {
       void* p_fp8 = is_cuda ? d_fp8.ptr : nullptr;
       void* p_sf = is_cuda ? d_sf.ptr : nullptr;
       std::vector<uint16_t> o_res_ref(T * HCD), o_res_fus(T * HCD), o_n_ref(T * HCD), o_n_fus(T * HCD);
-      if (loom_dev_hc_inject_strided_bf16(stream, d_sub.ptr, d_inj.ptr, INJS, T, HC, D, d_res_ref.ptr) != 0 ||
-          loom_dev_rmsnorm_plus1_bf16(stream, d_res_ref.ptr, d_nw.ptr, T * HC, D, HC, 1e-6f, d_norm_ref.ptr) != 0 ||
-          loom_dev_hc_inject_rmsnorm_plus1_mxfp8_bf16(stream, d_sub.ptr, d_inj.ptr, INJS, d_nw.ptr, T, HC, D, 1e-6f,
-                                                      d_res_fus.ptr, d_norm_fus.ptr, p_fp8, p_sf) != 0 ||
+      if (loom_dev_get_ext_qwen4()->hc_inject_strided_bf16(stream, d_sub.ptr, d_inj.ptr, INJS, T, HC, D, d_res_ref.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->rmsnorm_plus1_bf16(stream, d_res_ref.ptr, d_nw.ptr, T * HC, D, HC, 1e-6f, d_norm_ref.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->hc_inject_rmsnorm_plus1_mxfp8_bf16(stream, d_sub.ptr, d_inj.ptr, INJS, d_nw.ptr, T, HC, D, 1e-6f, d_res_fus.ptr, d_norm_fus.ptr, p_fp8, p_sf) != 0 ||
           loom_cuda_memcpy_d2h(stream, o_res_ref.data(), d_res_ref.ptr, o_res_ref.size() * 2) != 0 ||
           loom_cuda_memcpy_d2h(stream, o_res_fus.data(), d_res_fus.ptr, o_res_fus.size() * 2) != 0 ||
           loom_cuda_memcpy_d2h(stream, o_n_ref.data(), d_norm_ref.ptr, o_n_ref.size() * 2) != 0 ||
@@ -5448,8 +4955,7 @@ int main() {
       }
       if (!is_cuda) {
         /* Metal backend must fail closed if SM120-only MXFP8 output pointers are requested. */
-        if (loom_dev_hc_inject_rmsnorm_plus1_mxfp8_bf16(stream, d_sub.ptr, d_inj.ptr, INJS, d_nw.ptr, T, HC, D, 1e-6f,
-                                                        d_res_fus.ptr, d_norm_fus.ptr, d_norm_fus.ptr, d_norm_fus.ptr) != -1) {
+        if (loom_dev_get_ext_qwen4()->hc_inject_rmsnorm_plus1_mxfp8_bf16(stream, d_sub.ptr, d_inj.ptr, INJS, d_nw.ptr, T, HC, D, 1e-6f, d_res_fus.ptr, d_norm_fus.ptr, d_norm_fus.ptr, d_norm_fus.ptr) != -1) {
           std::fprintf(stderr, "FAIL [21k] Metal non-null MXFP8 output guard did not return -1!\n");
           ++g_fail;
         }
@@ -5468,10 +4974,9 @@ int main() {
           dn_r.alloc(r_in.size() * 2);
           dn_f.alloc(r_in.size() * 2);
           std::vector<uint16_t> or_r(T * thcd), or_f(T * thcd), on_r(T * thcd), on_f(T * thcd);
-          if (loom_dev_hc_inject_strided_bf16(stream, ds.ptr, d_inj.ptr, INJS, T, HC, td, dr_r.ptr) != 0 ||
-              loom_dev_rmsnorm_plus1_bf16(stream, dr_r.ptr, dw.ptr, T * HC, td, HC, 1e-6f, dn_r.ptr) != 0 ||
-              loom_dev_hc_inject_rmsnorm_plus1_mxfp8_bf16(stream, ds.ptr, d_inj.ptr, INJS, dw.ptr, T, HC, td, 1e-6f,
-                                                          dr_f.ptr, dn_f.ptr, nullptr, nullptr) != 0 ||
+          if (loom_dev_get_ext_qwen4()->hc_inject_strided_bf16(stream, ds.ptr, d_inj.ptr, INJS, T, HC, td, dr_r.ptr) != 0 ||
+              loom_dev_get_ext_qwen4()->rmsnorm_plus1_bf16(stream, dr_r.ptr, dw.ptr, T * HC, td, HC, 1e-6f, dn_r.ptr) != 0 ||
+              loom_dev_get_ext_qwen4()->hc_inject_rmsnorm_plus1_mxfp8_bf16(stream, ds.ptr, d_inj.ptr, INJS, dw.ptr, T, HC, td, 1e-6f, dr_f.ptr, dn_f.ptr, nullptr, nullptr) != 0 ||
               loom_cuda_memcpy_d2h(stream, or_r.data(), dr_r.ptr, or_r.size() * 2) != 0 ||
               loom_cuda_memcpy_d2h(stream, or_f.data(), dr_f.ptr, or_f.size() * 2) != 0 ||
               loom_cuda_memcpy_d2h(stream, on_r.data(), dn_r.ptr, on_r.size() * 2) != 0 ||
@@ -5508,18 +5013,9 @@ int main() {
       d_z_r.alloc(T * VD * 2); d_z_f.alloc(T * VD * 2);
       d_b_r.alloc(T * HV * 2); d_b_f.alloc(T * HV * 2);
       d_a_r.alloc(T * HV * 2); d_a_f.alloc(T * HV * 2);
-      if (loom_dev_split_gdn_in_bf16(stream, d_fus.ptr, T, CD, VD, HV, d_qkv_r.ptr, d_z_r.ptr, d_b_r.ptr, d_a_r.ptr) != 0 ||
-          loom_dev_causal_conv1d_batched_bf16(stream, d_qkv_r.ptr, d_cw.ptr, d_p_ref.ptr,
-                                              static_cast<const int32_t*>(d_in_s.ptr),
-                                              static_cast<const int32_t*>(d_out_s.ptr),
-                                              static_cast<const int32_t*>(d_cu.ptr),
-                                              1, CD, K, 1, 1, d_conv_r.ptr) != 0 ||
-          loom_dev_split_gdn_conv1d_k4_pooled_bf16(stream, d_fus.ptr, d_cw.ptr, d_p_fus.ptr,
-                                                   static_cast<const int32_t*>(d_in_s.ptr),
-                                                   static_cast<const int32_t*>(d_out_s.ptr),
-                                                   static_cast<const int32_t*>(d_cu.ptr),
-                                                   T, CD, VD, HV, 1, d_qkv_f.ptr, d_conv_f.ptr,
-                                                   d_z_f.ptr, d_b_f.ptr, d_a_f.ptr) != 0) {
+      if (loom_dev_get_ext_qwen4()->split_gdn_in_bf16(stream, d_fus.ptr, T, CD, VD, HV, d_qkv_r.ptr, d_z_r.ptr, d_b_r.ptr, d_a_r.ptr) != 0 ||
+          loom_dev_get_ext_qwen4()->causal_conv1d_batched_bf16(stream, d_qkv_r.ptr, d_cw.ptr, d_p_ref.ptr, static_cast<const int32_t*>(d_in_s.ptr), static_cast<const int32_t*>(d_out_s.ptr), static_cast<const int32_t*>(d_cu.ptr), 1, CD, K, 1, 1, d_conv_r.ptr) != 0 ||
+          loom::runtime::call_desc(loom_dev_get_ext_qwen4()->split_gdn_conv1d_k4_pooled_bf16, stream, LoomSplitGdnConvDesc{.fused_bf16 = d_fus.ptr, .conv_weight_bf16 = d_cw.ptr, .conv_state_bf16 = d_p_fus.ptr, .state_in_slots = static_cast<const int32_t*>(d_in_s.ptr), .state_out_slots = static_cast<const int32_t*>(d_out_s.ptr), .cu_tokens = static_cast<const int32_t*>(d_cu.ptr), .num_tokens = T, .conv_dim = CD, .val_dim = VD, .num_v_heads = HV, .apply_silu = 1, .qkv_save_opt = d_qkv_f.ptr, .qkv_conv_out_bf16 = d_conv_f.ptr, .z_out_bf16 = d_z_f.ptr, .b_out_bf16 = d_b_f.ptr, .a_out_bf16 = d_a_f.ptr}) != 0) {
         std::fprintf(stderr, "FAIL [21k-B] split_gdn_conv1d_k4_pooled exec\n");
         return 1;
       }
@@ -5546,12 +5042,7 @@ int main() {
       }
       /* Also verify qkv_save_opt == nullptr path (has_save=0) under MTL_DEBUG_LAYER=1 / CUDA! */
       d_p_fus.upload(h_pool0.data(), h_pool0.size() * 2);
-      if (loom_dev_split_gdn_conv1d_k4_pooled_bf16(stream, d_fus.ptr, d_cw.ptr, d_p_fus.ptr,
-                                                   static_cast<const int32_t*>(d_in_s.ptr),
-                                                   static_cast<const int32_t*>(d_out_s.ptr),
-                                                   static_cast<const int32_t*>(d_cu.ptr),
-                                                   T, CD, VD, HV, 1, nullptr, d_conv_f.ptr,
-                                                   d_z_f.ptr, d_b_f.ptr, d_a_f.ptr) != 0 ||
+      if (loom::runtime::call_desc(loom_dev_get_ext_qwen4()->split_gdn_conv1d_k4_pooled_bf16, stream, LoomSplitGdnConvDesc{.fused_bf16 = d_fus.ptr, .conv_weight_bf16 = d_cw.ptr, .conv_state_bf16 = d_p_fus.ptr, .state_in_slots = static_cast<const int32_t*>(d_in_s.ptr), .state_out_slots = static_cast<const int32_t*>(d_out_s.ptr), .cu_tokens = static_cast<const int32_t*>(d_cu.ptr), .num_tokens = T, .conv_dim = CD, .val_dim = VD, .num_v_heads = HV, .apply_silu = 1, .qkv_save_opt = nullptr, .qkv_conv_out_bf16 = d_conv_f.ptr, .z_out_bf16 = d_z_f.ptr, .b_out_bf16 = d_b_f.ptr, .a_out_bf16 = d_a_f.ptr}) != 0 ||
           loom_cuda_memcpy_d2h(stream, vf.data(), d_conv_f.ptr, vf.size() * 2) != 0 ||
           loom_cuda_memcpy_d2h(stream, pf.data(), d_p_fus.ptr, pf.size() * 2) != 0 ||
           loom_cuda_stream_sync(stream) != 0) {
@@ -5597,22 +5088,17 @@ int main() {
         d_v_ref.upload(h_kv_init.data(), h_kv_init.size() * 2);
         DevBuf d_k_tmp;
         d_k_tmp.alloc(T * KV_DIM * 2);
-        if (loom_dev_dflash_qkv_prep_ring_bf16(stream, d_fused.ptr, d_qn.ptr, d_kn.ptr,
-                                               static_cast<const int32_t*>(d_pos.ptr),
-                                               T, Hq, Hkv, HD, ROT, RING, plus1, THETA, EPS,
-                                               d_q_fus.ptr, d_k_ring.ptr, d_v_ring.ptr) != 0 ||
+        if (loom::runtime::call_desc(loom_dev_get_ext_qwen4()->dflash_qkv_prep_ring_bf16, stream, LoomQkvPrepDesc{.fused_bf16 = d_fused.ptr, .q_norm_w_bf16 = d_qn.ptr, .k_norm_w_bf16 = d_kn.ptr, .pos_dev = static_cast<const int32_t*>(d_pos.ptr), .num_tokens = T, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .rotary_dim = ROT, .ring_cap = RING, .norm_plus_one = plus1, .rope_theta = THETA, .eps = EPS, .q_out_bf16 = d_q_fus.ptr, .k_out_bf16 = d_k_ring.ptr, .v_out_bf16 = d_v_ring.ptr}) != 0 ||
             loom_cuda_copy_strided_bf16(stream, d_fused.ptr, QKV_DIM, 0, d_q_ref.ptr, Q_DIM, 0, T, Q_DIM) != 0 ||
             loom_cuda_copy_strided_bf16(stream, d_fused.ptr, QKV_DIM, Q_DIM, d_k_tmp.ptr, KV_DIM, 0, T, KV_DIM) != 0 ||
-            loom_dev_scatter_rows_ring_bf16(stream, d_fused.ptr, QKV_DIM, Q_DIM + KV_DIM, d_v_ref.ptr, KV_DIM,
-                                            static_cast<const int32_t*>(d_pos.ptr), T, KV_DIM, RING) != 0 ||
-            (plus1 ? loom_dev_rmsnorm_plus1_bf16(stream, d_q_ref.ptr, d_qn.ptr, T * Hq, HD, 1, EPS, d_q_ref.ptr)
+            loom_dev_get_ext_qwen4()->scatter_rows_ring_bf16(stream, d_fused.ptr, QKV_DIM, Q_DIM + KV_DIM, d_v_ref.ptr, KV_DIM, static_cast<const int32_t*>(d_pos.ptr), T, KV_DIM, RING) != 0 ||
+            (plus1 ? loom_dev_get_ext_qwen4()->rmsnorm_plus1_bf16(stream, d_q_ref.ptr, d_qn.ptr, T * Hq, HD, 1, EPS, d_q_ref.ptr)
                    : loom_cuda_rmsnorm_bf16(stream, d_q_ref.ptr, d_qn.ptr, T * Hq, HD, EPS, d_q_ref.ptr)) != 0 ||
-            (plus1 ? loom_dev_rmsnorm_plus1_bf16(stream, d_k_tmp.ptr, d_kn.ptr, T * Hkv, HD, 1, EPS, d_k_tmp.ptr)
+            (plus1 ? loom_dev_get_ext_qwen4()->rmsnorm_plus1_bf16(stream, d_k_tmp.ptr, d_kn.ptr, T * Hkv, HD, 1, EPS, d_k_tmp.ptr)
                    : loom_cuda_rmsnorm_bf16(stream, d_k_tmp.ptr, d_kn.ptr, T * Hkv, HD, EPS, d_k_tmp.ptr)) != 0 ||
-            loom_dev_rope_neox_partial_bf16(stream, d_q_ref.ptr, static_cast<const int32_t*>(d_pos.ptr), T, Hq, HD, ROT, THETA) != 0 ||
-            loom_dev_rope_neox_partial_bf16(stream, d_k_tmp.ptr, static_cast<const int32_t*>(d_pos.ptr), T, Hkv, HD, ROT, THETA) != 0 ||
-            loom_dev_scatter_rows_ring_bf16(stream, d_k_tmp.ptr, KV_DIM, 0, d_k_ref.ptr, KV_DIM,
-                                            static_cast<const int32_t*>(d_pos.ptr), T, KV_DIM, RING) != 0) {
+            loom_dev_get_ext_qwen4()->rope_neox_partial_bf16(stream, d_q_ref.ptr, static_cast<const int32_t*>(d_pos.ptr), T, Hq, HD, ROT, THETA) != 0 ||
+            loom_dev_get_ext_qwen4()->rope_neox_partial_bf16(stream, d_k_tmp.ptr, static_cast<const int32_t*>(d_pos.ptr), T, Hkv, HD, ROT, THETA) != 0 ||
+            loom_dev_get_ext_qwen4()->scatter_rows_ring_bf16(stream, d_k_tmp.ptr, KV_DIM, 0, d_k_ref.ptr, KV_DIM, static_cast<const int32_t*>(d_pos.ptr), T, KV_DIM, RING) != 0) {
           std::fprintf(stderr, "FAIL [21l-A] dflash_qkv_prep_ring_bf16 exec (plus1=%d)\n", plus1);
           return 1;
         }
@@ -5652,12 +5138,8 @@ int main() {
       d_out_g.alloc(T * Q_DIM * 2);
       const int32_t kv_len = pos_start + T;
       for (int32_t causal : {0, 1}) {
-        if (loom_dev_gqa_attn_dflash_ring_ex_bf16(stream, d_q_fus.ptr, d_k_ring.ptr, d_v_ring.ptr,
-                                                  static_cast<const int32_t*>(d_pos.ptr),
-                                                  T, kv_len, RING, SWA, causal, Hq, Hkv, HD, SCALE, d_out_exp.ptr) != 0 ||
-            loom_dev_gqa_attn_dflash_ring_ex_bf16(stream, d_q_fus.ptr, d_k_ring.ptr, d_v_ring.ptr,
-                                                  static_cast<const int32_t*>(d_pos.ptr),
-                                                  T, /*kv_len=*/0, RING, SWA, causal, Hq, Hkv, HD, SCALE, d_out_g.ptr) != 0) {
+        if (loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_dflash_ring_ex_bf16, stream, LoomGqaAttnDesc{.q_bf16 = d_q_fus.ptr, .k_cache = d_k_ring.ptr, .v_cache = d_v_ring.ptr, .q_positions_dev = static_cast<const int32_t*>(d_pos.ptr), .num_q_tokens = T, .kv_len = kv_len, .kv_ring_cap = RING, .swa_window = SWA, .is_causal = causal, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .attn_scale = SCALE, .out_bf16 = d_out_exp.ptr}) != 0 ||
+            loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_dflash_ring_ex_bf16, stream, LoomGqaAttnDesc{.q_bf16 = d_q_fus.ptr, .k_cache = d_k_ring.ptr, .v_cache = d_v_ring.ptr, .q_positions_dev = static_cast<const int32_t*>(d_pos.ptr), .num_q_tokens = T, .kv_len = /*kv_len=*/0, .kv_ring_cap = RING, .swa_window = SWA, .is_causal = causal, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .attn_scale = SCALE, .out_bf16 = d_out_g.ptr}) != 0) {
           std::fprintf(stderr, "FAIL [21l-B] gqa_attn_dflash_ring_ex_bf16 exec (causal=%d)\n", causal);
           return 1;
         }
@@ -5721,7 +5203,7 @@ int main() {
       DevBuf d_gu, d_out;
       d_gu.upload(h_gu.data(), h_gu.size() * 2);
       d_out.alloc(h_out.size() * 2);
-      if (loom_dev_swiglu_split_bf16(stream, d_gu.ptr, T, I, d_out.ptr) != 0 ||
+      if (loom_dev_get_ext_qwen4()->swiglu_split_bf16(stream, d_gu.ptr, T, I, d_out.ptr) != 0 ||
           loom_cuda_memcpy_d2h(stream, h_out.data(), d_out.ptr, h_out.size() * 2) != 0 ||
           loom_cuda_stream_sync(stream) != 0) {
         std::fprintf(stderr, "FAIL [21m-A] swiglu_split_bf16 exec\n");
@@ -5751,9 +5233,9 @@ int main() {
       d_conv.alloc(h_x.size() * 2);
       d_res_ref.upload(h_res.data(), h_res.size() * 2);
       d_res_fus.upload(h_res.data(), h_res.size() * 2);
-      if (loom_dev_dflash_grouped_conv_bf16(stream, d_x.ptr, d_delta.ptr, d_base.ptr, T, D, BLK, TAPS, GRP, 1, d_conv.ptr) != 0 ||
+      if (loom_dev_get_ext_qwen4()->dflash_grouped_conv_bf16(stream, d_x.ptr, d_delta.ptr, d_base.ptr, T, D, BLK, TAPS, GRP, 1, d_conv.ptr) != 0 ||
           loom_cuda_add_bf16(stream, d_res_ref.ptr, d_conv.ptr, static_cast<int64_t>(T) * D, d_res_ref.ptr) != 0 ||
-          loom_dev_dflash_grouped_conv_add_bf16(stream, d_x.ptr, d_delta.ptr, d_base.ptr, T, D, BLK, TAPS, GRP, 1, d_res_fus.ptr) != 0) {
+          loom_dev_get_ext_qwen4()->dflash_grouped_conv_add_bf16(stream, d_x.ptr, d_delta.ptr, d_base.ptr, T, D, BLK, TAPS, GRP, 1, d_res_fus.ptr) != 0) {
         std::fprintf(stderr, "FAIL [21m-A] dflash_grouped_conv_add_bf16 exec\n");
         return 1;
       }
@@ -5967,14 +5449,14 @@ int main() {
         d_inj10.alloc(static_cast<size_t>(T10) * HC * 2);
         d_dn8.alloc(static_cast<size_t>(T8) * RN * 2);
         d_oref.alloc(static_cast<size_t>(T8) * D * 2);
-        if (loom_cuda_gemm_bf16_grid_splitk16_partial(stream, d_hn.ptr, d_dnw.ptr, 1, RN, HC * D, static_cast<float*>(d_p16.ptr)) != 0 ||
-            loom_dev_hc_up_mix_bf16_splitk16(stream, d_hn.ptr, static_cast<const float*>(d_p16.ptr), RN, d_upw.ptr, 1, HC, D, LR, d_ds.ptr, d_o1.ptr, d_inj1.ptr) != 0 ||
-            loom_cuda_gemm_bf16_grid_splitk16_partial(stream, d_hn.ptr, d_dnw.ptr, T8, RN, HC * D, static_cast<float*>(d_p16.ptr)) != 0 ||
-            loom_dev_hc_up_mix_bf16_splitk16(stream, d_hn.ptr, static_cast<const float*>(d_p16.ptr), RN, d_upw.ptr, T8, HC, D, LR, d_ds.ptr, d_o8.ptr, d_inj8.ptr) != 0 ||
-            loom_cuda_gemm_bf16_grid_splitk16_partial(stream, d_hn.ptr, d_dnw.ptr, T10, RN, HC * D, static_cast<float*>(d_p16.ptr)) != 0 ||
-            loom_dev_hc_up_mix_bf16_splitk16(stream, d_hn.ptr, static_cast<const float*>(d_p16.ptr), RN, d_upw.ptr, T10, HC, D, LR, d_ds.ptr, d_o10.ptr, d_inj10.ptr) != 0 ||
+        if ((loom_dev_get_ext_qwen4()->gemm_bf16_grid_splitk16_partial ? loom_dev_get_ext_qwen4()->gemm_bf16_grid_splitk16_partial(stream, d_hn.ptr, d_dnw.ptr, 1, RN, HC * D, static_cast<float*>(d_p16.ptr)) : -1) != 0 ||
+            (loom_dev_get_ext_qwen4()->hc_up_mix_bf16_splitk16 ? loom_dev_get_ext_qwen4()->hc_up_mix_bf16_splitk16(stream, d_hn.ptr, static_cast<const float*>(d_p16.ptr), RN, d_upw.ptr, 1, HC, D, LR, d_ds.ptr, d_o1.ptr, d_inj1.ptr) : -1) != 0 ||
+            (loom_dev_get_ext_qwen4()->gemm_bf16_grid_splitk16_partial ? loom_dev_get_ext_qwen4()->gemm_bf16_grid_splitk16_partial(stream, d_hn.ptr, d_dnw.ptr, T8, RN, HC * D, static_cast<float*>(d_p16.ptr)) : -1) != 0 ||
+            (loom_dev_get_ext_qwen4()->hc_up_mix_bf16_splitk16 ? loom_dev_get_ext_qwen4()->hc_up_mix_bf16_splitk16(stream, d_hn.ptr, static_cast<const float*>(d_p16.ptr), RN, d_upw.ptr, T8, HC, D, LR, d_ds.ptr, d_o8.ptr, d_inj8.ptr) : -1) != 0 ||
+            (loom_dev_get_ext_qwen4()->gemm_bf16_grid_splitk16_partial ? loom_dev_get_ext_qwen4()->gemm_bf16_grid_splitk16_partial(stream, d_hn.ptr, d_dnw.ptr, T10, RN, HC * D, static_cast<float*>(d_p16.ptr)) : -1) != 0 ||
+            (loom_dev_get_ext_qwen4()->hc_up_mix_bf16_splitk16 ? loom_dev_get_ext_qwen4()->hc_up_mix_bf16_splitk16(stream, d_hn.ptr, static_cast<const float*>(d_p16.ptr), RN, d_upw.ptr, T10, HC, D, LR, d_ds.ptr, d_o10.ptr, d_inj10.ptr) : -1) != 0 ||
             loom_cuda_gemm_bf16(stream, d_hn.ptr, d_dnw.ptr, nullptr, T8, RN, HC * D, 1.0f, 0.0f, d_dn8.ptr) != 0 ||
-            loom_dev_hc_up_mix_bf16(stream, d_hn.ptr, d_dn8.ptr, RN, d_upw.ptr, T8, HC, D, LR, d_oref.ptr) != 0) {
+            loom_dev_get_ext_qwen4()->hc_up_mix_bf16(stream, d_hn.ptr, d_dn8.ptr, RN, d_upw.ptr, T8, HC, D, LR, d_oref.ptr) != 0) {
           std::fprintf(stderr, "FAIL [21m-C] splitk16 hc_up_mix exec\n");
           return 1;
         }
@@ -6045,20 +5527,13 @@ int main() {
         d_hn_shf.alloc(h_in.size() * 2);
         d_hn_shr.alloc(h_in.size() * 2);
         d_hn_pf.alloc(h_in.size() * 2);
-        if (loom_dev_hc_inject_rmsnorm_plus1_mxfp8_bf16(stream, d_sub.ptr, d_inj.ptr, HC, d_nw.ptr, T, HC, D, 1e-6f,
-                                                        d_h_fus.ptr, d_hn_fus.ptr, nullptr, nullptr) != 0 ||
-            loom_dev_hc_inject_strided_bf16(stream, d_sub.ptr, d_inj.ptr, HC, T, HC, D, d_h_ref.ptr) != 0 ||
-            loom_dev_rmsnorm_plus1_bf16(stream, d_h_ref.ptr, d_nw.ptr, T * HC, D, HC, 1e-6f, d_hn_ref.ptr) != 0 ||
-            loom_dev_hc_inject_shared_rmsnorm_plus1_mxfp8_bf16(stream, d_sub.ptr, d_sh.ptr, d_sc.ptr, d_inj.ptr, HC,
-                                                               d_nw.ptr, T, HC, D, 1e-6f, d_h_shf.ptr, d_hn_shf.ptr,
-                                                               nullptr, nullptr) != 0 ||
-            loom_cuda_moe_partial_hc_inject_shared_rmsnorm_plus1_mxfp8_bf16(
-                stream, static_cast<const float*>(d_part.ptr), static_cast<const int32_t*>(d_tids.ptr), K,
-                d_sh.ptr, d_sc.ptr, d_inj.ptr, HC, d_nw.ptr, T, HC, D, 1e-6f,
-                d_h_pf.ptr, d_hn_pf.ptr, nullptr, nullptr) != 0 ||
-            loom_dev_hc_inject_shared_strided_bf16(stream, d_sub.ptr, d_sh.ptr, d_sc.ptr, d_inj.ptr, HC,
-                                                   T, HC, D, d_h_shr.ptr) != 0 ||
-            loom_dev_rmsnorm_plus1_bf16(stream, d_h_shr.ptr, d_nw.ptr, T * HC, D, HC, 1e-6f, d_hn_shr.ptr) != 0) {
+        if (loom_dev_get_ext_qwen4()->hc_inject_rmsnorm_plus1_mxfp8_bf16(stream, d_sub.ptr, d_inj.ptr, HC, d_nw.ptr, T, HC, D, 1e-6f, d_h_fus.ptr, d_hn_fus.ptr, nullptr, nullptr) != 0 ||
+            loom_dev_get_ext_qwen4()->hc_inject_strided_bf16(stream, d_sub.ptr, d_inj.ptr, HC, T, HC, D, d_h_ref.ptr) != 0 ||
+            loom_dev_get_ext_qwen4()->rmsnorm_plus1_bf16(stream, d_h_ref.ptr, d_nw.ptr, T * HC, D, HC, 1e-6f, d_hn_ref.ptr) != 0 ||
+            loom_dev_get_ext_qwen4()->hc_inject_shared_rmsnorm_plus1_mxfp8_bf16(stream, d_sub.ptr, d_sh.ptr, d_sc.ptr, d_inj.ptr, HC, d_nw.ptr, T, HC, D, 1e-6f, d_h_shf.ptr, d_hn_shf.ptr, nullptr, nullptr) != 0 ||
+            loom::runtime::call_desc(loom_dev_get_ext_qwen4()->moe_partial_hc_inject_shared_rmsnorm_plus1_mxfp8_bf16, stream, LoomMoePartialHcInjectDesc{.partial_out_f32 = static_cast<const float*>(d_part.ptr), .topk_ids_dev = static_cast<const int32_t*>(d_tids.ptr), .top_k = K, .shared_out_bf16 = d_sh.ptr, .shared_scalar_bf16 = d_sc.ptr, .raw_inj_bf16 = d_inj.ptr, .inj_stride = HC, .norm_weight_bf16 = d_nw.ptr, .num_tokens = T, .hc_count = HC, .hidden_dim = D, .eps = 1e-6f, .inout_h_bf16 = d_h_pf.ptr, .out_hn_bf16 = d_hn_pf.ptr, .out_fp8_u8 = nullptr, .out_ue8m0_u8 = nullptr}) != 0 ||
+            loom_dev_get_ext_qwen4()->hc_inject_shared_strided_bf16(stream, d_sub.ptr, d_sh.ptr, d_sc.ptr, d_inj.ptr, HC, T, HC, D, d_h_shr.ptr) != 0 ||
+            loom_dev_get_ext_qwen4()->rmsnorm_plus1_bf16(stream, d_h_shr.ptr, d_nw.ptr, T * HC, D, HC, 1e-6f, d_hn_shr.ptr) != 0) {
           std::fprintf(stderr, "FAIL [21m-D] pure-BF16 hc_inject_rmsnorm exec\n");
           return 1;
         }
@@ -6114,14 +5589,8 @@ int main() {
     d_nw.upload(h_nw.data(), h_nw.size() * 2);
     d_res.upload(h_res.data(), h_res.size() * 2);
     d_hn.alloc(h_res.size() * 2);
-    const int32_t ok_rc = loom_cuda_moe_partial_hc_inject_shared_rmsnorm_plus1_mxfp8_bf16(
-        stream, static_cast<const float*>(d_part.ptr), static_cast<const int32_t*>(d_tids.ptr), K,
-        d_sh.ptr, d_sc.ptr, d_inj.ptr, HC, d_nw.ptr, T, HC, D, 1e-6f,
-        d_res.ptr, d_hn.ptr, nullptr, nullptr);
-    const int32_t mis_rc = loom_cuda_moe_partial_hc_inject_shared_rmsnorm_plus1_mxfp8_bf16(
-        stream, static_cast<const float*>(d_part.ptr) + 1, static_cast<const int32_t*>(d_tids.ptr), K,
-        d_sh.ptr, d_sc.ptr, d_inj.ptr, HC, d_nw.ptr, T, HC, D, 1e-6f,
-        d_res.ptr, d_hn.ptr, nullptr, nullptr);
+    const int32_t ok_rc = loom::runtime::call_desc(loom_dev_get_ext_qwen4()->moe_partial_hc_inject_shared_rmsnorm_plus1_mxfp8_bf16, stream, LoomMoePartialHcInjectDesc{.partial_out_f32 = static_cast<const float*>(d_part.ptr), .topk_ids_dev = static_cast<const int32_t*>(d_tids.ptr), .top_k = K, .shared_out_bf16 = d_sh.ptr, .shared_scalar_bf16 = d_sc.ptr, .raw_inj_bf16 = d_inj.ptr, .inj_stride = HC, .norm_weight_bf16 = d_nw.ptr, .num_tokens = T, .hc_count = HC, .hidden_dim = D, .eps = 1e-6f, .inout_h_bf16 = d_res.ptr, .out_hn_bf16 = d_hn.ptr, .out_fp8_u8 = nullptr, .out_ue8m0_u8 = nullptr});
+    const int32_t mis_rc = loom::runtime::call_desc(loom_dev_get_ext_qwen4()->moe_partial_hc_inject_shared_rmsnorm_plus1_mxfp8_bf16, stream, LoomMoePartialHcInjectDesc{.partial_out_f32 = static_cast<const float*>(d_part.ptr) + 1, .topk_ids_dev = static_cast<const int32_t*>(d_tids.ptr), .top_k = K, .shared_out_bf16 = d_sh.ptr, .shared_scalar_bf16 = d_sc.ptr, .raw_inj_bf16 = d_inj.ptr, .inj_stride = HC, .norm_weight_bf16 = d_nw.ptr, .num_tokens = T, .hc_count = HC, .hidden_dim = D, .eps = 1e-6f, .inout_h_bf16 = d_res.ptr, .out_hn_bf16 = d_hn.ptr, .out_fp8_u8 = nullptr, .out_ue8m0_u8 = nullptr});
     if (ok_rc != 0 || loom_cuda_stream_sync(stream) != 0) {
       std::fprintf(stderr, "FAIL [21n-A] Metal aligned partial_out_f32 failed (rc=%d)!\n", ok_rc);
       ++g_fail;
@@ -6173,18 +5642,12 @@ int main() {
     }
     /* Pass 1: dirty partial_out_buf across all 4 tokens with non-zero outputs. */
     const float* partial_sentinel = nullptr;
-    if (loom_cuda_nvfp4_moe_router_topk_bf16(stream, d_x.ptr, nullptr, exps.data(), E, 0,
-                                             static_cast<int32_t*>(d_ids.ptr),
-                                             static_cast<float*>(d_wts1.ptr),
-                                             T, K, D, I, d_out.ptr, nullptr) != 0) {
+    if (loom_dev_get_ext_qwen4()->nvfp4_moe_router_topk_bf16(stream, d_x.ptr, nullptr, exps.data(), E, 0, static_cast<int32_t*>(d_ids.ptr), static_cast<float*>(d_wts1.ptr), T, K, D, I, d_out.ptr, nullptr) != 0) {
       std::fprintf(stderr, "FAIL [21n-B] dirty NVFP4 MoE pass exec\n");
       ++g_fail;
     }
     /* Pass 2: token 2 has wt=0.0f -> partial_out for token 2 MUST be explicitly zeroed! */
-    if (loom_cuda_nvfp4_moe_router_topk_bf16(stream, d_x.ptr, nullptr, exps.data(), E, 0,
-                                             static_cast<int32_t*>(d_ids.ptr),
-                                             static_cast<float*>(d_wts2.ptr),
-                                             T, K, D, I, nullptr, &partial_sentinel) != 0 ||
+    if (loom_dev_get_ext_qwen4()->nvfp4_moe_router_topk_bf16(stream, d_x.ptr, nullptr, exps.data(), E, 0, static_cast<int32_t*>(d_ids.ptr), static_cast<float*>(d_wts2.ptr), T, K, D, I, nullptr, &partial_sentinel) != 0 ||
         partial_sentinel == nullptr) {
       std::fprintf(stderr, "FAIL [21n-B] zero-weight NVFP4 MoE partial pass exec\n");
       ++g_fail;
@@ -6202,10 +5665,7 @@ int main() {
       d_nw.upload(h_nw.data(), h_nw.size() * 2);
       d_res.upload(h_res.data(), h_res.size() * 2);
       d_hn.alloc(h_res.size() * 2);
-      if (loom_cuda_moe_partial_hc_inject_shared_rmsnorm_plus1_mxfp8_bf16(
-              stream, partial_sentinel, static_cast<const int32_t*>(d_ids.ptr), K,
-              d_sh.ptr, d_sc.ptr, d_inj.ptr, HC, d_nw.ptr, T, HC, D, 1e-6f,
-              d_res.ptr, d_hn.ptr, nullptr, nullptr) != 0 ||
+      if (loom::runtime::call_desc(loom_dev_get_ext_qwen4()->moe_partial_hc_inject_shared_rmsnorm_plus1_mxfp8_bf16, stream, LoomMoePartialHcInjectDesc{.partial_out_f32 = partial_sentinel, .topk_ids_dev = static_cast<const int32_t*>(d_ids.ptr), .top_k = K, .shared_out_bf16 = d_sh.ptr, .shared_scalar_bf16 = d_sc.ptr, .raw_inj_bf16 = d_inj.ptr, .inj_stride = HC, .norm_weight_bf16 = d_nw.ptr, .num_tokens = T, .hc_count = HC, .hidden_dim = D, .eps = 1e-6f, .inout_h_bf16 = d_res.ptr, .out_hn_bf16 = d_hn.ptr, .out_fp8_u8 = nullptr, .out_ue8m0_u8 = nullptr}) != 0 ||
           loom_cuda_memcpy_d2h(stream, h_res.data(), d_res.ptr, h_res.size() * 2) != 0 ||
           loom_cuda_stream_sync(stream) != 0) {
         std::fprintf(stderr, "FAIL [21n-B] partial_hc_inject exec\n");
@@ -6248,9 +5708,7 @@ int main() {
         int32_t h_tok[4] = {tok, 0, 0, 0};
         if (loom_cuda_memcpy_h2d(stream, d_src.ptr, h_tok, 16u) != 0) return LOOM_ERR_CUDA;
         auto record_fn = [&]() -> LoomStatus {
-          if (loom_dsv41_publish_pkt_and_signal(
-                  stream, d_src.ptr, d_pkt_mapped.ptr, 16u,
-                  static_cast<uint32_t*>(d_flag_mapped.ptr)) != 0) {
+          if (loom_dev_publish_pkt_and_signal(stream, d_src.ptr, d_pkt_mapped.ptr, 16u, static_cast<uint32_t*>(d_flag_mapped.ptr)) != 0) {
             return LOOM_ERR_CUDA;
           }
           if (!runner.is_capturing()) ++step_signal_seq;

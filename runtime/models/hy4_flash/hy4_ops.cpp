@@ -29,9 +29,7 @@ LoomStatus Hy4FlashModel::run_dense_linear(void* stream,
       }
       dequant_scratch = scratch_.d_fp8_dequant.ptr;
     }
-    if (loom_cuda_gemm_fp8_w8a16_bf16(stream, a_bf16, w.fp8.ptr,
-                                      static_cast<const float*>(w.fp8_scales.ptr),
-                                      bias_opt, m, n, k, alpha, beta, d_bf16, dequant_scratch) != 0) {
+    if (hy4_ops_->gemm_fp8_w8a16_bf16(stream, a_bf16, w.fp8.ptr, static_cast<const float*>(w.fp8_scales.ptr), bias_opt, m, n, k, alpha, beta, d_bf16, dequant_scratch) != 0) {
       return LOOM_ERR_CUDA;
     }
     return LOOM_OK;
@@ -55,37 +53,23 @@ LoomStatus Hy4FlashModel::run_dual_q_kv_a_proj(void* stream,
     if (use_mxfp8_decode_ && (D & 127) == 0 &&
         scratch_.d_mxfp8_norm_fp8.ptr && scratch_.d_mxfp8_norm_ue.ptr &&
         static_cast<size_t>(T) * static_cast<size_t>(D) <= scratch_.d_mxfp8_norm_fp8.bytes) {
-      if (loom_cuda_quantize_bf16_to_mxfp8(stream, d_normed, T, D,
-                                           scratch_.d_mxfp8_norm_fp8.ptr, scratch_.d_mxfp8_norm_ue.ptr) != 0) {
+      if (hy4_ops_->quantize_bf16_to_mxfp8(stream, d_normed, T, D, scratch_.d_mxfp8_norm_fp8.ptr, scratch_.d_mxfp8_norm_ue.ptr) != 0) {
         return LOOM_ERR_CUDA;
       }
       if (T <= 8) {
-        if (loom_cuda_gemm_mxfp8_decode_dual_bf16(stream,
-                                                  scratch_.d_mxfp8_norm_fp8.ptr, scratch_.d_mxfp8_norm_ue.ptr,
-                                                  lg.q_a_proj.fp8.ptr, static_cast<const float*>(lg.q_a_proj.fp8_scales.ptr),
-                                                  q_rank, d_q_a,
-                                                  lg.kv_a_proj.fp8.ptr, static_cast<const float*>(lg.kv_a_proj.fp8_scales.ptr),
-                                                  kv_dim, d_kv_a, T, D) != 0) {
+        if (hy4_ops_->gemm_mxfp8_decode_dual_bf16(stream, scratch_.d_mxfp8_norm_fp8.ptr, scratch_.d_mxfp8_norm_ue.ptr, lg.q_a_proj.fp8.ptr, static_cast<const float*>(lg.q_a_proj.fp8_scales.ptr), q_rank, d_q_a, lg.kv_a_proj.fp8.ptr, static_cast<const float*>(lg.kv_a_proj.fp8_scales.ptr), kv_dim, d_kv_a, T, D) != 0) {
           return LOOM_ERR_CUDA;
         }
       } else {
-        if (loom_cuda_gemm_mxfp8_decode_bf16(stream, scratch_.d_mxfp8_norm_fp8.ptr, scratch_.d_mxfp8_norm_ue.ptr,
-                                             lg.q_a_proj.fp8.ptr, static_cast<const float*>(lg.q_a_proj.fp8_scales.ptr),
-                                             nullptr, T, q_rank, D, 1.0f, 0.0f, d_q_a) != 0 ||
-            loom_cuda_gemm_mxfp8_decode_bf16(stream, scratch_.d_mxfp8_norm_fp8.ptr, scratch_.d_mxfp8_norm_ue.ptr,
-                                             lg.kv_a_proj.fp8.ptr, static_cast<const float*>(lg.kv_a_proj.fp8_scales.ptr),
-                                             nullptr, T, kv_dim, D, 1.0f, 0.0f, d_kv_a) != 0) {
+        if (hy4_ops_->gemm_mxfp8_decode_bf16(stream, scratch_.d_mxfp8_norm_fp8.ptr, scratch_.d_mxfp8_norm_ue.ptr, lg.q_a_proj.fp8.ptr, static_cast<const float*>(lg.q_a_proj.fp8_scales.ptr), nullptr, T, q_rank, D, 1.0f, 0.0f, d_q_a) != 0 ||
+            hy4_ops_->gemm_mxfp8_decode_bf16(stream, scratch_.d_mxfp8_norm_fp8.ptr, scratch_.d_mxfp8_norm_ue.ptr, lg.kv_a_proj.fp8.ptr, static_cast<const float*>(lg.kv_a_proj.fp8_scales.ptr), nullptr, T, kv_dim, D, 1.0f, 0.0f, d_kv_a) != 0) {
           return LOOM_ERR_CUDA;
         }
       }
       return LOOM_OK;
     }
     if (T <= 8) {
-      if (loom_cuda_gemm_fp8_w8a16_dual_bf16(stream, d_normed,
-                                             lg.q_a_proj.fp8.ptr, static_cast<const float*>(lg.q_a_proj.fp8_scales.ptr),
-                                             q_rank, d_q_a,
-                                             lg.kv_a_proj.fp8.ptr, static_cast<const float*>(lg.kv_a_proj.fp8_scales.ptr),
-                                             kv_dim, d_kv_a, T, D) != 0) {
+      if (hy4_ops_->gemm_fp8_w8a16_dual_bf16(stream, d_normed, lg.q_a_proj.fp8.ptr, static_cast<const float*>(lg.q_a_proj.fp8_scales.ptr), q_rank, d_q_a, lg.kv_a_proj.fp8.ptr, static_cast<const float*>(lg.kv_a_proj.fp8_scales.ptr), kv_dim, d_kv_a, T, D) != 0) {
         return LOOM_ERR_CUDA;
       }
       return LOOM_OK;
@@ -117,21 +101,12 @@ LoomStatus Hy4FlashModel::run_kv_b_q_abs(void* stream,
       }
       dequant_scratch = scratch_.d_fp8_dequant.ptr;
     }
-    if (loom_cuda_gemm_strided_batched_fp8_w8a16_bf16(
-            stream, d_q_ptr, static_cast<int64_t>(H) * QK, QK,
-            lg.kv_b_proj.w_uk_t_fp8.ptr, static_cast<const float*>(lg.kv_b_proj.w_uk_t_scales.ptr),
-            T, KV_RANK, NOPE, H,
-            d_q_abs_ptr, static_cast<int64_t>(H) * KV_RANK, KV_RANK,
-            dequant_scratch) != 0) {
+    if (hy4_ops_->gemm_strided_batched_fp8_w8a16_bf16(stream, d_q_ptr, static_cast<int64_t>(H) * QK, QK, lg.kv_b_proj.w_uk_t_fp8.ptr, static_cast<const float*>(lg.kv_b_proj.w_uk_t_scales.ptr), T, KV_RANK, NOPE, H, d_q_abs_ptr, static_cast<int64_t>(H) * KV_RANK, KV_RANK, dequant_scratch) != 0) {
       return LOOM_ERR_CUDA;
     }
     return LOOM_OK;
   }
-  if (loom_cuda_gemm_strided_batched_bf16(
-          stream, d_q_ptr, static_cast<int64_t>(H) * QK, QK,
-          lg.kv_b_proj.bf16.ptr, KV_RANK, static_cast<int64_t>(NOPE + VDIM) * KV_RANK,
-          false, T, KV_RANK, NOPE, H,
-          d_q_abs_ptr, static_cast<int64_t>(H) * KV_RANK, KV_RANK) != 0) {
+  if (hy4_ops_->gemm_strided_batched_bf16(stream, d_q_ptr, static_cast<int64_t>(H) * QK, QK, lg.kv_b_proj.bf16.ptr, KV_RANK, static_cast<int64_t>(NOPE + VDIM) * KV_RANK, false, T, KV_RANK, NOPE, H, d_q_abs_ptr, static_cast<int64_t>(H) * KV_RANK, KV_RANK) != 0) {
     return LOOM_ERR_CUDA;
   }
   return LOOM_OK;
@@ -155,22 +130,13 @@ LoomStatus Hy4FlashModel::run_kv_b_v_exp(void* stream,
       }
       dequant_scratch = scratch_.d_fp8_dequant.ptr;
     }
-    if (loom_cuda_gemm_strided_batched_fp8_w8a16_bf16(
-            stream, d_out_lat_ptr, static_cast<int64_t>(H) * KV_RANK, KV_RANK,
-            lg.kv_b_proj.w_uv_fp8.ptr, static_cast<const float*>(lg.kv_b_proj.w_uv_scales.ptr),
-            T, VDIM, KV_RANK, H,
-            d_attn_out_ptr, static_cast<int64_t>(H) * VDIM, VDIM,
-            dequant_scratch) != 0) {
+    if (hy4_ops_->gemm_strided_batched_fp8_w8a16_bf16(stream, d_out_lat_ptr, static_cast<int64_t>(H) * KV_RANK, KV_RANK, lg.kv_b_proj.w_uv_fp8.ptr, static_cast<const float*>(lg.kv_b_proj.w_uv_scales.ptr), T, VDIM, KV_RANK, H, d_attn_out_ptr, static_cast<int64_t>(H) * VDIM, VDIM, dequant_scratch) != 0) {
       return LOOM_ERR_CUDA;
     }
     return LOOM_OK;
   }
   const void* w_uv_ptr = static_cast<const uint8_t*>(lg.kv_b_proj.bf16.ptr) + static_cast<size_t>(NOPE) * KV_RANK * 2;
-  if (loom_cuda_gemm_strided_batched_bf16(
-          stream, d_out_lat_ptr, static_cast<int64_t>(H) * KV_RANK, KV_RANK,
-          w_uv_ptr, KV_RANK, static_cast<int64_t>(NOPE + VDIM) * KV_RANK,
-          true, T, VDIM, KV_RANK, H,
-          d_attn_out_ptr, static_cast<int64_t>(H) * VDIM, VDIM) != 0) {
+  if (hy4_ops_->gemm_strided_batched_bf16(stream, d_out_lat_ptr, static_cast<int64_t>(H) * KV_RANK, KV_RANK, w_uv_ptr, KV_RANK, static_cast<int64_t>(NOPE + VDIM) * KV_RANK, true, T, VDIM, KV_RANK, H, d_attn_out_ptr, static_cast<int64_t>(H) * VDIM, VDIM) != 0) {
     return LOOM_ERR_CUDA;
   }
   return LOOM_OK;
@@ -649,14 +615,11 @@ LoomStatus Hy4FlashModel::run_nvfp4_linear_gpu(void* stream,
                                 int32_t m,
                                 const Nvfp4GpuWeight& w,
                                 void* out_bf16) {
-  if (loom_cuda_quantize_bf16_to_nvfp4(stream, x_bf16, m, w.in_k, w.input_scale,
-                                       scratch_.d_nvfp4_q.ptr, scratch_.d_nvfp4_sf.ptr) != 0) {
+  if (hy4_ops_->quantize_bf16_to_nvfp4(stream, x_bf16, m, w.in_k, w.input_scale, scratch_.d_nvfp4_q.ptr, scratch_.d_nvfp4_sf.ptr) != 0) {
     return LOOM_ERR_CUDA;
   }
   const float alpha = w.input_scale * w.weight_scale_2;
-  if (loom_cuda_nvfp4_gemm(stream, scratch_.d_nvfp4_q.ptr, scratch_.d_nvfp4_sf.ptr,
-                           w.weight.ptr, w.scale_swizzled.ptr,
-                           m, w.out_n, w.in_k, alpha, out_bf16) != 0) {
+  if (hy4_ops_->nvfp4_gemm(stream, scratch_.d_nvfp4_q.ptr, scratch_.d_nvfp4_sf.ptr, w.weight.ptr, w.scale_swizzled.ptr, m, w.out_n, w.in_k, alpha, out_bf16) != 0) {
     return LOOM_ERR_CUDA;
   }
   return LOOM_OK;
@@ -677,13 +640,7 @@ LoomStatus Hy4FlashModel::run_nvfp4_mlp_gpu(void* stream,
   if (use_decode_nvfp4_moe_ && m >= 1 && m <= 8 &&
       ((D & 15) == 0) && ((I & 15) == 0) &&
       s.d_mlp_g.bytes >= x_bytes && s.d_mlp_u.bytes >= x_bytes) {
-    if (loom_cuda_nvfp4_mlp_small_m(
-            stream, x_bf16, m, D, I,
-            gate_w.weight.ptr, gate_w.scale_swizzled.ptr, gate_w.input_scale, gate_w.input_scale * gate_w.weight_scale_2,
-            up_w.weight.ptr, up_w.scale_swizzled.ptr, up_w.input_scale, up_w.input_scale * up_w.weight_scale_2,
-            down_w.weight.ptr, down_w.scale_swizzled.ptr, down_w.input_scale, down_w.input_scale * down_w.weight_scale_2,
-            swiglu_limit,
-            s.d_mlp_g.ptr, s.d_mlp_u.ptr, s.d_mlp_mid.ptr, out_bf16) != 0) {
+    if (loom::runtime::call_desc(hy4_ops_->nvfp4_mlp_small_m, stream, LoomNvfp4MlpSmallMDesc{.x_bf16 = x_bf16, .m = m, .hidden_dim = D, .inter_dim = I, .gate_w = gate_w.weight.ptr, .gate_sf = gate_w.scale_swizzled.ptr, .gate_input_scale = gate_w.input_scale, .gate_alpha = gate_w.input_scale * gate_w.weight_scale_2, .up_w = up_w.weight.ptr, .up_sf = up_w.scale_swizzled.ptr, .up_input_scale = up_w.input_scale, .up_alpha = up_w.input_scale * up_w.weight_scale_2, .down_w = down_w.weight.ptr, .down_sf = down_w.scale_swizzled.ptr, .down_input_scale = down_w.input_scale, .down_alpha = down_w.input_scale * down_w.weight_scale_2, .swiglu_limit = swiglu_limit, .scratch_x_q_bf16 = s.d_mlp_g.ptr, .scratch_x_q_up_bf16 = s.d_mlp_u.ptr, .scratch_mid_bf16 = s.d_mlp_mid.ptr, .out_bf16 = out_bf16}) != 0) {
       return LOOM_ERR_CUDA;
     }
     return LOOM_OK;
@@ -728,9 +685,7 @@ LoomStatus Hy4FlashModel::run_mla_q_path(void* stream, const Hy4LayerGpu& lg, in
                              T, cfg_.q_lora_rank, cfg_.rms_norm_eps, s.d_q_c.ptr) != 0 ||
       run_dense_linear(stream, s.d_q_c.ptr, lg.q_b_proj, nullptr,
                        T, H * QK, cfg_.q_lora_rank, 1.0f, 0.0f, s.d_q.ptr) != LOOM_OK ||
-      loom_cuda_rope_interleaved_bf16(stream, s.d_q.ptr,
-                                      static_cast<const int32_t*>(s.d_positions.ptr),
-                                      T, H, QK, H * QK, NOPE, ROPE, lg.rope_theta) != 0 ||
+      hy4_ops_->rope_interleaved_bf16(stream, s.d_q.ptr, static_cast<const int32_t*>(s.d_positions.ptr), T, H, QK, H * QK, NOPE, ROPE, lg.rope_theta) != 0 ||
       run_kv_b_q_abs(stream, s.d_q.ptr, lg, T, s.d_q_abs.ptr) != LOOM_OK) {
     return LOOM_ERR_CUDA;
   }
@@ -744,13 +699,7 @@ LoomStatus Hy4FlashModel::run_mla_pre_proj(void* stream, const Hy4LayerGpu& lg, 
   const int32_t ROPE = lg.qk_rope_dim;
   const int32_t KV_RANK = cfg_.kv_lora_rank;
 
-  if (loom_cuda_ihc_pre_rmsnorm(stream, s.d_residual.ptr,
-                                static_cast<const float*>(lg.hc_attn.hc_fn.ptr),
-                                static_cast<const float*>(lg.hc_attn.hc_scale.ptr),
-                                static_cast<const float*>(lg.hc_attn.hc_base.ptr),
-                                lg.input_layernorm.ptr,
-                                T, HC, D, cfg_.hc_magnitude, cfg_.hc_eps, cfg_.rms_norm_eps,
-                                nullptr, s.d_normed.ptr, static_cast<float*>(s.d_post_gates.ptr)) != 0) {
+  if (hy4_ops_->ihc_pre_rmsnorm(stream, s.d_residual.ptr, static_cast<const float*>(lg.hc_attn.hc_fn.ptr), static_cast<const float*>(lg.hc_attn.hc_scale.ptr), static_cast<const float*>(lg.hc_attn.hc_base.ptr), lg.input_layernorm.ptr, T, HC, D, cfg_.hc_magnitude, cfg_.hc_eps, cfg_.rms_norm_eps, nullptr, s.d_normed.ptr, static_cast<float*>(s.d_post_gates.ptr)) != 0) {
     return LOOM_ERR_CUDA;
   }
   if (use_dual_qkv) {
@@ -783,10 +732,7 @@ LoomStatus Hy4FlashModel::run_linear_gate(void* stream,
       s.d_mxfp8_norm_fp8.ptr && s.d_mxfp8_norm_ue.ptr &&
       static_cast<size_t>(T) * static_cast<size_t>(D) <= s.d_mxfp8_norm_fp8.bytes;
   if (reuse_norm_mxfp8) {
-    return (loom_cuda_gemm_mxfp8_decode_bf16(stream, s.d_mxfp8_norm_fp8.ptr, s.d_mxfp8_norm_ue.ptr,
-                                             lg.linear_gate.fp8.ptr,
-                                             static_cast<const float*>(lg.linear_gate.fp8_scales.ptr),
-                                             nullptr, T, H * VDIM, D, 1.0f, 0.0f, s.d_attn_gate.ptr) == 0)
+    return (hy4_ops_->gemm_mxfp8_decode_bf16(stream, s.d_mxfp8_norm_fp8.ptr, s.d_mxfp8_norm_ue.ptr, lg.linear_gate.fp8.ptr, static_cast<const float*>(lg.linear_gate.fp8_scales.ptr), nullptr, T, H * VDIM, D, 1.0f, 0.0f, s.d_attn_gate.ptr) == 0)
                ? LOOM_OK
                : LOOM_ERR_CUDA;
   }
@@ -834,12 +780,8 @@ LoomStatus Hy4FlashModel::run_post_attn_to_mlp_norm(void* stream,
       ((H * VDIM) & 127) == 0 && s.d_mxfp8_tmp_fp8.ptr && s.d_mxfp8_tmp_ue.ptr &&
       static_cast<size_t>(T) * static_cast<size_t>(H * VDIM) <= s.d_mxfp8_tmp_fp8.bytes;
   if (fuse_o_mxfp8) {
-    if (loom_cuda_sigmoid_gate_mul_mxfp8(stream, s.d_attn_out.ptr, s.d_attn_gate.ptr,
-                                         T, H * VDIM, s.d_mxfp8_tmp_fp8.ptr, s.d_mxfp8_tmp_ue.ptr) != 0 ||
-        loom_cuda_gemm_mxfp8_decode_bf16(stream, s.d_mxfp8_tmp_fp8.ptr, s.d_mxfp8_tmp_ue.ptr,
-                                         lg.o_proj.fp8.ptr,
-                                         static_cast<const float*>(lg.o_proj.fp8_scales.ptr),
-                                         nullptr, T, D, H * VDIM, 1.0f, 0.0f, s.d_o_out.ptr) != 0) {
+    if (hy4_ops_->sigmoid_gate_mul_mxfp8(stream, s.d_attn_out.ptr, s.d_attn_gate.ptr, T, H * VDIM, s.d_mxfp8_tmp_fp8.ptr, s.d_mxfp8_tmp_ue.ptr) != 0 ||
+        hy4_ops_->gemm_mxfp8_decode_bf16(stream, s.d_mxfp8_tmp_fp8.ptr, s.d_mxfp8_tmp_ue.ptr, lg.o_proj.fp8.ptr, static_cast<const float*>(lg.o_proj.fp8_scales.ptr), nullptr, T, D, H * VDIM, 1.0f, 0.0f, s.d_o_out.ptr) != 0) {
       return LOOM_ERR_CUDA;
     }
   } else {
@@ -859,15 +801,8 @@ LoomStatus Hy4FlashModel::run_post_attn_to_mlp_norm(void* stream,
     }
     attn_final = s.d_hidden.ptr;
   }
-  if (loom_cuda_ihc_post(stream, attn_final, static_cast<const float*>(s.d_post_gates.ptr),
-                         T, HC, D, s.d_residual.ptr) != 0 ||
-      loom_cuda_ihc_pre_rmsnorm(stream, s.d_residual.ptr,
-                                static_cast<const float*>(lg.hc_mlp.hc_fn.ptr),
-                                static_cast<const float*>(lg.hc_mlp.hc_scale.ptr),
-                                static_cast<const float*>(lg.hc_mlp.hc_base.ptr),
-                                lg.post_attention_layernorm.ptr,
-                                T, HC, D, cfg_.hc_magnitude, cfg_.hc_eps, cfg_.rms_norm_eps,
-                                nullptr, s.d_normed.ptr, static_cast<float*>(s.d_post_gates.ptr)) != 0) {
+  if (hy4_ops_->ihc_post(stream, attn_final, static_cast<const float*>(s.d_post_gates.ptr), T, HC, D, s.d_residual.ptr) != 0 ||
+      hy4_ops_->ihc_pre_rmsnorm(stream, s.d_residual.ptr, static_cast<const float*>(lg.hc_mlp.hc_fn.ptr), static_cast<const float*>(lg.hc_mlp.hc_scale.ptr), static_cast<const float*>(lg.hc_mlp.hc_base.ptr), lg.post_attention_layernorm.ptr, T, HC, D, cfg_.hc_magnitude, cfg_.hc_eps, cfg_.rms_norm_eps, nullptr, s.d_normed.ptr, static_cast<float*>(s.d_post_gates.ptr)) != 0) {
     return LOOM_ERR_CUDA;
   }
   return LOOM_OK;
@@ -906,12 +841,8 @@ LoomStatus Hy4FlashModel::run_kv_norm_rope_write(void* stream,
   const int32_t KV_RANK = cfg_.kv_lora_rank;
   const int32_t ROPE = lg.qk_rope_dim;
   const int32_t rc = use_lowbit_kv_
-      ? loom_cuda_kv_norm_rope_write_mxfp8_devpos(stream, d_kv_a, lg.kv_a_layernorm.ptr,
-                                                  d_pos, d_pos0, T, KV_RANK, ROPE, ring_cap,
-                                                  cfg_.rms_norm_eps, lg.rope_theta, dst_mxfp8)
-      : loom_cuda_kv_norm_rope_write_devpos(stream, d_kv_a, lg.kv_a_layernorm.ptr,
-                                            d_pos, d_pos0, T, KV_RANK, ROPE,
-                                            cfg_.rms_norm_eps, lg.rope_theta, dst_kvc, dst_kpe);
+      ? hy4_ops_->kv_norm_rope_write_mxfp8_devpos(stream, d_kv_a, lg.kv_a_layernorm.ptr, d_pos, d_pos0, T, KV_RANK, ROPE, ring_cap, cfg_.rms_norm_eps, lg.rope_theta, dst_mxfp8)
+      : hy4_ops_->kv_norm_rope_write_devpos(stream, d_kv_a, lg.kv_a_layernorm.ptr, d_pos, d_pos0, T, KV_RANK, ROPE, cfg_.rms_norm_eps, lg.rope_theta, dst_kvc, dst_kpe);
   return (rc == 0) ? LOOM_OK : LOOM_ERR_CUDA;
 }
 
@@ -939,15 +870,11 @@ LoomStatus Hy4FlashModel::run_mla_dense_attn(void* stream,
   const auto* sink = static_cast<const float*>(lg.learnable_sink.ptr);
   int32_t rc = 0;
   if (use_lowbit_kv_) {
-    rc = loom_cuda_mla_absorbed_attn_mxfp8_tree(stream, d_q_abs, q_pe, QK, H * QK, kv_mxfp8, d_pos, sink,
-                                                T, d_kv_len, kv_len, ring_cap, H, KV_RANK, ROPE,
-                                                swa_window, scale, d_tree_mask, d_out_lat);
+    rc = loom::runtime::call_desc(hy4_ops_->mla_absorbed_attn_mxfp8_tree, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = d_q_abs, .q_pe_bf16 = q_pe, .q_pe_head_stride = QK, .q_pe_token_stride = H * QK, .kv_c_cache = kv_mxfp8, .q_positions_dev = d_pos, .kv_len_dev = d_kv_len, .sinks_f32 = sink, .tree_mask_dev = d_tree_mask, .num_q_tokens = T, .kv_len = kv_len, .capacity = ring_cap, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .sliding_window = swa_window, .attn_scale = scale, .out_latent_bf16 = d_out_lat});
   } else if (d_kv_len) {
-    rc = loom_cuda_mla_absorbed_attn_bf16_devlen(stream, d_q_abs, q_pe, QK, H * QK, kv_c, k_pe, d_pos, sink,
-                                                 T, d_kv_len, H, KV_RANK, ROPE, swa_window, scale, d_out_lat);
+    rc = loom::runtime::call_desc(hy4_ops_->mla_absorbed_attn_bf16_devlen, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = d_q_abs, .q_pe_bf16 = q_pe, .q_pe_head_stride = QK, .q_pe_token_stride = H * QK, .kv_c_cache = kv_c, .k_pe_cache = k_pe, .q_positions_dev = d_pos, .kv_len_dev = d_kv_len, .sinks_f32 = sink, .num_q_tokens = T, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .sliding_window = swa_window, .attn_scale = scale, .out_latent_bf16 = d_out_lat});
   } else {
-    rc = loom_cuda_mla_absorbed_attn_bf16(stream, d_q_abs, q_pe, QK, H * QK, kv_c, k_pe, d_pos, sink,
-                                          T, kv_len, H, KV_RANK, ROPE, swa_window, scale, d_out_lat);
+    rc = loom::runtime::call_desc(hy4_ops_->mla_absorbed_attn_bf16, stream, LoomMlaAttnDesc{.q_absorbed_bf16 = d_q_abs, .q_pe_bf16 = q_pe, .q_pe_head_stride = QK, .q_pe_token_stride = H * QK, .kv_c_cache = kv_c, .k_pe_cache = k_pe, .q_positions_dev = d_pos, .sinks_f32 = sink, .num_q_tokens = T, .kv_len = kv_len, .num_heads = H, .kv_lora_rank = KV_RANK, .qk_rope_dim = ROPE, .sliding_window = swa_window, .attn_scale = scale, .out_latent_bf16 = d_out_lat});
   }
   return (rc == 0) ? LOOM_OK : LOOM_ERR_CUDA;
 }
@@ -1051,12 +978,7 @@ LoomStatus Hy4FlashModel::run_router_topk(void* stream,
   if (loom_cuda_gemm_bf16_f32out(stream, d_in_bf16, lg.router_weight.ptr,
                                  T, cfg_.n_routed_experts, cfg_.hidden_size, 1.0f, 0.0f,
                                  static_cast<float*>(s.d_router_logits.ptr)) != 0 ||
-      loom_cuda_moe_router_sigmoid_topk(stream, static_cast<const float*>(s.d_router_logits.ptr),
-                                        static_cast<const float*>(lg.router_bias.ptr),
-                                        T, cfg_.n_routed_experts, cfg_.num_experts_per_tok,
-                                        cfg_.norm_topk_prob, cfg_.routed_scaling_factor,
-                                        static_cast<int32_t*>(d_ids),
-                                        static_cast<float*>(d_wts)) != 0) {
+      hy4_ops_->moe_router_sigmoid_topk(stream, static_cast<const float*>(s.d_router_logits.ptr), static_cast<const float*>(lg.router_bias.ptr), T, cfg_.n_routed_experts, cfg_.num_experts_per_tok, cfg_.norm_topk_prob, cfg_.routed_scaling_factor, static_cast<int32_t*>(d_ids), static_cast<float*>(d_wts)) != 0) {
     return LOOM_ERR_CUDA;
   }
   return LOOM_OK;
@@ -1087,8 +1009,7 @@ LoomStatus Hy4FlashModel::run_combine_norm_and_ihc_post(void* stream,
     }
     mlp_final = s.d_mlp_out.ptr;
   }
-  return (loom_cuda_ihc_post(stream, mlp_final, static_cast<const float*>(s.d_post_gates.ptr),
-                             T, cfg_.hc_mult, cfg_.hidden_size, s.d_residual.ptr) == 0)
+  return (hy4_ops_->ihc_post(stream, mlp_final, static_cast<const float*>(s.d_post_gates.ptr), T, cfg_.hc_mult, cfg_.hidden_size, s.d_residual.ptr) == 0)
              ? LOOM_OK
              : LOOM_ERR_CUDA;
 }
@@ -1096,11 +1017,7 @@ LoomStatus Hy4FlashModel::run_combine_norm_and_ihc_post(void* stream,
 LoomStatus Hy4FlashModel::run_final_head_argmax(void* stream, const void* head_res, int32_t M_head) {
   auto& s = scratch_;
   const int32_t D = cfg_.hidden_size;
-  if (loom_cuda_ihc_head(stream, head_res,
-                         static_cast<const float*>(hc_head_fn_.ptr),
-                         static_cast<const float*>(hc_head_scale_.ptr),
-                         static_cast<const float*>(hc_head_base_.ptr),
-                         M_head, cfg_.hc_mult, D, cfg_.hc_eps, cfg_.rms_norm_eps, s.d_head_out.ptr) != 0 ||
+  if (hy4_ops_->ihc_head(stream, head_res, static_cast<const float*>(hc_head_fn_.ptr), static_cast<const float*>(hc_head_scale_.ptr), static_cast<const float*>(hc_head_base_.ptr), M_head, cfg_.hc_mult, D, cfg_.hc_eps, cfg_.rms_norm_eps, s.d_head_out.ptr) != 0 ||
       loom_cuda_rmsnorm_bf16(stream, s.d_head_out.ptr, final_norm_.ptr,
                              M_head, D, cfg_.rms_norm_eps, s.d_final_norm.ptr) != 0 ||
       run_lm_head_logits(stream, s.d_final_norm.ptr, M_head, s.d_logits.ptr) != LOOM_OK ||
@@ -1208,26 +1125,13 @@ LoomStatus Hy4FlashModel::run_indexer_score_topk(void* stream,
   }
   if (loom_cuda_gemm_bf16(stream, d_q_c, iv.query_proj, nullptr,
                           T, iv.num_heads * 128, cfg_.q_lora_rank, 1.0f, 0.0f, s.d_idx_q.ptr) != 0 ||
-      loom_cuda_rope_interleaved_bf16(stream, s.d_idx_q.ptr, d_positions,
-                                      T, iv.num_heads, 128, iv.num_heads * 128, 64, 64, lg.rope_theta) != 0 ||
+      hy4_ops_->rope_interleaved_bf16(stream, s.d_idx_q.ptr, d_positions, T, iv.num_heads, 128, iv.num_heads * 128, 64, 64, lg.rope_theta) != 0 ||
       loom_cuda_gemm_bf16_f32out(stream, d_normed, iv.head_weight_proj,
                                  T, iv.num_heads, cfg_.hidden_size, 1.0f, 0.0f,
                                  static_cast<float*>(s.d_idx_hw.ptr)) != 0 ||
       (use_lowbit_kv_
-           ? loom_cuda_indexer_score_topk_mxfp4(stream, s.d_idx_q.ptr,
-                                                static_cast<const float*>(s.d_idx_hw.ptr),
-                                                hpool.group_keys_fp4_dev(), hpool.group_keys_ue8m0_dev(),
-                                                d_positions, T, iv.num_heads, n_groups, hpool.compress_ratio(),
-                                                hpool.group_budget(),
-                                                static_cast<float*>(s.d_idx_scores.ptr),
-                                                static_cast<int32_t*>(s.d_idx_topk_log.ptr))
-           : loom_cuda_indexer_score_topk(stream, s.d_idx_q.ptr,
-                                          static_cast<const float*>(s.d_idx_hw.ptr),
-                                          hpool.group_keys_dev(), d_positions,
-                                          T, iv.num_heads, n_groups, hpool.compress_ratio(),
-                                          hpool.group_budget(),
-                                          static_cast<float*>(s.d_idx_scores.ptr),
-                                          static_cast<int32_t*>(s.d_idx_topk_log.ptr))) != 0) {
+           ? hy4_ops_->indexer_score_topk_mxfp4(stream, s.d_idx_q.ptr, static_cast<const float*>(s.d_idx_hw.ptr), hpool.group_keys_fp4_dev(), hpool.group_keys_ue8m0_dev(), d_positions, T, iv.num_heads, n_groups, hpool.compress_ratio(), hpool.group_budget(), static_cast<float*>(s.d_idx_scores.ptr), static_cast<int32_t*>(s.d_idx_topk_log.ptr))
+           : hy4_ops_->indexer_score_topk(stream, s.d_idx_q.ptr, static_cast<const float*>(s.d_idx_hw.ptr), hpool.group_keys_dev(), d_positions, T, iv.num_heads, n_groups, hpool.compress_ratio(), hpool.group_budget(), static_cast<float*>(s.d_idx_scores.ptr), static_cast<int32_t*>(s.d_idx_topk_log.ptr))) != 0) {
     return LOOM_ERR_CUDA;
   }
   return LOOM_OK;
@@ -1239,18 +1143,12 @@ LoomStatus Hy4FlashModel::run_lm_head_logits(void* stream,
                                              void* d_logits) {
   const int32_t D = cfg_.hidden_size;
   const int32_t rc = lm_head_fp8_.is_fp8()
-      ? loom_cuda_gemm_fp8_w8a16_f32out(stream, d_final_norm, lm_head_fp8_.fp8.ptr,
-                                        static_cast<const float*>(lm_head_fp8_.fp8_scales.ptr),
-                                        M_head, cfg_.vocab_size, D, 1.0f, 0.0f,
-                                        static_cast<float*>(d_logits), nullptr)
+      ? hy4_ops_->gemm_fp8_w8a16_f32out(stream, d_final_norm, lm_head_fp8_.fp8.ptr, static_cast<const float*>(lm_head_fp8_.fp8_scales.ptr), M_head, cfg_.vocab_size, D, 1.0f, 0.0f, static_cast<float*>(d_logits), nullptr)
       : (lm_head_bf16_.ptr
              ? loom_cuda_gemm_bf16_f32out(stream, d_final_norm, lm_head_bf16_.ptr,
                                           M_head, cfg_.vocab_size, D, 1.0f, 0.0f,
                                           static_cast<float*>(d_logits))
-             : loom_cuda_gemm_bf16_f32w_f32out(stream, d_final_norm,
-                                               static_cast<const float*>(lm_head_.ptr),
-                                               M_head, cfg_.vocab_size, D,
-                                               static_cast<float*>(d_logits)));
+             : hy4_ops_->gemm_bf16_f32w_f32out(stream, d_final_norm, static_cast<const float*>(lm_head_.ptr), M_head, cfg_.vocab_size, D, static_cast<float*>(d_logits)));
   return (rc == 0) ? LOOM_OK : LOOM_ERR_CUDA;
 }
 
@@ -1306,20 +1204,14 @@ LoomStatus Hy4FlashModel::run_engram_gpu_update(const Hy4LayerGpu& lg,
       return LOOM_ERR_CUDA;
     }
   }
-  if (loom_cuda_engram_lookup_norm(compute_stream_, fp8_dev, scale_dev,
-                                   static_cast<const uint8_t*>(lmask_dev),
-                                   lg.engram.lookup_norm.ptr, T, cols, hd, s.d_eng_norm.ptr) != 0) {
+  if (hy4_ops_->engram_lookup_norm(compute_stream_, fp8_dev, scale_dev, static_cast<const uint8_t*>(lmask_dev), lg.engram.lookup_norm.ptr, T, cols, hd, s.d_eng_norm.ptr) != 0) {
     return LOOM_ERR_CUDA;
   }
   const int32_t total_width = cols * hd;
   const int32_t out_proj = (cfg_.hc_mult + 1) * cfg_.hidden_size;
   if (run_dense_linear(compute_stream_, s.d_eng_norm.ptr, lg.engram.proj_weight, lg.engram.proj_bias.ptr,
                        T, out_proj, total_width, 1.0f, 0.0f, s.d_eng_proj.ptr) != LOOM_OK ||
-      loom_cuda_engram_gated_update(compute_stream_, s.d_residual.ptr, s.d_eng_proj.ptr,
-                                    static_cast<const uint8_t*>(tlive_dev),
-                                    lg.engram.key_norm.ptr, lg.engram.query_norm.ptr,
-                                    lg.engram.pre_gamma.ptr, lg.engram.hc_scales.ptr,
-                                    T, cfg_.hc_mult, cfg_.hidden_size, s.d_residual_tmp.ptr) != 0) {
+      hy4_ops_->engram_gated_update(compute_stream_, s.d_residual.ptr, s.d_eng_proj.ptr, static_cast<const uint8_t*>(tlive_dev), lg.engram.key_norm.ptr, lg.engram.query_norm.ptr, lg.engram.pre_gamma.ptr, lg.engram.hc_scales.ptr, T, cfg_.hc_mult, cfg_.hidden_size, s.d_residual_tmp.ptr) != 0) {
     return LOOM_ERR_CUDA;
   }
   if (used_mapped && ev_eng_done_[used_eng_slot]) {

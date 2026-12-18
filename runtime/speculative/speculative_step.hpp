@@ -35,7 +35,6 @@ inline void report_error_detail(ErrorSink* sink, const char* msg) noexcept {
  *   2. Overflow-safe context/mask draft-K clamping.
  *   3. Post-mutation exception firewall with automatic sequence poisoning.
  *   4. Immediate per-chunk publication driver for sub-batched decode.
- *   5. SpecStepLedger tracking verify / rollback / commit state transitions.
  * ============================================================================ */
 
 /* Pre-reserve token_history with geometric growth BEFORE irreversible GPU/state mutation

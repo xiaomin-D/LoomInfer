@@ -207,7 +207,7 @@ if [ "${DO_BUILD}" -eq 1 ]; then
 
   RELEASE_RPATH_MODE="1"
   if [ "${LOOM_OS}" != "Darwin" ]; then
-    cuda_dyn="$(readelf -d "${BUILD_ABS}/libloom_cuda_ops.so" 2>/dev/null || true)"
+    cuda_dyn="$(readelf -d "${BUILD_ABS}/libloom_device_ops.so" 2>/dev/null || true)"
     if grep -qE 'libcudart\.so|libcuda\.so' <<< "${cuda_dyn}"; then
       RELEASE_RPATH_MODE="cuda"
     else
@@ -233,7 +233,7 @@ for f in \
   "${SERVER_SRC_BIN}" \
   "${VERIFY_SRC_BIN}" \
   "${BUILD_ABS}/libloom_runner.${LIB_EXT}" \
-  "${BUILD_ABS}/libloom_cuda_ops.${LIB_EXT}" \
+  "${BUILD_ABS}/libloom_device_ops.${LIB_EXT}" \
   "${BUILD_ABS}/libloom_cpu_ops.${LIB_EXT}"; do
   if [ ! -f "${f}" ]; then
     echo "[package] ERROR: Missing build artifact: ${f}" >&2
@@ -253,7 +253,7 @@ if [ -n "${VARIANT_OVERRIDE}" ]; then
 elif [ "${LOOM_OS}" = "Darwin" ]; then
   PLATFORM="macos-${ARCH_NORM}"
 else
-  cuda_dyn="$(readelf -d "${BUILD_ABS}/libloom_cuda_ops.so" 2>/dev/null || true)"
+  cuda_dyn="$(readelf -d "${BUILD_ABS}/libloom_device_ops.so" 2>/dev/null || true)"
   if grep -qE 'libcudart\.so|libcuda\.so' <<< "${cuda_dyn}"; then
     PLATFORM="linux-${ARCH_NORM}-cuda12"
   else
@@ -277,7 +277,7 @@ cp "${VERIFY_SRC_BIN}" "${PKG_DIR}/bin/loom-verify"
 chmod 755 "${PKG_DIR}/bin/loom-server" "${PKG_DIR}/bin/loom-verify"
 
 cp "${BUILD_ABS}/libloom_runner.${LIB_EXT}" "${PKG_DIR}/lib/libloom_runner.${LIB_EXT}"
-cp "${BUILD_ABS}/libloom_cuda_ops.${LIB_EXT}" "${PKG_DIR}/lib/libloom_cuda_ops.${LIB_EXT}"
+cp "${BUILD_ABS}/libloom_device_ops.${LIB_EXT}" "${PKG_DIR}/lib/libloom_device_ops.${LIB_EXT}"
 cp "${BUILD_ABS}/libloom_cpu_ops.${LIB_EXT}" "${PKG_DIR}/lib/libloom_cpu_ops.${LIB_EXT}"
 chmod 755 "${PKG_DIR}/lib/"*".${LIB_EXT}"
 
@@ -372,14 +372,14 @@ if [ "${LOOM_OS}" = "Darwin" ]; then
     done <<< "${rps}"
   }
 
-  for lib in libloom_cuda_ops.dylib libloom_cpu_ops.dylib; do
+  for lib in libloom_device_ops.dylib libloom_cpu_ops.dylib; do
     strip_macos_rpaths "${PKG_DIR}/lib/${lib}"
     install_name_tool -id "@rpath/${lib}" "${PKG_DIR}/lib/${lib}"
   done
 
   strip_macos_rpaths "${PKG_DIR}/lib/libloom_runner.dylib"
   install_name_tool -id "@rpath/libloom_runner.dylib" "${PKG_DIR}/lib/libloom_runner.dylib"
-  install_name_tool -change "@rpath/libloom_cuda_ops.dylib" "@loader_path/libloom_cuda_ops.dylib" "${PKG_DIR}/lib/libloom_runner.dylib"
+  install_name_tool -change "@rpath/libloom_device_ops.dylib" "@loader_path/libloom_device_ops.dylib" "${PKG_DIR}/lib/libloom_runner.dylib"
   install_name_tool -change "@rpath/libloom_cpu_ops.dylib" "@loader_path/libloom_cpu_ops.dylib" "${PKG_DIR}/lib/libloom_runner.dylib"
   install_name_tool -add_rpath "@loader_path" "${PKG_DIR}/lib/libloom_runner.dylib"
 
@@ -391,7 +391,7 @@ if [ "${LOOM_OS}" = "Darwin" ]; then
 
   echo "[package] Applying ad-hoc code signatures..."
   for f in \
-    "${PKG_DIR}/lib/libloom_cuda_ops.dylib" \
+    "${PKG_DIR}/lib/libloom_device_ops.dylib" \
     "${PKG_DIR}/lib/libloom_cpu_ops.dylib" \
     "${PKG_DIR}/lib/libloom_runner.dylib" \
     "${PKG_DIR}/bin/loom-server" \
@@ -402,7 +402,7 @@ if [ "${LOOM_OS}" = "Darwin" ]; then
 
   # Strict Mach-O relocatability & deployment-target audit (zero personal/build paths, exact @loader_path links, portable minos).
   for f in \
-    "${PKG_DIR}/lib/libloom_cuda_ops.dylib" \
+    "${PKG_DIR}/lib/libloom_device_ops.dylib" \
     "${PKG_DIR}/lib/libloom_cpu_ops.dylib" \
     "${PKG_DIR}/lib/libloom_runner.dylib" \
     "${PKG_DIR}/bin/loom-server" \
@@ -444,11 +444,11 @@ else
       CUDA_RPATH='/usr/local/cuda/lib64:/usr/local/cuda/targets/x86_64-linux/lib:/usr/local/cuda-12.9/lib64:/usr/local/cuda-12.8/lib64:/usr/lib/wsl/lib'
       patchelf --set-rpath "\$ORIGIN/../lib:${CUDA_RPATH}" "${PKG_DIR}/bin/loom-server"
       patchelf --set-rpath "\$ORIGIN/../lib:${CUDA_RPATH}" "${PKG_DIR}/bin/loom-verify"
-      patchelf --set-rpath "\$ORIGIN:${CUDA_RPATH}" "${PKG_DIR}/lib/libloom_cuda_ops.so"
+      patchelf --set-rpath "\$ORIGIN:${CUDA_RPATH}" "${PKG_DIR}/lib/libloom_device_ops.so"
     else
       patchelf --set-rpath '$ORIGIN/../lib' "${PKG_DIR}/bin/loom-server"
       patchelf --set-rpath '$ORIGIN/../lib' "${PKG_DIR}/bin/loom-verify"
-      patchelf --set-rpath '$ORIGIN' "${PKG_DIR}/lib/libloom_cuda_ops.so"
+      patchelf --set-rpath '$ORIGIN' "${PKG_DIR}/lib/libloom_device_ops.so"
     fi
     patchelf --set-rpath '$ORIGIN' "${PKG_DIR}/lib/libloom_cpu_ops.so"
     patchelf --set-rpath '$ORIGIN' "${PKG_DIR}/lib/libloom_runner.so"
@@ -498,7 +498,7 @@ else
     echo "[package] Verified libloom_cpu_ops.so runtime AVX-512 isolation: ${cpu_summary}"
 
     for elf_bin in \
-      "${PKG_DIR}/lib/libloom_cuda_ops.so" \
+      "${PKG_DIR}/lib/libloom_device_ops.so" \
       "${PKG_DIR}/lib/libloom_runner.so" \
       "${PKG_DIR}/bin/loom-verify" \
       "${PKG_DIR}/bin/loom-server"; do
@@ -519,7 +519,7 @@ else
     "${PKG_DIR}/bin/loom-server" \
     "${PKG_DIR}/bin/loom-verify" \
     "${PKG_DIR}/lib/libloom_runner.so" \
-    "${PKG_DIR}/lib/libloom_cuda_ops.so" \
+    "${PKG_DIR}/lib/libloom_device_ops.so" \
     "${PKG_DIR}/lib/libloom_cpu_ops.so"; do
     rpath_line="$(readelf -d "${f}" | grep -E 'RPATH|RUNPATH' || true)"
     if grep -qE '(/home/|/Users/|/opt/homebrew/|build_release|build_cpu|build_mac|/build/)' <<< "${rpath_line}"; then
@@ -546,7 +546,7 @@ else
       printf '%s\n' "${ldd_out}" >&2
       exit 1
     fi
-    for dep in libloom_runner.so libloom_cuda_ops.so libloom_cpu_ops.so; do
+    for dep in libloom_runner.so libloom_device_ops.so libloom_cpu_ops.so; do
       resolved_dep="$(printf '%s\n' "${ldd_out}" | awk -v d="${dep}" '$1 == d && $2 == "=>" {print $3; exit}')"
       resolved_canon="$(readlink -f "${resolved_dep}" 2>/dev/null || echo "${resolved_dep}")"
       expected_canon="$(readlink -f "${PKG_DIR}/lib/${dep}" 2>/dev/null || echo "${PKG_DIR}/lib/${dep}")"

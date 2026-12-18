@@ -277,7 +277,7 @@ Qwen4CudaScratch& qwen4_scratch() {
 
 }  // namespace loom_kernel_qwen4
 
-extern "C" int32_t loom_cuda_release_qwen4_scratch(void) {
+extern "C" int32_t loom_internal_release_qwen4_scratch(void) {
   loom_kernel_qwen4::qwen4_scratch().release_all();
   return 0;
 }
@@ -2957,9 +2957,6 @@ int32_t loom_dev_spec_greedy_accept(void* stream, const int32_t* target_argmax_d
   return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
 }
 
-int32_t loom_metal_gate_begin(void*, int32_t*, uint32_t*, uint32_t) { return -1; }
-int32_t loom_metal_gate_release(void*, int32_t) { return -1; }
-int32_t loom_metal_gate_settle(void*) { return 0; }
 int32_t loom_dev_concurrent_begin(void*) { return 0; }
 int32_t loom_dev_concurrent_barrier(void*) { return 0; }
 int32_t loom_dev_concurrent_end(void*) { return 0; }

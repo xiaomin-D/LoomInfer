@@ -2734,17 +2734,4 @@ int32_t loom_dsv41_mxfp4_moe_assigns_bf16_ex(
   return dsv41_quant_last_err();
 }
 
-int32_t loom_dsv41_mxfp4_moe_assigns_bf16(
-    void* stream, const void* a_fp8_u8, const void* a_ue8m0_u8, const LoomMxfp4ExpertPtrs* experts_host,
-    int32_t num_experts_total, const int32_t* assign_tok_host, const int32_t* assign_slot_host,
-    const int32_t* assign_eid_host, const float* assign_weight_host, int32_t num_assigns,
-    int32_t hidden_dim, int32_t inter_dim, float swiglu_limit,
-    void* scratch_mid_bf16, void* scratch_mid_fp8, void* scratch_mid_ue8m0, void* out_slots_bf16) {
-  return loom_dsv41_mxfp4_moe_assigns_bf16_ex(
-      stream, a_fp8_u8, a_ue8m0_u8, experts_host, num_experts_total,
-      assign_tok_host, assign_slot_host, assign_eid_host, assign_weight_host,
-      num_assigns, hidden_dim, inter_dim, swiglu_limit, LOOM_MOE_FLAG_NONE,
-      scratch_mid_bf16, scratch_mid_fp8, scratch_mid_ue8m0, out_slots_bf16);
-}
-
 }  // extern "C"

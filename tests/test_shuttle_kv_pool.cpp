@@ -1,4 +1,6 @@
+#include "loom_ext_qwen4.h"
 #include "memory/shuttle_kv_pool.hpp"
+#include "runtime/gpu_types.hpp"
 #include "runtime/graph_runner.hpp"
 
 #include <algorithm>
@@ -349,12 +351,7 @@ int main() {
     LOOM_CHECK(loom_cuda_malloc(&dgrp, static_cast<size_t>(n_grp) * idx_tok) == 0);
 
     const LoomKvShuttleView sv = kpool.shuttle_view(0);
-    LOOM_CHECK(loom_dev_gather_kv_pages_to_contiguous_shuttle(
-                   stream, &sv, kpool.idx_k_grp_pool_ptr(0), kpool.idx_k_raw_pool_ptr(0),
-                   kpool.d_req_page_table(), req_big, cfg.max_pages_per_seq, n_tok,
-                   static_cast<int32_t>(cfg.num_kv_heads), static_cast<int32_t>(cfg.head_dim),
-                   static_cast<int32_t>(cfg.idx_head_dim), static_cast<int32_t>(cfg.idx_compress_ratio),
-                   1, dk, dksf, dv, dvsf, draw, dgrp) == 0);
+    LOOM_CHECK(loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gather_kv_pages_to_contiguous_shuttle, stream, LoomKvShuttleGatherDesc{.shuttle = &sv, .idx_k_grp_pool_bf16 = kpool.idx_k_grp_pool_ptr(0), .idx_k_raw_pool_bf16 = kpool.idx_k_raw_pool_ptr(0), .req_page_table_dev = kpool.d_req_page_table(), .req_slot = req_big, .max_pages_per_seq = cfg.max_pages_per_seq, .num_tokens = n_tok, .num_kv_heads = static_cast<int32_t>(cfg.num_kv_heads), .head_dim = static_cast<int32_t>(cfg.head_dim), .idx_head_dim = static_cast<int32_t>(cfg.idx_head_dim), .idx_compress_ratio = static_cast<int32_t>(cfg.idx_compress_ratio), .fp8_kv = 1, .dst_k = dk, .dst_k_sf = dksf, .dst_v = dv, .dst_v_sf = dvsf, .dst_idx_k_raw = draw, .dst_idx_k_grp = dgrp}) == 0);
 
     std::vector<uint8_t> out_k(static_cast<size_t>(n_tok) * kv_tok, 0u);
     std::vector<uint8_t> out_v(static_cast<size_t>(n_tok) * kv_tok, 0u);
@@ -445,18 +442,9 @@ int main() {
     LOOM_CHECK(loom_dev_copy_kv_page_shuttle(stream, &base_sv, nullptr, nullptr,
                                             /*src_page=*/2, /*dst_page=*/1,
                                             2, 256, 128, 4, 0) == -1);
-    LOOM_CHECK(loom_dev_gather_kv_pages_to_contiguous_shuttle(
-                   stream, nullptr, nullptr, nullptr,
-                   static_cast<const int32_t*>(d_req_pt), 1, 4, 16,
-                   2, 256, 128, 4, 1, d_k, d_ksf, d_v, d_vsf, nullptr, nullptr) == -1);
-    LOOM_CHECK(loom_dev_gather_kv_pages_to_contiguous_shuttle(
-                   stream, &base_sv, nullptr, nullptr,
-                   static_cast<const int32_t*>(d_req_pt), /*req_slot=*/0, 4, 16,
-                   2, 256, 128, 4, 1, d_k, d_ksf, d_v, d_vsf, nullptr, nullptr) == -1);
-    LOOM_CHECK(loom_dev_gather_kv_pages_to_contiguous_shuttle(
-                   stream, &base_sv, nullptr, nullptr,
-                   static_cast<const int32_t*>(d_req_pt), 1, /*max_pages_per_seq=*/2, /*num_tokens=*/48,
-                   2, 256, 128, 4, 1, d_k, d_ksf, d_v, d_vsf, nullptr, nullptr) == -1);
+    LOOM_CHECK(loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gather_kv_pages_to_contiguous_shuttle, stream, LoomKvShuttleGatherDesc{.shuttle = nullptr, .idx_k_grp_pool_bf16 = nullptr, .idx_k_raw_pool_bf16 = nullptr, .req_page_table_dev = static_cast<const int32_t*>(d_req_pt), .req_slot = 1, .max_pages_per_seq = 4, .num_tokens = 16, .num_kv_heads = 2, .head_dim = 256, .idx_head_dim = 128, .idx_compress_ratio = 4, .fp8_kv = 1, .dst_k = d_k, .dst_k_sf = d_ksf, .dst_v = d_v, .dst_v_sf = d_vsf, .dst_idx_k_raw = nullptr, .dst_idx_k_grp = nullptr}) == -1);
+    LOOM_CHECK(loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gather_kv_pages_to_contiguous_shuttle, stream, LoomKvShuttleGatherDesc{.shuttle = &base_sv, .idx_k_grp_pool_bf16 = nullptr, .idx_k_raw_pool_bf16 = nullptr, .req_page_table_dev = static_cast<const int32_t*>(d_req_pt), .req_slot = /*req_slot=*/0, .max_pages_per_seq = 4, .num_tokens = 16, .num_kv_heads = 2, .head_dim = 256, .idx_head_dim = 128, .idx_compress_ratio = 4, .fp8_kv = 1, .dst_k = d_k, .dst_k_sf = d_ksf, .dst_v = d_v, .dst_v_sf = d_vsf, .dst_idx_k_raw = nullptr, .dst_idx_k_grp = nullptr}) == -1);
+    LOOM_CHECK(loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gather_kv_pages_to_contiguous_shuttle, stream, LoomKvShuttleGatherDesc{.shuttle = &base_sv, .idx_k_grp_pool_bf16 = nullptr, .idx_k_raw_pool_bf16 = nullptr, .req_page_table_dev = static_cast<const int32_t*>(d_req_pt), .req_slot = 1, .max_pages_per_seq = /*max_pages_per_seq=*/2, .num_tokens = /*num_tokens=*/48, .num_kv_heads = 2, .head_dim = 256, .idx_head_dim = 128, .idx_compress_ratio = 4, .fp8_kv = 1, .dst_k = d_k, .dst_k_sf = d_ksf, .dst_v = d_v, .dst_v_sf = d_vsf, .dst_idx_k_raw = nullptr, .dst_idx_k_grp = nullptr}) == -1);
 
     if (loom_device_backend_kind() == LOOM_DEVICE_BACKEND_METAL) {
       /* On Apple Silicon UMA Metal, EVERY *_shuttle scatter/attn entry point MUST reject non-null L2! */
@@ -471,35 +459,17 @@ int main() {
 
       const LoomKvShuttleView* fp8_bads[4] = {&bad_k, &bad_v, &bad_ksf, &bad_vsf};
       for (const LoomKvShuttleView* sv : fp8_bads) {
-        LOOM_CHECK(loom_dev_quantize_scatter_kv_fp8_shuttle(
-                       stream, d_q, d_q, static_cast<const int32_t*>(d_slot_map),
-                       1, 2, 256, sv) == -1);
-        LOOM_CHECK(loom_dev_gqa_attn_paged_fp8_shuttle(
-                       stream, d_q, sv, static_cast<const int32_t*>(d_req_pt),
-                       static_cast<const int32_t*>(d_req_slots),
-                       static_cast<const int32_t*>(d_tok_seq),
-                       static_cast<const int32_t*>(d_q_pos),
-                       nullptr, 0, 0, 2, 1, 2, 2, 256, 0.0625f, d_out) == -1);
+        LOOM_CHECK(loom_dev_get_ext_qwen4()->quantize_scatter_kv_fp8_shuttle(stream, d_q, d_q, static_cast<const int32_t*>(d_slot_map), 1, 2, 256, sv) == -1);
+        LOOM_CHECK(loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_paged_fp8_shuttle, stream, LoomGqaPagedDesc{.q_bf16 = d_q, .shuttle = sv, .req_page_table = static_cast<const int32_t*>(d_req_pt), .req_slots = static_cast<const int32_t*>(d_req_slots), .token_to_seq = static_cast<const int32_t*>(d_tok_seq), .q_positions_dev = static_cast<const int32_t*>(d_q_pos), .topk_indices_opt = nullptr, .topk_width = 0, .sparse_budget = 0, .max_pages_per_seq = 2, .num_q_tokens = 1, .num_q_heads = 2, .num_kv_heads = 2, .head_dim = 256, .attn_scale = 0.0625f, .out_bf16 = d_out}) == -1);
       }
       const LoomKvShuttleView* bf16_bads[2] = {&bad_k, &bad_v};
       for (const LoomKvShuttleView* sv : bf16_bads) {
-        LOOM_CHECK(loom_dev_scatter_kv_bf16_shuttle(
-                       stream, d_q, d_q, static_cast<const int32_t*>(d_slot_map),
-                       1, 2, 256, sv) == -1);
-        LOOM_CHECK(loom_dev_gqa_attn_paged_bf16_shuttle(
-                       stream, d_q, sv, static_cast<const int32_t*>(d_req_pt),
-                       static_cast<const int32_t*>(d_req_slots),
-                       static_cast<const int32_t*>(d_tok_seq),
-                       static_cast<const int32_t*>(d_q_pos),
-                       nullptr, 0, 0, 2, 1, 2, 2, 256, 0.0625f, d_out) == -1);
+        LOOM_CHECK(loom_dev_get_ext_qwen4()->scatter_kv_bf16_shuttle(stream, d_q, d_q, static_cast<const int32_t*>(d_slot_map), 1, 2, 256, sv) == -1);
+        LOOM_CHECK(loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gqa_attn_paged_bf16_shuttle, stream, LoomGqaPagedDesc{.q_bf16 = d_q, .shuttle = sv, .req_page_table = static_cast<const int32_t*>(d_req_pt), .req_slots = static_cast<const int32_t*>(d_req_slots), .token_to_seq = static_cast<const int32_t*>(d_tok_seq), .q_positions_dev = static_cast<const int32_t*>(d_q_pos), .topk_indices_opt = nullptr, .topk_width = 0, .sparse_budget = 0, .max_pages_per_seq = 2, .num_q_tokens = 1, .num_q_heads = 2, .num_kv_heads = 2, .head_dim = 256, .attn_scale = 0.0625f, .out_bf16 = d_out}) == -1);
       }
       /* Positive control: null L2 succeeds cleanly on Metal! */
-      LOOM_CHECK(loom_dev_quantize_scatter_kv_fp8_shuttle(
-                     stream, d_q, d_q, static_cast<const int32_t*>(d_slot_map),
-                     1, 2, 256, &base_sv) == 0);
-      LOOM_CHECK(loom_dev_scatter_kv_bf16_shuttle(
-                     stream, d_q, d_q, static_cast<const int32_t*>(d_slot_map),
-                     1, 2, 256, &base_sv) == 0);
+      LOOM_CHECK(loom_dev_get_ext_qwen4()->quantize_scatter_kv_fp8_shuttle(stream, d_q, d_q, static_cast<const int32_t*>(d_slot_map), 1, 2, 256, &base_sv) == 0);
+      LOOM_CHECK(loom_dev_get_ext_qwen4()->scatter_kv_bf16_shuttle(stream, d_q, d_q, static_cast<const int32_t*>(d_slot_map), 1, 2, 256, &base_sv) == 0);
       LOOM_CHECK(loom_cuda_stream_sync(stream) == 0);
     }
 
@@ -700,12 +670,7 @@ int main() {
         LOOM_CHECK(loom_cuda_malloc(&dgrp, static_cast<size_t>(n_grp) * idx_tok) == 0);
 
         const LoomKvShuttleView sv = kpool.shuttle_view(l);
-        LOOM_CHECK(loom_dev_gather_kv_pages_to_contiguous_shuttle(
-                       stream, &sv, kpool.idx_k_grp_pool_ptr(l), kpool.idx_k_raw_pool_ptr(l),
-                       kpool.d_req_page_table(), req_slot, cfg.max_pages_per_seq, n_tok,
-                       static_cast<int32_t>(cfg.num_kv_heads), static_cast<int32_t>(cfg.head_dim),
-                       static_cast<int32_t>(cfg.idx_head_dim), static_cast<int32_t>(cfg.idx_compress_ratio),
-                       1, dk, dksf, dv, dvsf, draw, dgrp) == 0);
+        LOOM_CHECK(loom::runtime::call_desc(loom_dev_get_ext_qwen4()->gather_kv_pages_to_contiguous_shuttle, stream, LoomKvShuttleGatherDesc{.shuttle = &sv, .idx_k_grp_pool_bf16 = kpool.idx_k_grp_pool_ptr(l), .idx_k_raw_pool_bf16 = kpool.idx_k_raw_pool_ptr(l), .req_page_table_dev = kpool.d_req_page_table(), .req_slot = req_slot, .max_pages_per_seq = cfg.max_pages_per_seq, .num_tokens = n_tok, .num_kv_heads = static_cast<int32_t>(cfg.num_kv_heads), .head_dim = static_cast<int32_t>(cfg.head_dim), .idx_head_dim = static_cast<int32_t>(cfg.idx_head_dim), .idx_compress_ratio = static_cast<int32_t>(cfg.idx_compress_ratio), .fp8_kv = 1, .dst_k = dk, .dst_k_sf = dksf, .dst_v = dv, .dst_v_sf = dvsf, .dst_idx_k_raw = draw, .dst_idx_k_grp = dgrp}) == 0);
 
         std::vector<uint8_t> ok(static_cast<size_t>(n_tok) * kv_tok, 0u);
         std::vector<uint8_t> ov(static_cast<size_t>(n_tok) * kv_tok, 0u);

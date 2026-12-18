@@ -242,8 +242,7 @@ LoomStatus Hy4FlashModel::forward_seq_prefill_layer_major(SeqState& seq,
         if (st != LOOM_OK) return st;
         void* mlp_final = nullptr;
         if ((st = run_dense_mlp_block(compute_stream_, lg, c_n, mlp_final)) != LOOM_OK) return st;
-        if (loom_cuda_ihc_post(compute_stream_, mlp_final, static_cast<const float*>(s.d_post_gates.ptr),
-                               c_n, HC, D, s.d_residual.ptr) != 0 ||
+        if (hy4_ops_->ihc_post(compute_stream_, mlp_final, static_cast<const float*>(s.d_post_gates.ptr), c_n, HC, D, s.d_residual.ptr) != 0 ||
             loom_cuda_memcpy_d2h(compute_stream_,
                                  h_res_all.data() + static_cast<size_t>(c_off) * res_tok_elems,
                                  s.d_residual.ptr,
@@ -397,9 +396,7 @@ LoomStatus Hy4FlashModel::forward_seq_prefill_layer_major(SeqState& seq,
     }
 
     /* Sub-pass B no longer reads d_lm_xlat -> convert FP64 routed output directly into d_lm_xlat in-place! */
-    if (loom_cuda_add_f64_to_bf16(compute_stream_, static_cast<const double*>(s.d_routed_lat_f64.ptr), nullptr,
-                                  static_cast<int64_t>(T_all) * static_cast<int64_t>(L_DIM),
-                                  d_lm_xlat.ptr) != 0) {
+    if (hy4_ops_->add_f64_to_bf16(compute_stream_, static_cast<const double*>(s.d_routed_lat_f64.ptr), nullptr, static_cast<int64_t>(T_all) * static_cast<int64_t>(L_DIM), d_lm_xlat.ptr) != 0) {
       return LOOM_ERR_CUDA;
     }
     if (profile_enabled_) {

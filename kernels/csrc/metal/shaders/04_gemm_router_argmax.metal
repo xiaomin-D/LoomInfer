@@ -817,38 +817,9 @@ kernel void gemm_bf16_mpp_sk_k(
 #endif
 
 /* ============================================================================
- * 4c. Mechanism #2 (Bounded Atomic-Spin Gate) & Mechanism #3 (GPU Spec Accept)
+ * 4c. Device-Side Greedy Speculative Accept
  * ============================================================================ */
 
-/* Mechanism #2: Bounded UMA atomic-spin gate for back-to-back pre-submitted command buffers.
- * Packs (gen << 20) | (tok & 0xFFFFFu) in UMA shared memory; bounded spin prevents GPU watchdog timeouts. */
-struct MetalGateParams {
-    uint expected_gen_shifted;
-    uint max_spin_iters;
-};
-
-kernel void metal_gate_wait_k(
-    device const atomic_uint* gate_word [[buffer(0)]],
-    device int* out_token_id [[buffer(1)]],
-    device uint* out_status [[buffer(2)]],
-    constant MetalGateParams& p [[buffer(3)]],
-    uint tid [[thread_position_in_grid]])
-{
-    if (tid != 0u) return;
-    constexpr uint kGenMask = 0xFFF00000u;
-    uint w = 0u;
-    for (uint it = 0u; it < p.max_spin_iters; ++it) {
-        w = atomic_load_explicit(gate_word, memory_order_relaxed);
-        if ((w & kGenMask) == p.expected_gen_shifted) {
-            out_token_id[0] = int(w & 0xFFFFFu);
-            out_status[0] = 1u;
-            return;
-        }
-    }
-    out_status[0] = 0u;
-}
-
-/* Mechanism #3 (0-ULP): Device-side greedy speculative accept + pipe_state producer. */
 struct SpecAcceptParams {
     int draft_k;
     int start_pos;
