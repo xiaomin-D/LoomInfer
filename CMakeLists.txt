@@ -173,6 +173,10 @@ add_library(loom_runner SHARED
   runtime/models/qwen4_moe/qwen4_forward.cpp
   runtime/models/qwen4_moe/qwen4_mtp.cpp
   runtime/models/qwen4_moe/qwen4_dflash2.cpp
+  runtime/models/muse_glimmer/muse_glimmer_init.cpp
+  runtime/models/muse_glimmer/muse_glimmer_forward.cpp
+  runtime/models/muse_glimmer/muse_glimmer_dflash2.cpp
+  runtime/models/muse_glimmer/muse_glimmer_seq.cpp
   runtime/models/dsv41_flash/dsv41_engram.cpp
   runtime/models/dsv41_flash/dsv41_init.cpp
   runtime/models/dsv41_flash/dsv41_seq.cpp
@@ -373,7 +377,8 @@ if(LOOM_BUILD_TESTS)
         qwen4_core_ops
         qwen4_prefill_paged_ops
         qwen4_edge_cases
-        qwen4_fused_prep_ops)
+        qwen4_fused_prep_ops
+        muse_ops)
       add_executable(test_${_q4_suite} tests/test_${_q4_suite}.cpp)
       loom_apply_warnings(test_${_q4_suite})
       target_link_libraries(test_${_q4_suite} PRIVATE loom_core)

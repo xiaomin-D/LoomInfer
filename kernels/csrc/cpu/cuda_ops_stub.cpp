@@ -2,6 +2,7 @@
 #include "loom_ext_dsv41.h"
 #include "loom_ext_hy4.h"
 #include "loom_ext_qwen4.h"
+#include "loom_ext_muse.h"
 
 #include <cstdio>
 #include <cstring>
@@ -135,6 +136,7 @@ LOOM_STUB(loom_dev_copy_kv_page_shuttle, void*, const LoomKvShuttleView*, void*,
 const LoomExtHy4Ops* loom_dev_get_ext_hy4(void) { return nullptr; }
 const LoomExtDsv41Ops* loom_dev_get_ext_dsv41(void) { return nullptr; }
 const LoomExtQwen4Ops* loom_dev_get_ext_qwen4(void) { return nullptr; }
+const LoomExtMuseOps* loom_dev_get_ext_muse(void) { return nullptr; }
 
 }  // extern "C"
 

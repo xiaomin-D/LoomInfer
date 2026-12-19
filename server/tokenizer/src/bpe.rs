@@ -56,6 +56,8 @@ pub enum PreTokenizerKind {
     SequenceCjkNumeric,
     /// Contraction-aware single-stage regex (Qwen, GPT-4 / cl100k style).
     ContractionRegex,
+    /// Case-aware o200k_base regex with 1-3 digit runs and trailing `/` punctuation (Muse Glimmer 1.5).
+    O200kRegex,
     /// Plain ByteLevel without regex splitting.
     ByteLevelOnly,
 }
@@ -635,6 +637,313 @@ fn pre_tokenize_qwen4<'a>(s: &'a str, out: &mut Vec<&'a str>) {
     }
 }
 
+// Exact o200k_base Pre-Tokenizer matching Muse-Glimmer-1.5-30B tokenizer.json:
+//   [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+// | [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+// | \p{N}{1,3}
+// |  ?[^\s\p{L}\p{N}]+[\r\n/]*
+// | \s*[\r\n]+
+// | \s+(?!\S)
+// | \s+
+
+// Exact Unicode General_Category=Lt (Titlecase_Letter, all 31 codepoints in Unicode).
+const UNICODE_TITLECASE_LT: &[(u32, u32)] = &[
+    (0x01C5, 0x01C5),
+    (0x01C8, 0x01C8),
+    (0x01CB, 0x01CB),
+    (0x01F2, 0x01F2),
+    (0x1F88, 0x1F8F),
+    (0x1F98, 0x1F9F),
+    (0x1FA8, 0x1FAF),
+    (0x1FBC, 0x1FBC),
+    (0x1FCC, 0x1FCC),
+    (0x1FFC, 0x1FFC),
+];
+
+// Letters where Rust `char::is_lowercase()` (derived Lowercase property) is true
+// while Unicode General_Category is Lm/Lo rather than Ll (e.g. 'ª', 'º', 'ʰ'..'ʸ').
+const UNICODE_OTHER_LOWERCASE_LETTER: &[(u32, u32)] = &[
+    (0x00AA, 0x00AA),
+    (0x00BA, 0x00BA),
+    (0x02B0, 0x02B8),
+    (0x02C0, 0x02C1),
+    (0x02E0, 0x02E4),
+    (0x037A, 0x037A),
+    (0x10FC, 0x10FC),
+    (0x1D2C, 0x1D6A),
+    (0x1D78, 0x1D78),
+    (0x1D9B, 0x1DBF),
+    (0x2071, 0x2071),
+    (0x207F, 0x207F),
+    (0x2090, 0x209C),
+    (0x2C7C, 0x2C7D),
+    (0xA69C, 0xA69D),
+    (0xA770, 0xA770),
+    (0xA7F2, 0xA7F4),
+    (0xA7F8, 0xA7F9),
+    (0xAB5C, 0xAB5F),
+    (0xAB69, 0xAB69),
+    (0x10780, 0x10780),
+    (0x10783, 0x10785),
+    (0x10787, 0x107B0),
+    (0x107B2, 0x107BA),
+    (0x1E030, 0x1E06D),
+];
+
+#[inline]
+fn in_cp_ranges(cp: u32, ranges: &[(u32, u32)]) -> bool {
+    ranges
+        .binary_search_by(|&(lo, hi)| {
+            if cp < lo {
+                std::cmp::Ordering::Greater
+            } else if cp > hi {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+#[inline]
+fn is_unicode_gc_ll(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_lowercase();
+    }
+    if !is_unicode_letter(c) {
+        return false;
+    }
+    let cp = c as u32;
+    (c.is_lowercase() && !in_cp_ranges(cp, UNICODE_OTHER_LOWERCASE_LETTER)) || cp == 0x0295
+}
+
+#[inline]
+fn is_unicode_gc_lu_or_lt(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_uppercase();
+    }
+    is_unicode_letter(c) && (c.is_uppercase() || in_cp_ranges(c as u32, UNICODE_TITLECASE_LT))
+}
+
+#[inline]
+fn is_o200k_upper_class(c: char) -> bool {
+    // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}] = (\p{L} \ \p{Ll}) U \p{M}
+    is_unicode_mark(c) || (is_unicode_letter(c) && !is_unicode_gc_ll(c))
+}
+
+#[inline]
+fn is_o200k_lower_class(c: char) -> bool {
+    // [\p{Ll}\p{Lm}\p{Lo}\p{M}] = (\p{L} \ (\p{Lu} U \p{Lt})) U \p{M}
+    is_unicode_mark(c) || (is_unicode_letter(c) && !is_unicode_gc_lu_or_lt(c))
+}
+
+#[inline]
+fn is_o200k_prefix(c: char) -> bool {
+    c != '\r' && c != '\n' && !is_unicode_letter(c) && !c.is_numeric()
+}
+
+#[inline]
+fn o200k_contraction_len(s: &str, pos: usize) -> usize {
+    let b = &s.as_bytes()[pos..];
+    if b.len() >= 2 && b[0] == b'\'' {
+        let b1 = b[1].to_ascii_lowercase();
+        if b.len() >= 3 {
+            let b2 = b[2].to_ascii_lowercase();
+            if matches!((b1, b2), (b'r', b'e') | (b'v', b'e') | (b'l', b'l')) {
+                return 3;
+            }
+        }
+        if matches!(b1, b's' | b't' | b'm' | b'd') {
+            return 2;
+        }
+    }
+    0
+}
+
+fn match_o200k_alt1_body(rest: &str, body_start: usize) -> Option<usize> {
+    let sub = &rest[body_start..];
+    if sub.is_empty() {
+        return None;
+    }
+    let mut u_end = 0usize;
+    let mut last_in_l_end: Option<usize> = None;
+    for (idx, ch) in sub.char_indices() {
+        if is_o200k_upper_class(ch) {
+            let next = idx + ch.len_utf8();
+            if is_o200k_lower_class(ch) {
+                last_in_l_end = Some(next);
+            }
+            u_end = next;
+        } else {
+            break;
+        }
+    }
+    let mut l_end = u_end;
+    for (idx, ch) in sub[u_end..].char_indices() {
+        if is_o200k_lower_class(ch) {
+            l_end = u_end + idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let matched_end = if l_end > u_end { l_end } else { last_in_l_end? };
+    let abs_end = body_start + matched_end;
+    Some(abs_end + o200k_contraction_len(rest, abs_end))
+}
+
+fn match_o200k_alt2_body(rest: &str, body_start: usize) -> Option<usize> {
+    let sub = &rest[body_start..];
+    let first = sub.chars().next()?;
+    if !is_o200k_upper_class(first) {
+        return None;
+    }
+    let mut u_end = first.len_utf8();
+    for ch in sub[u_end..].chars() {
+        if is_o200k_upper_class(ch) {
+            u_end += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let mut l_end = u_end;
+    for ch in sub[u_end..].chars() {
+        if is_o200k_lower_class(ch) {
+            l_end += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let abs_end = body_start + l_end;
+    Some(abs_end + o200k_contraction_len(rest, abs_end))
+}
+
+fn match_o200k_at(s: &str, start: usize) -> Option<usize> {
+    let rest = &s[start..];
+    let c0 = rest.chars().next()?;
+    let c0_len = c0.len_utf8();
+
+    // Alt 1: [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|...)?
+    if is_o200k_prefix(c0) {
+        if let Some(end) = match_o200k_alt1_body(rest, c0_len) {
+            return Some(start + end);
+        }
+    }
+    if let Some(end) = match_o200k_alt1_body(rest, 0) {
+        return Some(start + end);
+    }
+
+    // Alt 2: [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|...)?
+    if is_o200k_prefix(c0) {
+        if let Some(end) = match_o200k_alt2_body(rest, c0_len) {
+            return Some(start + end);
+        }
+    }
+    if let Some(end) = match_o200k_alt2_body(rest, 0) {
+        return Some(start + end);
+    }
+
+    // Alt 3: \p{N}{1,3}
+    if c0.is_numeric() {
+        let mut end = c0_len;
+        let mut count = 1usize;
+        while count < 3 {
+            let Some(nc) = rest[end..].chars().next() else {
+                break;
+            };
+            if !nc.is_numeric() {
+                break;
+            }
+            end += nc.len_utf8();
+            count += 1;
+        }
+        return Some(start + end);
+    }
+
+    // Alt 4:  ?[^\s\p{L}\p{N}]+[\r\n/]*
+    let is_o200k_sym = |c: char| !c.is_whitespace() && !is_unicode_letter(c) && !c.is_numeric();
+    let sym_start = if c0 == ' ' {
+        match rest[1..].chars().next() {
+            Some(c1) if is_o200k_sym(c1) => Some(1usize),
+            _ => None,
+        }
+    } else if is_o200k_sym(c0) {
+        Some(0usize)
+    } else {
+        None
+    };
+    if let Some(mut end) = sym_start {
+        for ch in rest[end..].chars() {
+            if is_o200k_sym(ch) {
+                end += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        for ch in rest[end..].chars() {
+            if ch == '\r' || ch == '\n' || ch == '/' {
+                end += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        return Some(start + end);
+    }
+
+    // Alt 5, 6, 7: \s*[\r\n]+ | \s+(?!\S) | \s+
+    if c0.is_whitespace() {
+        let mut ws_end = 0usize;
+        let mut last_nl_end: Option<usize> = None;
+        let mut ws_count = 0usize;
+        let mut prev_ws_end = 0usize;
+        for (idx, ch) in rest.char_indices() {
+            if ch.is_whitespace() {
+                prev_ws_end = ws_end;
+                ws_end = idx + ch.len_utf8();
+                ws_count += 1;
+                if ch == '\r' || ch == '\n' {
+                    last_nl_end = Some(ws_end);
+                }
+            } else {
+                break;
+            }
+        }
+        if let Some(nl_end) = last_nl_end {
+            return Some(start + nl_end);
+        }
+        if ws_end == rest.len() {
+            return Some(start + ws_end);
+        }
+        if ws_count >= 2 {
+            return Some(start + prev_ws_end);
+        }
+        return Some(start + ws_end);
+    }
+
+    None
+}
+
+fn pre_tokenize_o200k<'a>(s: &'a str, out: &mut Vec<&'a str>) {
+    let mut i = 0usize;
+    let mut gap_start = 0usize;
+    while i < s.len() {
+        if let Some(end) = match_o200k_at(s, i) {
+            if gap_start < i {
+                out.push(&s[gap_start..i]);
+            }
+            out.push(&s[i..end]);
+            i = end;
+            gap_start = end;
+        } else if let Some(ch) = s[i..].chars().next() {
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if gap_start < s.len() {
+        out.push(&s[gap_start..]);
+    }
+}
+
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     T: Default + serde::Deserialize<'de>,
@@ -768,6 +1077,12 @@ fn detect_pre_tokenizer_kind(
         collect_pre_tokenizer_metadata(pt, &mut regexes, &mut has_split, &mut byte_level_use_regex);
         if regexes
             .iter()
+            .any(|r| r.contains(r"\p{Lu}") && r.contains(r"\p{Ll}"))
+        {
+            return PreTokenizerKind::O200kRegex;
+        }
+        if regexes
+            .iter()
             .any(|r| r.contains("'s|'t|'re") || r.contains("(?i:'s|'t|'re"))
         {
             return PreTokenizerKind::ContractionRegex;
@@ -787,6 +1102,7 @@ fn detect_pre_tokenizer_kind(
     }
     match dialect_kind {
         DialectKind::Qwen4 => PreTokenizerKind::ContractionRegex,
+        DialectKind::MuseGlimmer => PreTokenizerKind::O200kRegex,
         DialectKind::Hy4 | DialectKind::DeepSeekV41 => PreTokenizerKind::SequenceCjkNumeric,
     }
 }
@@ -796,6 +1112,11 @@ fn detect_dialect_kind(added_content_to_id: &HashMap<String, u32>) -> DialectKin
         && added_content_to_id.contains_key("<\u{FF5C}System\u{FF5C}>")
     {
         DialectKind::DeepSeekV41
+    } else if added_content_to_id.contains_key("<|start|>")
+        && added_content_to_id.contains_key("<|message|>")
+        && added_content_to_id.contains_key("<|eot|>")
+    {
+        DialectKind::MuseGlimmer
     } else if added_content_to_id.contains_key("<|im_start|>") {
         DialectKind::Qwen4
     } else {
@@ -971,13 +1292,17 @@ impl Tokenizer {
                 | "<｜end▁of▁sentence｜>"
                 | "<|eos|>"
                 | "<|endoftext|>"
+                | "<|end_of_text|>"
                 | "</s>" => {
                     eos_token_id.get_or_insert(at.id);
                 }
-                "<｜hy_pad:opensource｜>" | "<｜▁pad▁｜>" | "<|pad|>" => {
+                "<｜hy_pad:opensource｜>"
+                | "<｜▁pad▁｜>"
+                | "<|pad|>"
+                | "<|finetune_right_pad|>" => {
                     pad_token_id.get_or_insert(at.id);
                 }
-                "<｜hy_EOT｜>" | "<|eot_id|>" | "<|im_end|>" => {
+                "<｜hy_EOT｜>" | "<|eot_id|>" | "<|eot|>" | "<|im_end|>" => {
                     eot_token_id.get_or_insert(at.id);
                 }
                 _ => {}
@@ -1139,6 +1464,10 @@ impl Tokenizer {
         self.dialect_kind == DialectKind::DeepSeekV41
     }
 
+    pub fn is_muse_glimmer(&self) -> bool {
+        self.dialect_kind == DialectKind::MuseGlimmer
+    }
+
     /// Standard stop token IDs for generation (EOS + EOT + <|endoftext|> if present).
     pub fn stop_token_ids(&self) -> Vec<i32> {
         let mut stops = Vec::new();
@@ -1217,6 +1546,13 @@ impl Tokenizer {
             PreTokenizerKind::ContractionRegex => {
                 let mut pieces = Vec::new();
                 pre_tokenize_qwen4(segment, &mut pieces);
+                for piece in pieces {
+                    self.encode_bpe_piece(piece.as_bytes(), out);
+                }
+            }
+            PreTokenizerKind::O200kRegex => {
+                let mut pieces = Vec::new();
+                pre_tokenize_o200k(segment, &mut pieces);
                 for piece in pieces {
                     self.encode_bpe_piece(piece.as_bytes(), out);
                 }
@@ -1609,6 +1945,87 @@ mod tests {
             tok_gpt2.pre_tokenizer_kind(),
             PreTokenizerKind::ContractionRegex
         );
+
+        let muse_json = r#"{
+            "added_tokens": [
+                {"id": 200000, "content": "<|begin_of_text|>", "special": true},
+                {"id": 200001, "content": "<|end_of_text|>", "special": true},
+                {"id": 200007, "content": "<|eom|>", "special": true},
+                {"id": 200008, "content": "<|eot|>", "special": true},
+                {"id": 200018, "content": "<|finetune_right_pad|>", "special": true},
+                {"id": 200022, "content": "<|start|>", "special": true},
+                {"id": 200023, "content": "<|message|>", "special": true}
+            ],
+            "pre_tokenizer": {
+                "type": "Sequence",
+                "pretokenizers": [
+                    {"type": "Split", "pattern": {"Regex": "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"}},
+                    {"type": "ByteLevel", "use_regex": false}
+                ]
+            },
+            "model": {"type": "BPE", "vocab": {"a": 0}, "merges": []}
+        }"#;
+        let tok_muse = Tokenizer::from_json_bytes(muse_json.as_bytes()).unwrap();
+        assert_eq!(tok_muse.dialect_kind(), DialectKind::MuseGlimmer);
+        assert_eq!(tok_muse.pre_tokenizer_kind(), PreTokenizerKind::O200kRegex);
+        assert_eq!(tok_muse.bos_token_id(), Some(200000));
+        assert_eq!(tok_muse.eos_token_id(), Some(200001));
+        assert_eq!(tok_muse.eot_token_id(), Some(200008));
+        assert_eq!(tok_muse.pad_token_id(), Some(200018));
+        assert_eq!(tok_muse.stop_token_ids(), vec![200001, 200008]);
+
+        let mut pieces = Vec::new();
+        pre_tokenize_o200k("Don't HTMLParser 1234567 ---///\n你A好", &mut pieces);
+        assert_eq!(
+            pieces,
+            vec![
+                "Don't",
+                " HTMLParser",
+                " ",
+                "123",
+                "456",
+                "7",
+                " ---///\n",
+                "你A好"
+            ]
+        );
+
+        pieces.clear();
+        pre_tokenize_o200k("你aA好", &mut pieces);
+        assert_eq!(pieces, vec!["你a", "A好"]);
+
+        pieces.clear();
+        pre_tokenize_o200k("fooBarBAZQuX", &mut pieces);
+        assert_eq!(pieces, vec!["foo", "Bar", "BAZQu", "X"]);
+
+        pieces.clear();
+        pre_tokenize_o200k("hello   \n  world   ", &mut pieces);
+        assert_eq!(pieces, vec!["hello", "   \n", " ", " world", "   "]);
+
+        // Exact Unicode general-category parity: Lt (ǅ, ᾈ), Lm/Lo Other_Lowercase (ʰ, ª), Ll (ʕ)
+        pieces.clear();
+        pre_tokenize_o200k("aǅA", &mut pieces);
+        assert_eq!(pieces, vec!["a", "ǅA"]);
+
+        pieces.clear();
+        pre_tokenize_o200k("aᾈA", &mut pieces);
+        assert_eq!(pieces, vec!["a", "ᾈA"]);
+
+        pieces.clear();
+        pre_tokenize_o200k("ʰAa", &mut pieces);
+        assert_eq!(pieces, vec!["ʰAa"]);
+
+        pieces.clear();
+        pre_tokenize_o200k("ªAa", &mut pieces);
+        assert_eq!(pieces, vec!["ªAa"]);
+
+        pieces.clear();
+        pre_tokenize_o200k("ªA", &mut pieces);
+        assert_eq!(pieces, vec!["ª", "A"]);
+
+        pieces.clear();
+        pre_tokenize_o200k("ʕAa", &mut pieces);
+        assert_eq!(pieces, vec!["ʕ", "Aa"]);
     }
 
     #[test]

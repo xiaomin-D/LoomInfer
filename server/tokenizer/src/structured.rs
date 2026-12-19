@@ -2702,4 +2702,65 @@ mod tests {
         assert!(dec.advance_bytes(b"}"));
         assert!(dec.is_complete());
     }
+
+    #[test]
+    fn muse_glimmer_thinking_prefix_transitions_to_strict_json() {
+        let b2u = bytes_to_unicode();
+        let mut entries = Vec::new();
+        for (b, &ch) in b2u.iter().enumerate() {
+            entries.push(format!("{}: {}", json_escape(&ch.to_string()), b));
+        }
+        let raw = format!(
+            r#"{{
+              "version": "1.0",
+              "added_tokens": [
+                {{"id": 300, "content": "<|begin_of_text|>", "special": true}},
+                {{"id": 301, "content": "<|end_of_text|>", "special": true}},
+                {{"id": 307, "content": "<|eom|>", "special": true}},
+                {{"id": 308, "content": "<|eot|>", "special": true}},
+                {{"id": 322, "content": "<|start|>", "special": true}},
+                {{"id": 323, "content": "<|message|>", "special": true}}
+              ],
+              "model": {{"type": "BPE", "vocab": {{{vocab}}}, "merges": []}}
+            }}"#,
+            vocab = entries.join(",")
+        );
+        let tok = Tokenizer::from_json_bytes(raw.as_bytes()).unwrap();
+        let schema_json = parse_json(
+            r#"{
+              "type": "object",
+              "properties": {"answer": {"type": "integer"}},
+              "required": ["answer"],
+              "additionalProperties": false
+            }"#,
+        )
+        .unwrap();
+        let schema = Arc::new(CompiledSchema::compile(&schema_json, true).unwrap());
+        let mut dec = JsonConstrainedDecoder::new(tok.schema_vocab_index(), schema, true);
+
+        assert!(dec.is_in_thinking_phase());
+        // Muse Glimmer emits internal thought to=self<|message|>...<|eom|><|start|>assistant to=user<|message|>
+        for &b in b"to=self" {
+            assert!(dec.advance_token(&tok, i32::from(b)));
+        }
+        assert!(dec.advance_token(&tok, 323)); // <|message|>
+        for &b in b"Compute 6*7 = 42." {
+            assert!(dec.advance_token(&tok, i32::from(b)));
+        }
+        assert!(dec.advance_token(&tok, 307)); // <|eom|>
+        assert!(dec.advance_token(&tok, 322)); // <|start|>
+        for &b in b"assistant to=user" {
+            assert!(dec.advance_token(&tok, i32::from(b)));
+        }
+        assert!(dec.is_in_thinking_phase());
+        assert!(dec.advance_token(&tok, 323)); // <|message|> -> completes "to=user<|message|>"!
+        assert!(!dec.is_in_thinking_phase());
+
+        // Now strictly constrained to the schema JSON object.
+        let m_root = dec.compute_allowed_bitset().unwrap();
+        assert!(is_allowed(&m_root, b'{' as u32));
+        assert!(!is_allowed(&m_root, b'a' as u32));
+        assert!(dec.advance_bytes(b"{\"answer\":42}"));
+        assert!(dec.is_complete());
+    }
 }

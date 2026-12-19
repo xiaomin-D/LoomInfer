@@ -1085,9 +1085,11 @@ async fn handle_chat_completions(State(ctx): State<ServerContext>, body: Body) -
         parsed.stop,
     );
 
+    let allow_thinking_prefix = parsed.allow_thinking_prefix
+        || (tok.is_muse_glimmer() && compiled_schema.is_some() && !parsed.tools.is_empty());
     let reply = match ctx
         .worker
-        .submit_chat_structured(params, compiled_schema, parsed.allow_thinking_prefix)
+        .submit_chat_structured(params, compiled_schema, allow_thinking_prefix)
         .await
     {
         Ok(r) => r,
@@ -1466,9 +1468,11 @@ async fn handle_responses(State(ctx): State<ServerContext>, body: Body) -> Respo
         parsed.stop.clone(),
     );
 
+    let allow_thinking_prefix = parsed.allow_thinking_prefix
+        || (tok.is_muse_glimmer() && compiled_schema.is_some() && !parsed.tools.is_empty());
     let reply = match ctx
         .worker
-        .submit_chat_structured(params, compiled_schema, parsed.allow_thinking_prefix)
+        .submit_chat_structured(params, compiled_schema, allow_thinking_prefix)
         .await
     {
         Ok(r) => r,
@@ -1759,9 +1763,11 @@ async fn handle_anthropic_messages(State(ctx): State<ServerContext>, body: Body)
         parsed.stop_sequences,
     );
 
+    let allow_thinking_prefix = parsed.allow_thinking_prefix
+        || (tok.is_muse_glimmer() && compiled_schema.is_some() && !parsed.tools.is_empty());
     let reply = match ctx
         .worker
-        .submit_chat_structured(params, compiled_schema, parsed.allow_thinking_prefix)
+        .submit_chat_structured(params, compiled_schema, allow_thinking_prefix)
         .await
     {
         Ok(r) => r,

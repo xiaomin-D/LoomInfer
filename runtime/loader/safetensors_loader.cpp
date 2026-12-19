@@ -243,6 +243,8 @@ const char* safetensor_dtype_name(SafetensorDType dtype) {
 
 bool SafetensorsLoader::is_vision_tensor(std::string_view name) {
   return name.starts_with("vision_tower.") || name.starts_with("model.vision_tower.") ||
+         name.starts_with("vision_adapter.") || name.starts_with("model.vision_adapter.") ||
+         name.starts_with("vision_projection.") || name.starts_with("model.vision_projection.") ||
          name.starts_with("vit.") || name.starts_with("model.vit.") ||
          name.starts_with("visual.") || name.starts_with("model.visual.") ||
          name.starts_with("vision.") || name.starts_with("model.vision.") ||
