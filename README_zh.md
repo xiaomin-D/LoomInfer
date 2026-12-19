@@ -31,7 +31,7 @@
 
 **LoomInfer** 是使用 Rust 与 C++20 构建的本地推理引擎（运行时无 Python 依赖），专为在消费级显卡与 Apple Silicon 上运行超大混合专家（MoE）模型而设计。
 
-- **单卡协同内存与 NVMe 运行至高 748B MoE** — 消费级单卡搭配 **48–128 GB 内存与 NVMe** 即可免转换直跑 **DeepSeek-V4.1-Flash（748B）**、**Hy4-Flash（220B）** 与 **Qwen4-35B** 等未改动 safetensors 权重，内置投机解码加速。
+- **消费级硬件直跑 30B 稠密至 748B MoE** — 消费级单卡搭配 **48–128 GB 内存与 NVMe** 即可免转换直跑 **DeepSeek-V4.1-Flash（748B）**、**Hy4-Flash（220B）**、**Qwen4-35B** 与 **Muse Glimmer 1.5（30B 稠密）** 等未改动 safetensors 权重，内置投机解码加速。
 - **三级异构内存调度（`ShuttlePaging`）** — 在显存、内存与 NVMe（或 Apple 统一内存与 NVMe）间动态编排专家权重、KV Cache 与查找表。
 - **长上下文支持（Qwen4 最高 1M Tokens）** — Qwen4 已测至 **1,048,576 tokens**（Hy4 测至 525K、DeepSeek 测至 64K）；直读 I/O（`O_DIRECT` / `F_NOCACHE`）避免大权重流式加载挤占系统页缓存。
 - **手写 CUDA SM120 与 Metal 4 算子** — 定制 Blackwell Tensor Core 算子（含 CUDA Graph）与 Apple 零拷贝着色器，纯 C11 接口隔离。
@@ -69,12 +69,14 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 | **`Qwen4-35B-A3B-NVFP4`** | ~44 GB* | RTX 5090（32 GB；8–16 GB 限额模拟）· M5 Pro（48 GB；10 GiB 限额 ≈ 16 GB Mac） | 社区量化（`RadixArk`，Apache-2.0） | [HF](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) · [ModelScope](https://modelscope.cn/models/RadixArk/Qwen4-35B-A3B-NVFP4) |
 | **`Qwen4-35B-A3B-Dflash2`** *(可选)* | ~0.75 GB | +0.3–0.6 GB 显存（同级目录自动发现） | 社区草稿模型（`RadixArk`，Apache-2.0） | [HF](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) · [ModelScope](https://modelscope.cn/models/RadixArk/Qwen4-35B-A3B-Dflash2) |
 | **`Qwen4-35B-A3B-FP8`** | ~57 GB* | RTX 5090（32 GB）+ 64 GB 内存 | 官方（`Qwen`，Apache-2.0） | [HF](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) · [ModelScope](https://modelscope.cn/models/Qwen/Qwen4-35B-A3B-FP8) |
+| **`Muse-Glimmer-1.5-30B-NVFP4`** *(30B 稠密)* | ~16.2 GB* | RTX 5090（32 GB）· M5 Pro（48 GB） | 官方（`meta-models`，Apache-2.0） | [HF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) |
+| **`Muse-Glimmer-1.5-30B-NVFP4-assistant`** *(可选)* | ~1.7 GB | +1.6 GiB 显存（同级目录自动发现） | 官方草稿模型（`meta-models`，Apache-2.0） | [HF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) |
 | **`Hy4-Flash-NVFP4`** *(220B)* | ~145 GB | RTX 5090（32 GB；8–16 GB 模拟）+ 32–128 GB 内存 | 社区 ModelOpt 量化（`atakans`，Tencent Hy 1.0） | [HF](https://huggingface.co/atakans/Hy4-flash-NVFP4) |
 | **`DeepSeek-V4.1-Flash`** *(748B)* | ~510 GB | RTX 5090（32 GB；14.5 GB 模拟）+ 48–128 GB 内存 + NVMe | 官方（`deepseek-ai`，MIT） | [HF](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) · [ModelScope](https://modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214) |
 
-\* Qwen4 权重体积包含 BF16 稠密层、FP8 逐层嵌入（PLE，约 19.5 GiB）及未裁剪的视觉编码器权重（纯文本推理时自动跳过）。各权重文件单独分发并适用各自开源协议。
+\* Qwen4 与 Muse Glimmer 1.5 权重均包含未裁剪的视觉编码器权重（纯文本推理时自动跳过）；Qwen4 另包含 BF16 稠密层与 FP8 逐层嵌入（PLE，约 19.5 GiB）。各权重文件单独分发并适用各自开源协议。
 
-表中 `8–16 GB` 显卡与 `10 GiB 限额（≈ 16 GB Mac）` 数据均是在 **RTX 5090（32 GB）/ M5 Pro（48 GB）上通过预算上限模拟测得**，并非低带宽实体卡/16 GB 实机结果。macOS 端在 **macOS 26+** 运行时自动启用 **Metal 4**，在 **macOS 14 / 15** 自动回退 **MSL 3.1** 兼容路径（未单独测速；支持 Qwen4 NVFP4 + 可选 DFlash2，缺省回退内置 MTP）。Hy4 与 DeepSeek 需 Linux / WSL2 + CUDA 12.8+；其 CPU 协同专家计算的快速路径需要 **AVX-512-BF16**（AMD Zen 4/5、Intel Xeon Sapphire Rapids+），不含该指令集的 CPU（如 Intel 桌面级 Raptor Lake / Arrow Lake）会回退标量路径，超显存模型实测速度会明显更低。
+表中 `8–16 GB` 显卡与 `10 GiB 限额（≈ 16 GB Mac）` 数据均是在 **RTX 5090（32 GB）/ M5 Pro（48 GB）上通过预算上限模拟测得**，并非低带宽实体卡/16 GB 实机结果。macOS 端在 **macOS 26+** 运行时自动启用 **Metal 4**，在 **macOS 14 / 15** 自动回退 **MSL 3.1** 兼容路径（未单独测速；支持 Qwen4 NVFP4 与 Muse Glimmer 1.5 NVFP4 + 可选 DFlash2）。Hy4 与 DeepSeek 需 Linux / WSL2 + CUDA 12.8+；其 CPU 协同专家计算的快速路径需要 **AVX-512-BF16**（AMD Zen 4/5、Intel Xeon Sapphire Rapids+），不含该指令集的 CPU（如 Intel 桌面级 Raptor Lake / Arrow Lake）会回退标量路径，超显存模型实测速度会明显更低。
 
 ---
 
@@ -88,9 +90,9 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 </picture>
 </div>
 
-柱状图为使用正式 `v0.1.0` 预构建二进制、开箱默认配置通过 `POST /v1/chat/completions` 流式 SSE 实测的 **4 项完整 Coding Agent 代码生成均值**（每题 `2,048 tokens`，每模型实测输出 `8,192 tokens`，直出代码 `enable_thinking=false`、`temperature = 0`，包含鹈鹕骑车 SVG、Python LRU+TTL 缓存与单测、单文件前端遥测看板、Rust 无锁环形缓冲与单测）。
+柱状图为开箱默认配置下通过 `POST /v1/chat/completions` 流式 SSE 实测的 **4 项完整 Coding Agent 代码生成均值**（每题 `2,048 tokens`，每模型实测输出 `8,192 tokens`，直出代码 `enable_thinking=false`、`temperature = 0`，包含鹈鹕骑车 SVG、Python LRU+TTL 缓存与单测、单文件前端遥测看板、Rust 无锁环形缓冲与单测）。
 
-- **单项任务实测速率区间**：RTX 5090 上 Qwen4 NVFP4 `463.4–713.5 tok/s`、Qwen4 FP8 `276.8–413.4`、Hy4 220B `56.5–67.5`、DeepSeek 748B `9.4–17.6 tok/s`；M5 Pro 上 Qwen4 NVFP4 `86.8–144.6 tok/s`。
+- **单项任务实测速率区间**：RTX 5090 上 Qwen4 NVFP4 `463.4–713.5 tok/s`、Qwen4 FP8 `276.8–413.4`、Muse Glimmer 1.5 30B `79.8–201.3`、Hy4 220B `56.5–67.5`、DeepSeek 748B `9.4–17.6 tok/s`；M5 Pro 上 Qwen4 NVFP4 `86.8–144.6 tok/s`、Muse Glimmer 1.5 30B `18.8–40.2 tok/s`。
 - 完整分题明细、长上下文实测、预算模拟数据与一致性说明见 [完整基准](docs/BENCHMARKS.md) 与 [精度说明](docs/PRECISION.md)。
 
 ---

@@ -683,6 +683,21 @@ int32_t dispatch_nvfp4_linear_impl(void* stream, const void* a_bf16, const void*
   auto& rt = MetalRuntime::instance();
   Nvfp4LinearParams p{m, n, k, b_scale2};
   const bool aligned_mpp = ((bw.offset & 15u) == 0u) && ((bs.offset & 1u) == 0u);
+  const bool aligned_1row =
+      ((ba.offset & 7u) == 0u) && ((bs.offset & 1u) == 0u) &&
+      (((k & 31) == 0) ? ((bw.offset & 15u) == 0u) : ((bw.offset & 7u) == 0u));
+  static constexpr const char* kSnBf16[8] = {
+      "nvfp4_small_n_m1_bf16_k", "nvfp4_small_n_m2_bf16_k", "nvfp4_small_n_m3_bf16_k", "nvfp4_small_n_m4_bf16_k",
+      "nvfp4_small_n_m5_bf16_k", "nvfp4_small_n_m6_bf16_k", "nvfp4_small_n_m7_bf16_k", "nvfp4_small_n_m8_bf16_k"};
+  static constexpr const char* kSnF32[8] = {
+      "nvfp4_small_n_m1_f32out_k", "nvfp4_small_n_m2_f32out_k", "nvfp4_small_n_m3_f32out_k", "nvfp4_small_n_m4_f32out_k",
+      "nvfp4_small_n_m5_f32out_k", "nvfp4_small_n_m6_f32out_k", "nvfp4_small_n_m7_f32out_k", "nvfp4_small_n_m8_f32out_k"};
+  static constexpr const char* kBf16[8] = {
+      "nvfp4_m1_bf16_k", "nvfp4_m2_bf16_k", "nvfp4_m3_bf16_k", "nvfp4_m4_bf16_k",
+      "nvfp4_m5_bf16_k", "nvfp4_m6_bf16_k", "nvfp4_m7_bf16_k", "nvfp4_m8_bf16_k"};
+  static constexpr const char* kF32[8] = {
+      "nvfp4_m1_f32out_k", "nvfp4_m2_f32out_k", "nvfp4_m3_f32out_k", "nvfp4_m4_f32out_k",
+      "nvfp4_m5_f32out_k", "nvfp4_m6_f32out_k", "nvfp4_m7_f32out_k", "nvfp4_m8_f32out_k"};
   if (m <= 8) {
     if (rt.has_mpp() && n >= 4096 && k >= 4096 && (k & 127) == 0 && aligned_mpp) {
       const char* kn = f32_out ? "nvfp4_mpp_h_8x16x128_f32out_k" : "nvfp4_mpp_h_8x16x128_bf16_k";
@@ -695,23 +710,8 @@ int32_t dispatch_nvfp4_linear_impl(void* stream, const void* a_bf16, const void*
       return run_tg(enc, "nvfp4_mpp_h_8x16x128_f32out_k", sz3((n + 15) / 16), sz3(64), p, ba, bw, bs, bo);
     }
     if (n <= 1025 && k >= 1024) {
-      static constexpr const char* kSnBf16[8] = {
-          "nvfp4_small_n_m1_bf16_k", "nvfp4_small_n_m2_bf16_k", "nvfp4_small_n_m3_bf16_k", "nvfp4_small_n_m4_bf16_k",
-          "nvfp4_small_n_m5_bf16_k", "nvfp4_small_n_m6_bf16_k", "nvfp4_small_n_m7_bf16_k", "nvfp4_small_n_m8_bf16_k"};
-      static constexpr const char* kSnF32[8] = {
-          "nvfp4_small_n_m1_f32out_k", "nvfp4_small_n_m2_f32out_k", "nvfp4_small_n_m3_f32out_k", "nvfp4_small_n_m4_f32out_k",
-          "nvfp4_small_n_m5_f32out_k", "nvfp4_small_n_m6_f32out_k", "nvfp4_small_n_m7_f32out_k", "nvfp4_small_n_m8_f32out_k"};
       return run_tg(enc, (f32_out ? kSnF32 : kSnBf16)[m - 1], sz3(n), sz3(256), p, ba, bw, bs, bo);
     }
-    static constexpr const char* kBf16[8] = {
-        "nvfp4_m1_bf16_k", "nvfp4_m2_bf16_k", "nvfp4_m3_bf16_k", "nvfp4_m4_bf16_k",
-        "nvfp4_m5_bf16_k", "nvfp4_m6_bf16_k", "nvfp4_m7_bf16_k", "nvfp4_m8_bf16_k"};
-    static constexpr const char* kF32[8] = {
-        "nvfp4_m1_f32out_k", "nvfp4_m2_f32out_k", "nvfp4_m3_f32out_k", "nvfp4_m4_f32out_k",
-        "nvfp4_m5_f32out_k", "nvfp4_m6_f32out_k", "nvfp4_m7_f32out_k", "nvfp4_m8_f32out_k"};
-    const bool aligned_1row =
-        ((ba.offset & 7u) == 0u) && ((bs.offset & 1u) == 0u) &&
-        (((k & 31) == 0) ? ((bw.offset & 15u) == 0u) : ((bw.offset & 7u) == 0u));
     if (aligned_1row) {
       return run_tg(enc, (f32_out ? kF32 : kBf16)[m - 1], sz3((n + 3) / 4), sz3(128), p, ba, bw, bs, bo);
     }
@@ -735,6 +735,27 @@ int32_t dispatch_nvfp4_linear_impl(void* stream, const void* a_bf16, const void*
                     sz3((n + 63) / 64, (m + 31) / 32), sz3(128), p, ba, bw, bs, bo);
     }
     return run_tg(enc, f32_out ? "nvfp4_mpp_64x64_f32out_k" : "nvfp4_mpp_64x64_bf16_k", sz3((n + 63) / 64, (m + 63) / 64), sz3(64), p, ba, bw, bs, bo);
+  }
+  /* On MSL 3.1 (macOS 14/15 & Paravirtual GPU without Metal 4 MPP), chunk m=9..16 into <=8-row
+   * slices with the exact same 32-lane SIMD K-reduction kernel as m=1..8 for 0-ULP M-invariance. */
+  if (!rt.has_mpp() && m <= 16) {
+    const bool use_small_n = (n <= 1025 && k >= 1024);
+    if (use_small_n || aligned_1row) {
+      const size_t out_elem_bytes = f32_out ? sizeof(float) : sizeof(uint16_t);
+      for (int32_t m0 = 0; m0 < m; m0 += 8) {
+        const int32_t cm = std::min<int32_t>(8, m - m0);
+        const size_t a_off = static_cast<size_t>(m0) * static_cast<size_t>(k) * sizeof(uint16_t);
+        const size_t o_off = static_cast<size_t>(m0) * static_cast<size_t>(n) * out_elem_bytes;
+        BufferBinding ba_c{ba.buffer, ba.offset + a_off, (ba.remaining > a_off) ? (ba.remaining - a_off) : 0u};
+        BufferBinding bo_c{bo.buffer, bo.offset + o_off, (bo.remaining > o_off) ? (bo.remaining - o_off) : 0u};
+        Nvfp4LinearParams pc{cm, n, k, b_scale2};
+        const int32_t rc = use_small_n
+            ? run_tg(enc, (f32_out ? kSnF32 : kSnBf16)[cm - 1], sz3(n), sz3(256), pc, ba_c, bw, bs, bo_c)
+            : run_tg(enc, (f32_out ? kF32 : kBf16)[cm - 1], sz3((n + 3) / 4), sz3(128), pc, ba_c, bw, bs, bo_c);
+        if (rc != 0) return -1;
+      }
+      return 0;
+    }
   }
   return run_tg(enc, f32_out ? "nvfp4_tiled_f32out_k" : "nvfp4_tiled_bf16_k", sz3((n + 31) / 32, (m + 31) / 32), sz3(128), p, ba, bw, bs, bo);
 }
