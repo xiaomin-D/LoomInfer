@@ -3,6 +3,7 @@
 #include "loom_ext_qwen4.h"
 #include "qwen4_ops_test_common.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -432,6 +433,399 @@ void test_nvfp4_linear_0ulp_m_invariance(void* stream, const LoomExtQwen4Ops* q4
   }
 }
 
+void test_rmsnorm_plus1_add_prenorm(void* stream, const LoomExtMuseOps* muse, const LoomExtQwen4Ops* q4) {
+  if (!muse->rmsnorm_plus1_add_prenorm_bf16) return;
+  const int32_t dims[2] = {6656, 131};  // Muse exact hidden_size (vec path) + odd tail (scalar path)
+  for (int32_t dim : dims) {
+    constexpr int32_t rows = 5;
+    constexpr float post_eps = 1e-8f;
+    constexpr float pre_eps = 1e-5f;
+    const size_t n = static_cast<size_t>(rows) * dim;
+
+    std::vector<uint16_t> h_x(n), h_res(n), h_pw(dim), h_nw(dim);
+    for (size_t i = 0; i < n; ++i) {
+      h_x[i] = f32_bits_bf16(std::sin(static_cast<float>(i) * 0.017f) * 1.4f);
+      h_res[i] = f32_bits_bf16(std::cos(static_cast<float>(i) * 0.023f) * 0.9f);
+    }
+    for (int32_t c = 0; c < dim; ++c) {
+      h_pw[c] = f32_bits_bf16(-0.2f + 0.4f * std::sin(static_cast<float>(c) * 0.05f));
+      h_nw[c] = f32_bits_bf16(0.15f + 0.3f * std::cos(static_cast<float>(c) * 0.09f));
+    }
+
+    DevBuf d_x, d_pw, d_nw, d_res_ref, d_res_fus, d_pre_ref, d_pre_fus;
+    d_x.upload(h_x.data(), n * sizeof(uint16_t));
+    d_pw.upload(h_pw.data(), static_cast<size_t>(dim) * sizeof(uint16_t));
+    d_nw.upload(h_nw.data(), static_cast<size_t>(dim) * sizeof(uint16_t));
+    d_res_ref.upload(h_res.data(), n * sizeof(uint16_t));
+    d_res_fus.upload(h_res.data(), n * sizeof(uint16_t));
+    d_pre_ref.alloc(n * sizeof(uint16_t));
+    d_pre_fus.alloc(n * sizeof(uint16_t));
+
+    if (muse->rmsnorm_plus1_add_bf16(stream, d_x.ptr, d_pw.ptr, rows, dim, post_eps, d_res_ref.ptr) != 0 ||
+        q4->rmsnorm_plus1_bf16(stream, d_res_ref.ptr, d_nw.ptr, rows, dim, 1, pre_eps, d_pre_ref.ptr) != 0 ||
+        muse->rmsnorm_plus1_add_prenorm_bf16(stream, d_x.ptr, d_pw.ptr, post_eps, d_res_fus.ptr,
+                                             d_nw.ptr, pre_eps, rows, dim, d_pre_fus.ptr) != 0 ||
+        loom_cuda_stream_sync(stream) != 0) {
+      std::fprintf(stderr, "FAIL [rmsnorm_add_prenorm(dim=%d)]: launch/sync failed\n", dim);
+      ++g_fail;
+      return;
+    }
+
+    std::vector<uint16_t> res_ref(n), res_fus(n), pre_ref(n), pre_fus(n);
+    d2h(stream, d_res_ref, res_ref.data(), n * sizeof(uint16_t));
+    d2h(stream, d_res_fus, res_fus.data(), n * sizeof(uint16_t));
+    d2h(stream, d_pre_ref, pre_ref.data(), n * sizeof(uint16_t));
+    d2h(stream, d_pre_fus, pre_fus.data(), n * sizeof(uint16_t));
+
+    int res_diff = 0;
+    for (size_t i = 0; i < n; ++i) {
+      if (res_ref[i] != res_fus[i]) ++res_diff;
+      check_close("rmsnorm_add_prenorm_res", bf16_to_f32_host(res_fus[i]), bf16_to_f32_host(res_ref[i]), 1e-2f);
+      check_close("rmsnorm_add_prenorm_out", bf16_to_f32_host(pre_fus[i]), bf16_to_f32_host(pre_ref[i]), 2e-2f);
+    }
+    if (res_diff > 0) {
+      std::fprintf(stderr, "FAIL [rmsnorm_add_prenorm(dim=%d)]: residual bit diffs=%d\n", dim, res_diff);
+      ++g_fail;
+    }
+  }
+}
+
+void test_gqa_attn_d128_splitk(void* stream, const LoomExtMuseOps* muse, const LoomExtQwen4Ops* q4) {
+  if (!muse->gqa_attn_d128_splitk_bf16) return;
+  constexpr int32_t HD = 128;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
+
+  auto run_case = [&](const char* tag, int32_t Hq, int32_t Hkv, int32_t cap, int32_t ring_cap,
+                      int32_t swa_window, int32_t is_causal, int32_t start_pos, int32_t T,
+                      int32_t kv_len_arg, int32_t sk, bool check_t1_0ulp) {
+    const int32_t q_dim = Hq * HD;
+    const int32_t kv_dim = Hkv * HD;
+    std::vector<uint16_t> h_q(static_cast<size_t>(T) * q_dim);
+    std::vector<uint16_t> h_k(static_cast<size_t>(cap) * kv_dim);
+    std::vector<uint16_t> h_v(static_cast<size_t>(cap) * kv_dim);
+    std::vector<int32_t> h_pos(T);
+    for (int32_t t = 0; t < T; ++t) h_pos[t] = start_pos + t;
+    for (size_t i = 0; i < h_q.size(); ++i) {
+      h_q[i] = f32_bits_bf16(std::sin(static_cast<float>(i) * 0.019f) * 0.6f);
+    }
+    for (size_t i = 0; i < h_k.size(); ++i) {
+      h_k[i] = f32_bits_bf16(std::cos(static_cast<float>(i) * 0.013f) * 0.5f);
+      h_v[i] = f32_bits_bf16(std::sin(static_cast<float>(i) * 0.029f + 0.3f) * 0.5f);
+    }
+
+    DevBuf d_q, d_k, d_v, d_pos, d_ws, d_out, d_ref;
+    d_q.upload(h_q.data(), h_q.size() * sizeof(uint16_t));
+    d_k.upload(h_k.data(), h_k.size() * sizeof(uint16_t));
+    d_v.upload(h_v.data(), h_v.size() * sizeof(uint16_t));
+    d_pos.upload(h_pos.data(), h_pos.size() * sizeof(int32_t));
+    d_ws.alloc(static_cast<size_t>(T) * Hq * sk * 130u * sizeof(float));
+    d_out.alloc(static_cast<size_t>(T) * q_dim * sizeof(uint16_t));
+    d_ref.alloc(static_cast<size_t>(T) * q_dim * sizeof(uint16_t));
+
+    LoomMuseGqaAttnDesc md{};
+    md.q_bf16 = d_q.ptr;
+    md.k_cache_bf16 = d_k.ptr;
+    md.v_cache_bf16 = d_v.ptr;
+    md.q_positions_dev = static_cast<const int32_t*>(d_pos.ptr);
+    md.num_q_tokens = T;
+    md.kv_len = kv_len_arg;
+    md.kv_ring_cap = ring_cap;
+    md.swa_window = swa_window;
+    md.is_causal = is_causal;
+    md.num_q_heads = Hq;
+    md.num_kv_heads = Hkv;
+    md.head_dim = HD;
+    md.attn_scale = scale;
+    md.split_k = sk;
+    md.split_workspace_f32 = (sk > 1) ? static_cast<float*>(d_ws.ptr) : nullptr;
+    md.out_bf16 = d_out.ptr;
+
+    LoomGqaAttnDesc rd{};
+    rd.q_bf16 = d_q.ptr;
+    rd.k_cache = d_k.ptr;
+    rd.v_cache = d_v.ptr;
+    rd.q_positions_dev = static_cast<const int32_t*>(d_pos.ptr);
+    rd.num_q_tokens = T;
+    rd.kv_len = kv_len_arg;
+    rd.kv_ring_cap = ring_cap;
+    rd.swa_window = swa_window;
+    rd.is_causal = is_causal;
+    rd.num_q_heads = Hq;
+    rd.num_kv_heads = Hkv;
+    rd.head_dim = HD;
+    rd.attn_scale = scale;
+    rd.out_bf16 = d_ref.ptr;
+
+    if (muse->gqa_attn_d128_splitk_bf16(stream, &md) != 0 ||
+        q4->gqa_attn_dflash_ring_ex_bf16(stream, &rd) != 0 ||
+        loom_cuda_stream_sync(stream) != 0) {
+      std::fprintf(stderr, "FAIL [%s]: launch/sync failed\n", tag);
+      ++g_fail;
+      return;
+    }
+
+    std::vector<uint16_t> got(static_cast<size_t>(T) * q_dim), ref(static_cast<size_t>(T) * q_dim);
+    d2h(stream, d_out, got.data(), got.size() * sizeof(uint16_t));
+    d2h(stream, d_ref, ref.data(), ref.size() * sizeof(uint16_t));
+    for (size_t i = 0; i < got.size(); ++i) {
+      check_close(tag, bf16_to_f32_host(got[i]), bf16_to_f32_host(ref[i]), 2.5e-2f);
+    }
+
+    if (check_t1_0ulp) {
+      DevBuf d_q1, d_pos1, d_out1;
+      d_q1.alloc(static_cast<size_t>(q_dim) * sizeof(uint16_t));
+      d_pos1.alloc(sizeof(int32_t));
+      d_out1.alloc(static_cast<size_t>(q_dim) * sizeof(uint16_t));
+      const int32_t check_rows[3] = {0, T / 2, T - 1};
+      for (int32_t r : check_rows) {
+        d_q1.upload(h_q.data() + static_cast<size_t>(r) * q_dim, static_cast<size_t>(q_dim) * sizeof(uint16_t));
+        d_pos1.upload(&h_pos[r], sizeof(int32_t));
+        LoomMuseGqaAttnDesc md1 = md;
+        md1.q_bf16 = d_q1.ptr;
+        md1.q_positions_dev = static_cast<const int32_t*>(d_pos1.ptr);
+        md1.num_q_tokens = 1;
+        md1.kv_len = (kv_len_arg == 0) ? 0 : (h_pos[r] + 1);
+        md1.out_bf16 = d_out1.ptr;
+        if (muse->gqa_attn_d128_splitk_bf16(stream, &md1) != 0 || loom_cuda_stream_sync(stream) != 0) {
+          std::fprintf(stderr, "FAIL [%s_t1]: launch/sync failed\n", tag);
+          ++g_fail;
+          return;
+        }
+        std::vector<uint16_t> got1(q_dim);
+        d2h(stream, d_out1, got1.data(), got1.size() * sizeof(uint16_t));
+        int mis = 0;
+        for (int32_t c = 0; c < q_dim; ++c) {
+          if (got1[c] != got[static_cast<size_t>(r) * q_dim + c]) ++mis;
+        }
+        if (mis > 0) {
+          std::fprintf(stderr, "FAIL [%s_t1_0ulp]: row=%d pos=%d mismatches=%d/%d\n",
+                       tag, r, h_pos[r], mis, q_dim);
+          ++g_fail;
+        }
+      }
+    }
+  };
+
+  /* 1. Target GQA-16 SWA ring wrap crossing 2048 boundary (unaligned start_pos=2045..2060, kv_len=0 graph mode!). */
+  run_case("gqa16_swa_wrap", 32, 2, 2048, 2048, 2047, 1, 2045, 16, 0, 8, /*check_t1_0ulp=*/true);
+  /* 2. Target GQA-16 Global linear non-multiple-of-32 kv_len (pos=129..144). */
+  run_case("gqa16_global_lin", 32, 2, 256, 0, 0, 1, 129, 16, 145, 8, /*check_t1_0ulp=*/true);
+  /* 3. DFlash-2 GQA-4 Bidirectional SWA ring wrap (pos=2045..2060, causal=0, sk=4). */
+  run_case("gqa4_bidir_swa", 32, 8, 2048, 2048, 2047, 0, 2045, 16, 0, 4, /*check_t1_0ulp=*/false);
+}
+
+void test_nvfp4_w4a16_sk_0ulp(void* stream, const LoomExtMuseOps* muse) {
+  if (!muse->nvfp4_w4a16_linear_sk) return;
+  struct ShapeCase {
+    const char* name;
+    int32_t N;
+    int32_t K;
+    int32_t sk;
+    int32_t f32_out;
+  };
+  const ShapeCase cases[] = {
+      {"qkvg_sk4", 8704, 6656, 4, 0},
+      {"oproj_sk4", 6656, 4096, 4, 0},
+      {"down_sk8", 6656, 19968, 8, 0},
+      {"gu_sk2", 4096, 6656, 2, 0},
+      {"lmhead_f32_sk1", 2048, 6656, 1, 1},
+  };
+  constexpr float scale2 = 0.0078125f;
+  const int32_t test_ms[] = {1, 2, 5, 8, 15};
+
+  for (const auto& sc : cases) {
+    constexpr int32_t M16 = 16;
+    std::vector<uint16_t> h_a(static_cast<size_t>(M16) * sc.K);
+    for (int32_t m = 0; m < M16; ++m) {
+      for (int32_t k = 0; k < sc.K; ++k) {
+        h_a[static_cast<size_t>(m) * sc.K + k] =
+            f32_bits_bf16(std::sin(static_cast<float>(m * 137 + k) * 0.005f) * 0.45f);
+      }
+    }
+    std::vector<uint8_t> h_bw(static_cast<size_t>(sc.N) * (sc.K / 2));
+    std::vector<uint8_t> h_bsf(static_cast<size_t>(sc.N) * (sc.K / 16));
+    for (int32_t n = 0; n < sc.N; ++n) {
+      for (int32_t kb = 0; kb < sc.K / 2; ++kb) {
+        const uint8_t lo = static_cast<uint8_t>((n * 5 + kb * 3 + 1) & 0x0Fu);
+        const uint8_t hi = static_cast<uint8_t>((n * 7 + kb * 11 + 2) & 0x0Fu);
+        h_bw[static_cast<size_t>(n) * (sc.K / 2) + kb] = static_cast<uint8_t>(lo | (hi << 4));
+      }
+      for (int32_t sb = 0; sb < sc.K / 16; ++sb) {
+        h_bsf[static_cast<size_t>(n) * (sc.K / 16) + sb] =
+            encode_fp8_e4m3_simple(0.25f + 0.125f * static_cast<float>((n + sb * 5) % 7));
+      }
+    }
+
+    DevBuf d_a, d_bw, d_bsf, d_ws, d_out16, d_outm;
+    d_a.upload(h_a.data(), h_a.size() * sizeof(uint16_t));
+    d_bw.upload(h_bw.data(), h_bw.size());
+    d_bsf.upload(h_bsf.data(), h_bsf.size());
+    d_ws.alloc(static_cast<size_t>(sc.sk) * M16 * sc.N * sizeof(float));
+    const size_t elem_sz = sc.f32_out ? sizeof(float) : sizeof(uint16_t);
+    d_out16.alloc(static_cast<size_t>(M16) * sc.N * elem_sz);
+    d_outm.alloc(static_cast<size_t>(M16) * sc.N * elem_sz);
+
+    if (muse->nvfp4_w4a16_linear_sk(stream, d_a.ptr, d_bw.ptr, d_bsf.ptr, scale2,
+                                    M16, sc.N, sc.K, sc.sk, sc.f32_out,
+                                    (sc.sk > 1) ? static_cast<float*>(d_ws.ptr) : nullptr,
+                                    d_out16.ptr) != 0 ||
+        loom_cuda_stream_sync(stream) != 0) {
+      std::fprintf(stderr, "FAIL [%s]: M=16 launch/sync failed\n", sc.name);
+      ++g_fail;
+      continue;
+    }
+
+    std::vector<uint8_t> ref16(static_cast<size_t>(M16) * sc.N * elem_sz);
+    d2h(stream, d_out16, ref16.data(), ref16.size());
+
+    for (int32_t m : test_ms) {
+      if (muse->nvfp4_w4a16_linear_sk(stream, d_a.ptr, d_bw.ptr, d_bsf.ptr, scale2,
+                                      m, sc.N, sc.K, sc.sk, sc.f32_out,
+                                      (sc.sk > 1) ? static_cast<float*>(d_ws.ptr) : nullptr,
+                                      d_outm.ptr) != 0 ||
+          loom_cuda_stream_sync(stream) != 0) {
+        std::fprintf(stderr, "FAIL [%s]: M=%d launch/sync failed\n", sc.name, m);
+        ++g_fail;
+        break;
+      }
+      const size_t bytes = static_cast<size_t>(m) * sc.N * elem_sz;
+      std::vector<uint8_t> gotm(bytes);
+      d2h(stream, d_outm, gotm.data(), bytes);
+      if (std::memcmp(gotm.data(), ref16.data(), bytes) != 0) {
+        std::fprintf(stderr, "FAIL [%s_0ulp]: M=%d vs M=16 bit mismatch!\n", sc.name, m);
+        ++g_fail;
+      }
+    }
+
+    // Spot-check first 8 output cols of row 0 and row 15 against FP64 CPU reference.
+    const int32_t check_r[2] = {0, 15};
+    for (int32_t r : check_r) {
+      for (int32_t n = 0; n < 8; ++n) {
+        double acc = 0.0;
+        for (int32_t k = 0; k < sc.K; ++k) {
+          const double av = static_cast<double>(bf16_to_f32_host(h_a[static_cast<size_t>(r) * sc.K + k]));
+          const uint8_t packed = h_bw[static_cast<size_t>(n) * (sc.K / 2) + (k / 2)];
+          const uint8_t nib = (k & 1) ? ((packed >> 4) & 0x0Fu) : (packed & 0x0Fu);
+          const float sf = decode_fp8_e4m3_ref(h_bsf[static_cast<size_t>(n) * (sc.K / 16) + (k / 16)]);
+          acc += av * static_cast<double>(kE2M1Lut[nib]) * static_cast<double>(sf) * static_cast<double>(scale2);
+        }
+        const size_t idx = static_cast<size_t>(r) * sc.N + n;
+        const float got_v = sc.f32_out
+            ? reinterpret_cast<const float*>(ref16.data())[idx]
+            : bf16_to_f32_host(reinterpret_cast<const uint16_t*>(ref16.data())[idx]);
+        const float tol = std::max(0.2f, 0.02f * std::fabs(static_cast<float>(acc)));
+        check_close(sc.name, got_v, static_cast<float>(acc), tol);
+      }
+    }
+  }
+}
+
+void test_sm120_w4a4_and_swiglu_quant(void* stream, const LoomExtMuseOps* muse, const LoomExtQwen4Ops* q4) {
+  LoomBackendCaps caps{};
+  loom_device_query_caps(&caps);
+  if (!muse->nvfp4_w4a4_linear_sk_bf16 || !muse->swiglu_split_quant_nvfp4_bf16 ||
+      (caps.cap_flags & LOOM_CAP_SM120_MXFP4_TC) == 0ULL) {
+    return;
+  }
+
+  /* 1. Fused SwiGLU-split + NVFP4 quant vs unfused swiglu_split_bf16 + linear quant (0-ULP bit-exact!). */
+  {
+    constexpr int32_t M = 16;
+    constexpr int32_t I = 19968;
+    constexpr int32_t N = 6656;
+    constexpr float in_sc = 0.00390625f;
+    constexpr float s2 = 0.0078125f;
+
+    std::vector<uint16_t> h_gu(static_cast<size_t>(M) * 2u * I);
+    for (size_t i = 0; i < h_gu.size(); ++i) {
+      h_gu[i] = f32_bits_bf16(std::sin(static_cast<float>(i) * 0.009f) * 1.2f);
+    }
+    std::vector<uint8_t> h_bw(static_cast<size_t>(N) * (I / 2));
+    std::vector<uint8_t> h_bsf(static_cast<size_t>(N) * (I / 16));
+    for (int32_t n = 0; n < N; ++n) {
+      for (int32_t kb = 0; kb < I / 2; ++kb) {
+        h_bw[static_cast<size_t>(n) * (I / 2) + kb] =
+            static_cast<uint8_t>(((n + kb * 3) & 0x0Fu) | (((n * 5 + kb) & 0x0Fu) << 4));
+      }
+      for (int32_t sb = 0; sb < I / 16; ++sb) {
+        h_bsf[static_cast<size_t>(n) * (I / 16) + sb] =
+            encode_fp8_e4m3_simple(0.25f + 0.125f * static_cast<float>((n + sb) % 7));
+      }
+    }
+
+    DevBuf d_gu, d_mid, d_bw, d_bsf, d_q1, d_sf1, d_q2, d_sf2, d_ws, d_o_fus, d_o_ref, d_o_m1;
+    d_gu.upload(h_gu.data(), h_gu.size() * sizeof(uint16_t));
+    d_mid.alloc(static_cast<size_t>(M) * I * sizeof(uint16_t));
+    d_bw.upload(h_bw.data(), h_bw.size());
+    d_bsf.upload(h_bsf.data(), h_bsf.size());
+    d_q1.alloc(static_cast<size_t>(M) * (I / 2));
+    d_sf1.alloc(static_cast<size_t>(M) * (I / 16));
+    d_q2.alloc(static_cast<size_t>(M) * (I / 2));
+    d_sf2.alloc(static_cast<size_t>(M) * (I / 16));
+    d_ws.alloc(static_cast<size_t>(6) * M * N * sizeof(float));
+    d_o_fus.alloc(static_cast<size_t>(M) * N * sizeof(uint16_t));
+    d_o_ref.alloc(static_cast<size_t>(M) * N * sizeof(uint16_t));
+    d_o_m1.alloc(static_cast<size_t>(N) * sizeof(uint16_t));
+
+    if (q4->swiglu_split_bf16(stream, d_gu.ptr, M, I, d_mid.ptr) != 0 ||
+        muse->nvfp4_w4a4_linear_sk_bf16(stream, d_mid.ptr, in_sc, d_bw.ptr, d_bsf.ptr, s2,
+                                        M, N, I, 6, d_q1.ptr, d_sf1.ptr, static_cast<float*>(d_ws.ptr),
+                                        d_o_ref.ptr) != 0 ||
+        muse->swiglu_split_quant_nvfp4_bf16(stream, d_gu.ptr, M, I, in_sc, d_q2.ptr, d_sf2.ptr) != 0 ||
+        muse->nvfp4_w4a4_linear_sk_bf16(stream, nullptr, in_sc, d_bw.ptr, d_bsf.ptr, s2,
+                                        M, N, I, 6, d_q2.ptr, d_sf2.ptr, static_cast<float*>(d_ws.ptr),
+                                        d_o_fus.ptr) != 0 ||
+        muse->nvfp4_w4a4_linear_sk_bf16(stream, d_mid.ptr, in_sc, d_bw.ptr, d_bsf.ptr, s2,
+                                        1, N, I, 6, d_q1.ptr, d_sf1.ptr, static_cast<float*>(d_ws.ptr),
+                                        d_o_m1.ptr) != 0 ||
+        loom_cuda_stream_sync(stream) != 0) {
+      std::fprintf(stderr, "FAIL [sm120_w4a4_swiglu]: launch/sync failed\n");
+      ++g_fail;
+      return;
+    }
+
+    std::vector<uint16_t> o_ref(static_cast<size_t>(M) * N), o_fus(static_cast<size_t>(M) * N), o_m1(N);
+    d2h(stream, d_o_ref, o_ref.data(), o_ref.size() * sizeof(uint16_t));
+    d2h(stream, d_o_fus, o_fus.data(), o_fus.size() * sizeof(uint16_t));
+    d2h(stream, d_o_m1, o_m1.data(), o_m1.size() * sizeof(uint16_t));
+
+    if (std::memcmp(o_ref.data(), o_fus.data(), o_ref.size() * sizeof(uint16_t)) != 0) {
+      std::fprintf(stderr, "FAIL [sm120_swiglu_quant_0ulp]: fused vs unfused output mismatch!\n");
+      ++g_fail;
+    }
+    if (std::memcmp(o_ref.data(), o_m1.data(), static_cast<size_t>(N) * sizeof(uint16_t)) != 0) {
+      std::fprintf(stderr, "FAIL [sm120_w4a4_sk6_0ulp]: M=1 vs M=16 row0 mismatch!\n");
+      ++g_fail;
+    }
+
+    /* Verify numerical accuracy of SM120 W4A4 MMA against exact FP64 dot of quantized A x quantized W! */
+    std::vector<uint8_t> aq(static_cast<size_t>(M) * (I / 2));
+    std::vector<uint8_t> asf(static_cast<size_t>(M) * (I / 16));
+    d2h(stream, d_q2, aq.data(), aq.size());
+    d2h(stream, d_sf2, asf.data(), asf.size());
+    const int32_t check_rows[2] = {0, 15};
+    for (int32_t r : check_rows) {
+      for (int32_t n = 0; n < 8; ++n) {
+        double acc = 0.0;
+        for (int32_t k = 0; k < I; ++k) {
+          const uint8_t ap = aq[static_cast<size_t>(r) * (I / 2) + (k / 2)];
+          const uint8_t anib = (k & 1) ? ((ap >> 4) & 0x0Fu) : (ap & 0x0Fu);
+          const float as = decode_fp8_e4m3_ref(asf[static_cast<size_t>(r) * (I / 16) + (k / 16)]);
+          const uint8_t bp = h_bw[static_cast<size_t>(n) * (I / 2) + (k / 2)];
+          const uint8_t bnib = (k & 1) ? ((bp >> 4) & 0x0Fu) : (bp & 0x0Fu);
+          const float bs = decode_fp8_e4m3_ref(h_bsf[static_cast<size_t>(n) * (I / 16) + (k / 16)]);
+          acc += static_cast<double>(kE2M1Lut[anib]) * static_cast<double>(as) *
+                 static_cast<double>(kE2M1Lut[bnib]) * static_cast<double>(bs) *
+                 static_cast<double>(in_sc) * static_cast<double>(s2);
+        }
+        const float got_v = bf16_to_f32_host(o_fus[static_cast<size_t>(r) * N + n]);
+        const float tol = std::max(0.05f, 0.015f * std::fabs(static_cast<float>(acc)));
+        check_close("sm120_w4a4_fp64_ref", got_v, static_cast<float>(acc), tol);
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -456,8 +850,12 @@ int main() {
   test_muse_qkvg_prep(stream, muse, /*is_local=*/true);
   test_muse_qkvg_prep(stream, muse, /*is_local=*/false);
   test_rmsnorm_plus1_add(stream, muse);
+  test_rmsnorm_plus1_add_prenorm(stream, muse, q4);
   test_logit_scale_softcap(stream, muse);
+  test_gqa_attn_d128_splitk(stream, muse, q4);
   test_nvfp4_linear_0ulp_m_invariance(stream, q4);
+  test_nvfp4_w4a16_sk_0ulp(stream, muse);
+  test_sm120_w4a4_and_swiglu_quant(stream, muse, q4);
 
   return finish_qwen4_test_stream("muse_ops", stream);
 }

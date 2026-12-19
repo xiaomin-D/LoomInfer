@@ -102,7 +102,10 @@ struct HcPartialInjectRmsNormParams { int32_t num_tokens, hc_count, hidden_dim, 
 struct MuseEmbedParams { int32_t num_tokens, vocab_size, hidden_dim, apply_rmsnorm, has_raw_out; float scale2, eps; };
 struct MuseQkvgPrepParams { int32_t num_tokens, num_q_heads, num_kv_heads, head_dim, ring_cap; float rope_theta, qk_scale_factor, eps; };
 struct MuseRmsNormAddParams { int32_t rows, dim; float eps; };
+struct MuseRmsNormAddPrenormParams { int32_t rows, dim; float post_eps, pre_eps; };
 struct MuseLogitSoftcapParams { int64_t total_elems; float output_multiplier, softcap; };
+struct MuseAttnParams { int32_t T, kv_len, kv_ring_cap, swa_window, is_causal, Hq, Hkv, split_k; float scale; };
+struct MuseNvfp4SkParams { int32_t M, N, K, split_k; float scale2; };
 alignas(64) static const uint8_t kMetalMoePartialSentinel = 0;
 struct SplitGdnConv1dK4Params { int32_t T, CD, VD, Hv, apply_silu, has_save; };
 struct QsaQkvPrepParams {
@@ -2646,6 +2649,121 @@ int32_t metal_muse_logit_scale_softcap_f32(
                 total, 256u, p, bl);
 }
 
+int32_t metal_muse_rmsnorm_plus1_add_prenorm_bf16(
+    void* stream,
+    const void* x_bf16,
+    const void* post_weight_bf16,
+    float post_eps,
+    void* inout_res_bf16,
+    const void* pre_weight_bf16,
+    float pre_eps,
+    int32_t rows,
+    int32_t dim,
+    void* out_prenorm_bf16) {
+  if (!x_bf16 || !post_weight_bf16 || !inout_res_bf16 || !pre_weight_bf16 || !out_prenorm_bf16 ||
+      rows <= 0 || dim <= 0) {
+    return -1;
+  }
+  BufferBinding bx{}, bpw{}, br{}, bnw{}, bo{};
+  MetalStream* s = prep_stream(stream, x_bf16, bx, post_weight_bf16, bpw,
+                               inout_res_bf16, br, pre_weight_bf16, bnw, out_prenorm_bf16, bo);
+  if (!s) return -1;
+  MuseRmsNormAddPrenormParams p{rows, dim, post_eps, pre_eps};
+  return run_tg(s->ensure_compute_encoder(), "muse_rmsnorm_plus1_add_prenorm_bf16_k",
+                MTLSizeMake(static_cast<NSUInteger>(rows), 1, 1),
+                MTLSizeMake(256, 1, 1), p, bx, bpw, br, bnw, bo);
+}
+
+int32_t metal_muse_gqa_attn_d128_splitk_bf16(void* stream, const LoomMuseGqaAttnDesc* d) {
+  if (!d || !d->q_bf16 || !d->k_cache_bf16 || !d->v_cache_bf16 ||
+      !d->q_positions_dev || !d->out_bf16 ||
+      d->num_q_tokens <= 0 || d->kv_ring_cap < 0 ||
+      d->num_q_heads <= 0 || d->num_kv_heads <= 0 || d->head_dim <= 0) {
+    return -1;
+  }
+  auto& rt = MetalRuntime::instance();
+  const bool div_gqa = (d->num_q_heads % d->num_kv_heads) == 0;
+  const int32_t gqa = div_gqa ? (d->num_q_heads / d->num_kv_heads) : 0;
+  int32_t sk = (d->split_k > 1 && d->split_workspace_f32 != nullptr) ? d->split_k : 1;
+  const bool sk_pow2 = (sk >= 1) && ((sk & (sk - 1)) == 0);
+  const bool ring_ok = (d->kv_ring_cap == 0) || ((d->kv_ring_cap & 31) == 0);
+  const char* kn = (gqa == 16) ? "muse_gqa_d128_gqa16_direct_mpp_k" : "muse_gqa_d128_gqa4_direct_mpp_k";
+  const bool mpp_ok = rt.has_mpp() && (d->head_dim == 128) && sk_pow2 && ring_ok &&
+                      ((gqa == 16) || (gqa == 4 && d->is_causal == 0)) &&
+                      (rt.pipeline(kn) != nil);
+  if (!mpp_ok) {
+    return loom_dev_gqa_attn_dflash_ring_ex_bf16(
+        stream, d->q_bf16, d->k_cache_bf16, d->v_cache_bf16, d->q_positions_dev,
+        d->num_q_tokens, d->kv_len, d->kv_ring_cap, d->swa_window, d->is_causal,
+        d->num_q_heads, d->num_kv_heads, d->head_dim, d->attn_scale, d->out_bf16);
+  }
+  BufferBinding bq{}, bk{}, bv{}, bpos{}, bws{}, bo{};
+  const void* ws_bind = (sk > 1) ? static_cast<const void*>(d->split_workspace_f32) : d->out_bf16;
+  MetalStream* s = prep_stream(stream, d->q_bf16, bq, d->k_cache_bf16, bk, d->v_cache_bf16, bv,
+                               d->q_positions_dev, bpos, ws_bind, bws, d->out_bf16, bo);
+  id<MTLComputeCommandEncoder> enc = s ? s->ensure_compute_encoder() : nil;
+  if (!enc) return -1;
+  MuseAttnParams p{d->num_q_tokens, d->kv_len, d->kv_ring_cap, d->swa_window, d->is_causal,
+                   d->num_q_heads, d->num_kv_heads, sk, d->attn_scale};
+  const int32_t t_blks = (gqa == 16) ? d->num_q_tokens : ((d->num_q_tokens + 3) / 4);
+  if (run_tg(enc, kn, sz3(d->num_kv_heads, t_blks, sk), sz3(128), p, bq, bk, bv, bpos, bws, bo) != 0) {
+    return -1;
+  }
+  if (sk > 1) {
+    if (run_tg(enc, "muse_gqa_d128_splitk_reduce_k", sz3(d->num_q_heads, d->num_q_tokens), sz3(128), p, bws, bo) != 0) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
+int32_t metal_muse_nvfp4_w4a16_linear_sk(
+    void* stream,
+    const void* a_bf16,
+    const void* b_nvfp4,
+    const void* b_sf_linear,
+    float b_scale2,
+    int32_t m,
+    int32_t n,
+    int32_t k,
+    int32_t split_k,
+    int32_t f32_out,
+    float* split_ws_f32,
+    void* out_ptr) {
+  if (!a_bf16 || !b_nvfp4 || !b_sf_linear || !out_ptr || m <= 0 || n <= 0 || k <= 0 || (k & 15) != 0) {
+    return -1;
+  }
+  auto& rt = MetalRuntime::instance();
+  const char* kn = f32_out ? "muse_nvfp4_mpp_16x16x128_sk_f32_k" : "muse_nvfp4_mpp_16x16x128_sk_bf16_k";
+  if (!rt.has_mpp() || m > 16 || k < 128 || (k & 127) != 0 || rt.pipeline(kn) == nil) {
+    return dispatch_nvfp4_linear_impl(stream, a_bf16, b_nvfp4, b_sf_linear, b_scale2, m, n, k, f32_out != 0, out_ptr);
+  }
+  const int32_t num_tiles = k >> 7;
+  int32_t sk = (split_k > 1 && split_ws_f32 != nullptr) ? split_k : 1;
+  if (sk > num_tiles) sk = num_tiles;
+  if (sk < 1) sk = 1;
+
+  BufferBinding ba{}, bw{}, bs{}, bws{}, bo{};
+  const void* ws_bind = (sk > 1) ? static_cast<const void*>(split_ws_f32) : out_ptr;
+  MetalStream* s = prep_stream(stream, a_bf16, ba, b_nvfp4, bw, b_sf_linear, bs, ws_bind, bws, out_ptr, bo);
+  if (!s) return -1;
+  if ((bw.offset & 15u) != 0u || (bs.offset & 1u) != 0u) {
+    return dispatch_nvfp4_linear_impl(stream, a_bf16, b_nvfp4, b_sf_linear, b_scale2, m, n, k, f32_out != 0, out_ptr);
+  }
+  id<MTLComputeCommandEncoder> enc = s->ensure_compute_encoder();
+  if (!enc) return -1;
+  MuseNvfp4SkParams p{m, n, k, sk, b_scale2};
+  if (run_tg(enc, kn, sz3((n + 15) / 16, sk), sz3(64), p, ba, bw, bs, bws, bo) != 0) {
+    return -1;
+  }
+  if (sk > 1) {
+    const int64_t total = static_cast<int64_t>(m) * static_cast<int64_t>(n);
+    const char* rkn = f32_out ? "muse_sk_reduce_f32_k" : "muse_sk_reduce_bf16_k";
+    if (run_1d(enc, rkn, total, 256u, p, bws, bo) != 0) return -1;
+  }
+  return 0;
+}
+
 const LoomExtMuseOps kMetalMuseOps = {
     .struct_size = sizeof(LoomExtMuseOps),
     .abi_version = LOOM_KERNEL_ABI_VERSION,
@@ -2653,6 +2771,11 @@ const LoomExtMuseOps kMetalMuseOps = {
     .muse_qkvg_prep_bf16 = metal_muse_qkvg_prep_bf16,
     .rmsnorm_plus1_add_bf16 = metal_muse_rmsnorm_plus1_add_bf16,
     .logit_scale_softcap_f32 = metal_muse_logit_scale_softcap_f32,
+    .rmsnorm_plus1_add_prenorm_bf16 = metal_muse_rmsnorm_plus1_add_prenorm_bf16,
+    .gqa_attn_d128_splitk_bf16 = metal_muse_gqa_attn_d128_splitk_bf16,
+    .nvfp4_w4a16_linear_sk = metal_muse_nvfp4_w4a16_linear_sk,
+    .nvfp4_w4a4_linear_sk_bf16 = nullptr,
+    .swiglu_split_quant_nvfp4_bf16 = nullptr,
 };
 
 }  // namespace

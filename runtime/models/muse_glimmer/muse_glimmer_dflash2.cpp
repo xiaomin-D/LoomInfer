@@ -32,21 +32,6 @@ int32_t scatter_df_kv_rows(const LoomExtQwen4Ops* qwen4_ops,
                                      static_cast<uint8_t*>(dst) + linear_off_bytes, kv_dim, 0, count, kv_dim);
 }
 
-int32_t run_nvfp4_slice_bf16(const LoomExtQwen4Ops* qwen4_ops,
-                             void* stream,
-                             const MuseNvfp4Mat& w,
-                             int32_t row_off,
-                             int32_t num_rows,
-                             const void* a_bf16,
-                             int32_t m,
-                             void* out_bf16) {
-  const auto* w_ptr = static_cast<const uint8_t*>(w.weight.ptr) +
-                      static_cast<size_t>(row_off) * static_cast<size_t>(w.cols / 2);
-  const auto* sf_ptr = static_cast<const uint8_t*>(w.scale_linear.ptr) +
-                       static_cast<size_t>(row_off) * static_cast<size_t>(w.cols / 16);
-  return qwen4_ops->nvfp4_linear_bf16(stream, a_bf16, w_ptr, sf_ptr, w.scale2, m, num_rows, w.cols, out_bf16);
-}
-
 }  // namespace
 
 LoomStatus MuseGlimmerModel::copy_dflash2_aux_if_target(uint32_t layer_idx,
@@ -69,7 +54,8 @@ LoomStatus MuseGlimmerModel::copy_dflash2_aux_if_target(uint32_t layer_idx,
 
 LoomStatus MuseGlimmerModel::dflash2_commit_context_kv(MuseSeqState& seq,
                                                        int32_t start_pos,
-                                                       int32_t count) {
+                                                       int32_t count,
+                                                       bool use_pinned_pos) {
   if (!dflash2_.enabled || count <= 0) return LOOM_OK;
   LoomStatus st = ensure_scratch(count);
   if (st != LOOM_OK) return st;
@@ -83,9 +69,17 @@ LoomStatus MuseGlimmerModel::dflash2_commit_context_kv(MuseSeqState& seq,
   const int32_t Q_DIM = Hq * HD;
   const int32_t KV_DIM = Hkv * HD;
 
-  host_positions_.resize(static_cast<size_t>(count));
-  for (int32_t i = 0; i < count; ++i) host_positions_[static_cast<size_t>(i)] = start_pos + i;
-  if (loom_cuda_memcpy_h2d(stream_, scratch_.positions.ptr, host_positions_.data(),
+  const int32_t* pos_src = nullptr;
+  if (use_pinned_pos && count <= kPinMetaCap && h_meta_pin_.data() != nullptr) {
+    int32_t* pp = pin_commit_pos();
+    for (int32_t i = 0; i < count; ++i) pp[i] = start_pos + i;
+    pos_src = pp;
+  } else {
+    host_positions_.resize(static_cast<size_t>(count));
+    for (int32_t i = 0; i < count; ++i) host_positions_[static_cast<size_t>(i)] = start_pos + i;
+    pos_src = host_positions_.data();
+  }
+  if (loom_cuda_memcpy_h2d(stream_, scratch_.positions.ptr, pos_src,
                            static_cast<size_t>(count) * sizeof(int32_t)) != 0) {
     return LOOM_ERR_CUDA;
   }
@@ -106,12 +100,36 @@ LoomStatus MuseGlimmerModel::dflash2_commit_context_kv(MuseSeqState& seq,
     for (uint32_t i = 0; i < dflash2_.num_layers; ++i) {
       const auto& dl = dflash2_.layers[i];
       auto& kv = seq.dflash2_kv_caches[i];
+      void* k_buf = scratch_.dflash2_ctx_k.ptr;
+      const void* v_src = scratch_.dflash2_ctx_v.ptr;
+      int32_t k_src_stride = KV_DIM;
+      int32_t v_src_stride = KV_DIM;
+      int32_t v_src_off = 0;
       if (dl.qkv_fused) {
-        if (run_nvfp4_slice_bf16(qwen4_ops_, stream_, dl.qkv_proj, Q_DIM, KV_DIM,
-                                 scratch_.dflash2_ctx.ptr, count, scratch_.dflash2_ctx_k.ptr) != 0 ||
-            run_nvfp4_slice_bf16(qwen4_ops_, stream_, dl.qkv_proj, Q_DIM + KV_DIM, KV_DIM,
-                                 scratch_.dflash2_ctx.ptr, count, scratch_.dflash2_ctx_v.ptr) != 0) {
-          return LOOM_ERR_CUDA;
+        if (count <= dflash2_.block_size) {
+          /* Single fused K+V projection ([Q_DIM .. Q_DIM + 2*KV_DIM]) cuts 10 tiny GEMMs down to 5! */
+          lst = run_nvfp4_slice_bf16(dl.qkv_proj, Q_DIM, 2 * KV_DIM,
+                                     scratch_.dflash2_ctx.ptr, count, scratch_.dflash2_qkv.ptr);
+          if (lst != LOOM_OK) return lst;
+          v_src = scratch_.dflash2_qkv.ptr;
+          v_src_stride = 2 * KV_DIM;
+          v_src_off = KV_DIM;
+          if (count == 1) {
+            k_buf = scratch_.dflash2_qkv.ptr;
+            k_src_stride = 2 * KV_DIM;
+          } else {
+            if (loom_cuda_copy_strided_bf16(stream_, scratch_.dflash2_qkv.ptr, 2 * KV_DIM, 0,
+                                            scratch_.dflash2_ctx_k.ptr, KV_DIM, 0, count, KV_DIM) != 0) {
+              return LOOM_ERR_CUDA;
+            }
+          }
+        } else {
+          if ((lst = run_nvfp4_slice_bf16(dl.qkv_proj, Q_DIM, KV_DIM,
+                                          scratch_.dflash2_ctx.ptr, count, scratch_.dflash2_ctx_k.ptr)) != LOOM_OK ||
+              (lst = run_nvfp4_slice_bf16(dl.qkv_proj, Q_DIM + KV_DIM, KV_DIM,
+                                          scratch_.dflash2_ctx.ptr, count, scratch_.dflash2_ctx_v.ptr)) != LOOM_OK) {
+            return lst;
+          }
         }
       } else {
         if ((lst = run_nvfp4_linear_bf16(dl.k_proj, scratch_.dflash2_ctx.ptr, count, scratch_.dflash2_ctx_k.ptr)) != LOOM_OK ||
@@ -121,16 +139,16 @@ LoomStatus MuseGlimmerModel::dflash2_commit_context_kv(MuseSeqState& seq,
       }
 
       const int32_t kn_rc = dflash2_.use_gemma_norm
-          ? qwen4_ops_->rmsnorm_plus1_bf16(stream_, scratch_.dflash2_ctx_k.ptr, dl.k_norm.ptr,
-                                           count * Hkv, HD, 1, dflash2_.rms_norm_eps, scratch_.dflash2_ctx_k.ptr)
-          : loom_cuda_rmsnorm_bf16(stream_, scratch_.dflash2_ctx_k.ptr, dl.k_norm.ptr,
-                                   count * Hkv, HD, dflash2_.rms_norm_eps, scratch_.dflash2_ctx_k.ptr);
+          ? qwen4_ops_->rmsnorm_plus1_bf16(stream_, k_buf, dl.k_norm.ptr,
+                                           count * Hkv, HD, 1, dflash2_.rms_norm_eps, k_buf)
+          : loom_cuda_rmsnorm_bf16(stream_, k_buf, dl.k_norm.ptr,
+                                   count * Hkv, HD, dflash2_.rms_norm_eps, k_buf);
       if (kn_rc != 0 ||
-          qwen4_ops_->rope_neox_partial_bf16(stream_, scratch_.dflash2_ctx_k.ptr, d_pos,
+          qwen4_ops_->rope_neox_partial_bf16(stream_, k_buf, d_pos,
                                              count, Hkv, HD, HD, dflash2_.rope_theta) != 0 ||
-          scatter_df_kv_rows(qwen4_ops_, stream_, scratch_.dflash2_ctx_k.ptr, KV_DIM, 0,
+          scatter_df_kv_rows(qwen4_ops_, stream_, k_buf, k_src_stride, 0,
                              kv.k_cache.ptr, kv_dst_off, d_pos, count, KV_DIM, kv.ring_cap, graph_mode) != 0 ||
-          scatter_df_kv_rows(qwen4_ops_, stream_, scratch_.dflash2_ctx_v.ptr, KV_DIM, 0,
+          scatter_df_kv_rows(qwen4_ops_, stream_, v_src, v_src_stride, v_src_off,
                              kv.v_cache.ptr, kv_dst_off, d_pos, count, KV_DIM, kv.ring_cap, graph_mode) != 0) {
         return LOOM_ERR_CUDA;
       }
@@ -222,9 +240,9 @@ LoomStatus MuseGlimmerModel::decode_verify_dflash2(MuseSeqState& seq,
   if (st != LOOM_OK) return st;
   reserve_token_history(seq.token_history, static_cast<size_t>(actual_T));
 
-  /* 1. Prepare 16-token DFlash-2 draft block: [last_token, mask_token_id * 15]. */
-  int32_t block_ids[MuseSeqState::kMaxDraftK + 1];
-  int32_t block_pos[MuseSeqState::kMaxDraftK + 1];
+  /* 1. Prepare 16-token DFlash-2 draft block: [last_token, mask_token_id * 15] in pinned host memory. */
+  int32_t* block_ids = pin_draft_tok();
+  int32_t* block_pos = pin_draft_pos();
   block_ids[0] = last_token;
   for (int32_t i = 1; i < B; ++i) block_ids[i] = dflash2_.mask_token_id;
   for (int32_t i = 0; i < B; ++i) block_pos[i] = start_pos + i;
@@ -325,30 +343,59 @@ LoomStatus MuseGlimmerModel::decode_verify_dflash2(MuseSeqState& seq,
         return LOOM_ERR_CUDA;
       }
 
-      const LoomGqaAttnDesc df_attn{
-          .q_bf16 = scratch_.dflash2_q.ptr,
-          .k_cache = kv.k_cache.ptr,
-          .k_sf_cache = nullptr,
-          .v_cache = kv.v_cache.ptr,
-          .v_sf_cache = nullptr,
-          .q_positions_dev = d_pos,
-          .topk_indices_opt = nullptr,
-          .topk_width = 0,
-          .num_q_tokens = B,
-          .kv_len = graph_mode ? 0 : (start_pos + B),
-          .kv_ring_cap = kv.ring_cap,
-          .swa_window = swa_eff,
-          .is_causal = causal_flag, /* 0 (bidirectional) for Muse Glimmer 1.5 DFlash-2! */
-          .num_q_heads = Hq,
-          .num_kv_heads = Hkv,
-          .head_dim = HD,
-          .attn_scale = attn_scale,
-          .split_k = 0,
-          .split_workspace_f32 = nullptr,
-          .out_bf16 = scratch_.dflash2_attn_out.ptr,
-      };
-      if (loom::runtime::call_desc(qwen4_ops_->gqa_attn_dflash_ring_ex_bf16, stream_, df_attn) != 0) {
-        return LOOM_ERR_CUDA;
+      if (muse_ops_->gqa_attn_d128_splitk_bf16) {
+        const int32_t df_sk =
+            (B <= 16 && scratch_.attn_split_ws.ptr &&
+             16u * static_cast<size_t>(Hq) * 4u * 130u <= scratch_.attn_split_ws_elems)
+                ? 4
+                : 1;
+        const LoomMuseGqaAttnDesc df_attn{
+            .q_bf16 = scratch_.dflash2_q.ptr,
+            .k_cache_bf16 = kv.k_cache.ptr,
+            .v_cache_bf16 = kv.v_cache.ptr,
+            .q_positions_dev = d_pos,
+            .num_q_tokens = B,
+            .kv_len = graph_mode ? 0 : (start_pos + B),
+            .kv_ring_cap = kv.ring_cap,
+            .swa_window = swa_eff,
+            .is_causal = causal_flag, /* 0 (bidirectional) for Muse Glimmer 1.5 DFlash-2! */
+            .num_q_heads = Hq,
+            .num_kv_heads = Hkv,
+            .head_dim = HD,
+            .attn_scale = attn_scale,
+            .split_k = df_sk,
+            .split_workspace_f32 = (df_sk > 1) ? static_cast<float*>(scratch_.attn_split_ws.ptr) : nullptr,
+            .out_bf16 = scratch_.dflash2_attn_out.ptr,
+        };
+        if (muse_ops_->gqa_attn_d128_splitk_bf16(stream_, &df_attn) != 0) {
+          return LOOM_ERR_CUDA;
+        }
+      } else {
+        const LoomGqaAttnDesc df_attn{
+            .q_bf16 = scratch_.dflash2_q.ptr,
+            .k_cache = kv.k_cache.ptr,
+            .k_sf_cache = nullptr,
+            .v_cache = kv.v_cache.ptr,
+            .v_sf_cache = nullptr,
+            .q_positions_dev = d_pos,
+            .topk_indices_opt = nullptr,
+            .topk_width = 0,
+            .num_q_tokens = B,
+            .kv_len = graph_mode ? 0 : (start_pos + B),
+            .kv_ring_cap = kv.ring_cap,
+            .swa_window = swa_eff,
+            .is_causal = causal_flag, /* 0 (bidirectional) for Muse Glimmer 1.5 DFlash-2! */
+            .num_q_heads = Hq,
+            .num_kv_heads = Hkv,
+            .head_dim = HD,
+            .attn_scale = attn_scale,
+            .split_k = 0,
+            .split_workspace_f32 = nullptr,
+            .out_bf16 = scratch_.dflash2_attn_out.ptr,
+        };
+        if (loom::runtime::call_desc(qwen4_ops_->gqa_attn_dflash_ring_ex_bf16, stream_, df_attn) != 0) {
+          return LOOM_ERR_CUDA;
+        }
       }
 
       LoomStatus lst = run_nvfp4_linear_bf16(dl.o_proj, scratch_.dflash2_attn_out.ptr, B, scratch_.dflash2_conv_in.ptr);
@@ -506,25 +553,21 @@ LoomStatus MuseGlimmerModel::decode_verify_dflash2(MuseSeqState& seq,
     return LOOM_ERR_SEQ_CORRUPT;
   };
   return run_post_mutation_guarded(this, mutated, fail_corrupt, [&]() -> LoomStatus {
-    st = run_target_step(seq, verify_toks, start_pos, actual_T,
-                         /*emit_logits=*/true, /*capture_aux=*/true);
-    if (st != LOOM_OK) return fail_corrupt();
-
     const bool has_penalties = sampling::has_logit_penalties(sampling);
     const bool need_lp = (out_logprobs != nullptr) && sampling::want_logprobs(sampling);
     const bool fast_greedy = (sampling.temperature <= 0.0f) && !has_penalties && !need_lp;
 
+    st = run_target_step(seq, verify_toks, start_pos, actual_T,
+                         /*emit_logits=*/true, /*emit_argmax=*/fast_greedy, /*capture_aux=*/true);
+    if (st != LOOM_OK) return fail_corrupt();
+
     uint32_t acc = 1u;
     int32_t local_acc[MuseSeqState::kMaxDraftK + 1] = {};
     if (fast_greedy) {
-      int32_t argmax_host[MuseSeqState::kMaxDraftK + 1] = {};
-      if (loom_cuda_argmax_f32(stream_, static_cast<const float*>(scratch_.logits_f32.ptr),
-                               actual_T, V, static_cast<int32_t*>(scratch_.argmax_id.ptr)) != 0 ||
-          loom_cuda_memcpy_d2h(stream_, argmax_host, scratch_.argmax_id.ptr,
-                               static_cast<size_t>(actual_T) * sizeof(int32_t)) != 0 ||
-          loom_cuda_stream_sync(stream_) != 0) {
-        return fail_corrupt();
-      }
+      if (loom_cuda_stream_sync(stream_) != 0) return fail_corrupt();
+      const int32_t* argmax_host = unified_memory_
+          ? static_cast<const int32_t*>(scratch_.argmax_id.ptr)
+          : pin_argmax();
       acc = 0u;
       for (int32_t i = 0; i < actual_k; ++i) {
         const int32_t t_tok = argmax_host[i];
@@ -549,7 +592,7 @@ LoomStatus MuseGlimmerModel::decode_verify_dflash2(MuseSeqState& seq,
     }
 
     /* 4. Commit accepted `acc` target context rows into DFlash-2 KV cache & advance sequence state. */
-    st = dflash2_commit_context_kv(seq, start_pos, static_cast<int32_t>(acc));
+    st = dflash2_commit_context_kv(seq, start_pos, static_cast<int32_t>(acc), /*use_pinned_pos=*/true);
     if (st != LOOM_OK) return fail_corrupt();
 
     for (uint32_t i = 0; i < acc; ++i) {

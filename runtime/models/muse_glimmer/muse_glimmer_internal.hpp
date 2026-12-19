@@ -162,6 +162,7 @@ struct MuseCachedGraph {
   GraphExec graph;
   int32_t T = 0;
   bool emit_logits = false;
+  bool emit_argmax = false;
   bool capture_aux = false;
   uint64_t kv_sig = 0;
   const void* h_ptr = nullptr;
@@ -237,10 +238,16 @@ struct MuseScratch {
   DevBuf sub_out;      /* BF16 [max_t, D] */
   DevBuf mlp_gu;       /* BF16 [max_t, 2 * I] */
   DevBuf mlp_mid;      /* BF16 [max_t, I] */
-  DevBuf nvfp4_act_q;  /* U8  [max_t, max(D, I) / 2] (for SM120 CUTLASS W4A4 MLP) */
-  DevBuf nvfp4_act_sf; /* U8  swizzled FP8 scales for CUTLASS W4A4 MLP */
-  DevBuf logits_f32;   /* F32 [max_verify_t, V] */
-  DevBuf argmax_id;    /* I32 [max_verify_t] */
+  DevBuf nvfp4_act_q;      /* U8  [max_t, max(D, I) / 2] (for SM120 CUTLASS W4A4 prefill) */
+  DevBuf nvfp4_act_sf;     /* U8  swizzled FP8 scales for CUTLASS W4A4 prefill */
+  DevBuf nvfp4_act_q_lin;  /* U8  [16, max(D, I) / 2] (for SM120 linear-scale W4A4 decode/verify) */
+  DevBuf nvfp4_act_sf_lin; /* U8  [16, max(D, I) / 16] (for SM120 linear-scale W4A4 decode/verify) */
+  DevBuf attn_split_ws;    /* F32 [16 * max_hq * 8 * 130] for Split-K GQA attention */
+  DevBuf gemm_split_ws;    /* F32 [gemm_split_ws_elems] for Split-K NVFP4 linear */
+  size_t attn_split_ws_elems = 0;
+  size_t gemm_split_ws_elems = 0;
+  DevBuf logits_f32;       /* F32 [max_verify_t, V] */
+  DevBuf argmax_id;        /* I32 [max_verify_t] */
 
   /* DFlash-2 scratch buffers */
   DevBuf dflash2_aux_h;      /* BF16 [max_t, num_target * D] */
@@ -308,7 +315,14 @@ class MuseGlimmerModel final : public ILoomModel {
   LoomStatus ensure_dflash2_kv_capacity(MuseSeqState& seq, int32_t needed_len);
 
   /* Forward & linear helpers */
+  int32_t choose_w4a16_sk(int32_t n, int32_t k) const;
   LoomStatus run_nvfp4_linear_bf16(const MuseNvfp4Mat& w, const void* a_bf16, int32_t m, void* out_bf16);
+  LoomStatus run_nvfp4_slice_bf16(const MuseNvfp4Mat& w,
+                                  int32_t row_off,
+                                  int32_t num_rows,
+                                  const void* a_bf16,
+                                  int32_t m,
+                                  void* out_bf16);
   LoomStatus run_nvfp4_linear_f32out(const MuseNvfp4Mat& w, const void* a_bf16, int32_t m, float* out_f32);
   LoomStatus run_target_layers(MuseSeqState& seq, int32_t T, bool capture_aux, bool graph_mode);
   LoomStatus run_target_step(MuseSeqState& seq,
@@ -316,6 +330,7 @@ class MuseGlimmerModel final : public ILoomModel {
                              int32_t start_pos,
                              int32_t T,
                              bool emit_logits,
+                             bool emit_argmax,
                              bool capture_aux);
   LoomStatus forward_tokens_commit(MuseSeqState& seq,
                                    const int32_t* host_token_ids,
@@ -328,7 +343,10 @@ class MuseGlimmerModel final : public ILoomModel {
 
   /* DFlash-2 helpers */
   LoomStatus copy_dflash2_aux_if_target(uint32_t layer_idx, const void* src_bf16, int32_t T);
-  LoomStatus dflash2_commit_context_kv(MuseSeqState& seq, int32_t start_pos, int32_t count);
+  LoomStatus dflash2_commit_context_kv(MuseSeqState& seq,
+                                       int32_t start_pos,
+                                       int32_t count,
+                                       bool use_pinned_pos = false);
   LoomStatus decode_verify_dflash2(MuseSeqState& seq,
                                    int32_t last_token,
                                    uint32_t draft_k,
@@ -337,6 +355,14 @@ class MuseGlimmerModel final : public ILoomModel {
                                    int32_t* out_accepted_tokens,
                                    LoomTokenLogprob* out_logprobs);
 
+  static constexpr int32_t kPinMetaCap = 64;
+  int32_t* pin_draft_tok() { return h_meta_pin_.as<int32_t>() + 0 * kPinMetaCap; }
+  int32_t* pin_draft_pos() { return h_meta_pin_.as<int32_t>() + 1 * kPinMetaCap; }
+  int32_t* pin_tgt_tok() { return h_meta_pin_.as<int32_t>() + 2 * kPinMetaCap; }
+  int32_t* pin_tgt_pos() { return h_meta_pin_.as<int32_t>() + 3 * kPinMetaCap; }
+  int32_t* pin_commit_pos() { return h_meta_pin_.as<int32_t>() + 4 * kPinMetaCap; }
+  int32_t* pin_argmax() { return h_meta_pin_.as<int32_t>() + 5 * kPinMetaCap; }
+
   MuseGlimmerConfig cfg_{};
   uint32_t active_num_layers_ = 0;
   uint32_t max_context_len_ = 65536;
@@ -344,6 +370,7 @@ class MuseGlimmerModel final : public ILoomModel {
   bool unified_memory_ = false;
   bool cuda_graph_enabled_ = false;
   bool use_w4a4_mlp_ = false;
+  bool use_sm120_w4a4_decode_ = false;
   int32_t device_id_ = 0;
   void* stream_ = nullptr;
   const LoomExtQwen4Ops* qwen4_ops_ = nullptr;
@@ -363,6 +390,7 @@ class MuseGlimmerModel final : public ILoomModel {
   MuseScratch scratch_;
   PinnedHostBuf h_logits_pin_;
   PinnedHostBuf h_dflash2_sel_pin_;
+  PinnedHostBuf h_meta_pin_;
   std::vector<int32_t> host_positions_;
   sampling::SamplerWorkspace sampler_ws_;
 

@@ -292,7 +292,7 @@ LoomStatus MuseGlimmerModel::upload_nvfp4_concat(const blocks::SafetensorsLoader
       if (c != cols || !same_f32(s2, common_s2)) {
         return LOOM_OK; /* Caller checks *out_fused == false and loads separate matrices */
       }
-      if (allow_w4a4 && use_w4a4_mlp_) {
+      if (allow_w4a4 && (use_w4a4_mlp_ || use_sm120_w4a4_decode_)) {
         const bool cur_in = has_in && (in_sc > 0.0f);
         if (cur_in != any_in || (cur_in && !same_f32(in_sc, common_in))) {
           return LOOM_OK;
@@ -391,6 +391,9 @@ LoomStatus MuseGlimmerModel::load(const LoomEngineConfig& cfg) {
   use_w4a4_mlp_ = (!unified_memory_ && hy4_ops_ != nullptr &&
                    ((bcaps.cap_flags & LOOM_CAP_CUTLASS_NVFP4) != 0ULL) &&
                    effective_vram >= kMinW4A4VramBytes);
+  use_sm120_w4a4_decode_ = (!unified_memory_ &&
+                            muse_ops_->nvfp4_w4a4_linear_sk_bf16 != nullptr &&
+                            ((bcaps.cap_flags & LOOM_CAP_SM120_MXFP4_TC) != 0ULL));
 
   const std::string model_dir(cfg.hf_model_dir);
   LoomStatus st = parse_config(model_dir);
@@ -466,13 +469,13 @@ LoomStatus MuseGlimmerModel::load(const LoomEngineConfig& cfg) {
     if (st != LOOM_OK) return st;
     if (lg.gate_up_fused) {
       ++fused_mlp_cnt;
-      if (lg.gate_up_proj.use_w4a4) ++w4a4_mlp_cnt;
+      if (lg.gate_up_proj.use_w4a4 || (use_sm120_w4a4_decode_ && lg.gate_up_proj.input_scale > 0.0f)) ++w4a4_mlp_cnt;
     } else {
       if ((st = upload_nvfp4_mat(loader_, mlp + ".gate_proj", true, lg.mlp_gate_proj)) != LOOM_OK ||
           (st = upload_nvfp4_mat(loader_, mlp + ".up_proj", true, lg.mlp_up_proj)) != LOOM_OK) {
         return st;
       }
-      if (lg.mlp_gate_proj.use_w4a4) ++w4a4_mlp_cnt;
+      if (lg.mlp_gate_proj.use_w4a4 || (use_sm120_w4a4_decode_ && lg.mlp_gate_proj.input_scale > 0.0f)) ++w4a4_mlp_cnt;
     }
     if ((st = upload_nvfp4_mat(loader_, mlp + ".down_proj", true, lg.mlp_down_proj)) != LOOM_OK) return st;
   }
@@ -490,10 +493,11 @@ LoomStatus MuseGlimmerModel::load(const LoomEngineConfig& cfg) {
   if (st != LOOM_OK) return st;
 
   const size_t max_verify = dflash2_.enabled ? static_cast<size_t>(dflash2_.block_size) : 1u;
-  if (!h_logits_pin_.ensure(max_verify * static_cast<size_t>(cfg_.vocab_size) * sizeof(float))) {
+  if (!h_logits_pin_.ensure(max_verify * static_cast<size_t>(cfg_.vocab_size) * sizeof(float)) ||
+      !h_meta_pin_.ensure(4096u)) {
     return LOOM_ERR_OOM_HOST;
   }
-  host_pinned_bytes_ += h_logits_pin_.cap;
+  host_pinned_bytes_ += h_logits_pin_.cap + h_meta_pin_.cap;
 
   loaded_ = true;
   const double load_ms = static_cast<double>(pal::monotonic_ns() - t0) * 1e-6;
@@ -708,11 +712,30 @@ LoomStatus MuseGlimmerModel::ensure_scratch(int32_t need_t) {
     return LOOM_ERR_OOM_VRAM;
   }
 
+  const size_t max_hq = std::max<size_t>(
+      cfg_.num_attention_heads, dflash2_.enabled ? static_cast<size_t>(dflash2_.num_attention_heads) : 0u);
+  const size_t attn_ws_elems = 16u * max_hq * 8u * 130u;
+  const size_t max_sk_n = std::max<size_t>(std::max<size_t>(D, QKVG_DIM), size_t(10240));
+  const size_t max_gu_n = std::max<size_t>(2u * I, dflash2_.enabled ? 2u * static_cast<size_t>(dflash2_.intermediate_size) : 0u);
+  const size_t gemm_ws_elems = std::max<size_t>(8u * 16u * max_sk_n, 2u * 16u * max_gu_n);
+  if (!alloc_buf(scratch_.attn_split_ws, attn_ws_elems * sizeof(float)) ||
+      !alloc_buf(scratch_.gemm_split_ws, gemm_ws_elems * sizeof(float))) {
+    return LOOM_ERR_OOM_VRAM;
+  }
+  scratch_.attn_split_ws_elems = attn_ws_elems;
+  scratch_.gemm_split_ws_elems = gemm_ws_elems;
+
+  const int32_t max_k = static_cast<int32_t>(std::max(D, I));
   if (use_w4a4_mlp_) {
-    const int32_t max_k = static_cast<int32_t>(std::max(D, I));
     const size_t sf_bytes = loom_cuda_nvfp4_sf_bytes(cap_t, max_k);
     if (!alloc_buf(scratch_.nvfp4_act_q, static_cast<size_t>(cap_t) * static_cast<size_t>(max_k / 2)) ||
         !alloc_buf(scratch_.nvfp4_act_sf, sf_bytes)) {
+      return LOOM_ERR_OOM_VRAM;
+    }
+  }
+  if (use_sm120_w4a4_decode_) {
+    if (!alloc_buf(scratch_.nvfp4_act_q_lin, 16u * static_cast<size_t>(max_k / 2)) ||
+        !alloc_buf(scratch_.nvfp4_act_sf_lin, 16u * static_cast<size_t>(max_k / 16))) {
       return LOOM_ERR_OOM_VRAM;
     }
   }
