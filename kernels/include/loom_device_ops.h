@@ -16,6 +16,7 @@ extern "C" {
  *   - loom_ext_hy4.h   (loom_dev_get_ext_hy4)
  *   - loom_ext_dsv41.h (loom_dev_get_ext_dsv41)
  *   - loom_ext_qwen4.h (loom_dev_get_ext_qwen4)
+ *   - loom_ext_muse.h  (loom_dev_get_ext_muse)
  * ============================================================================ */
 
 /* Two-tier L1 (VRAM) + L2 (host pinned UVA / UMA) paged KV pool view. */

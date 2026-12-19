@@ -86,6 +86,7 @@ if(LOOM_ENABLE_CUDA AND CMAKE_CUDA_COMPILER)
     csrc/dsv41/dsv41_quant_gemm.cu
     csrc/dsv41/dsv41_mhc_engram_gate.cu
     csrc/dsv41/dsv41_csa2_attn.cu
+    csrc/muse/muse_ops.cu
   )
   find_package(CUDAToolkit REQUIRED)
   target_link_libraries(loom_device_ops PRIVATE CUDA::cuda_driver CUDA::cublas CUDA::cublasLt)
@@ -113,6 +114,7 @@ elseif(APPLE AND LOOM_ENABLE_METAL)
     "${CMAKE_CURRENT_SOURCE_DIR}/csrc/metal/shaders/03_gdn_attn_dflash.metal"
     "${CMAKE_CURRENT_SOURCE_DIR}/csrc/metal/shaders/04_gemm_router_argmax.metal"
     "${CMAKE_CURRENT_SOURCE_DIR}/csrc/metal/shaders/05_fp8_nvfp4_moe.metal"
+    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/metal/shaders/06_muse_ops.metal"
   )
   set(LOOM_METAL_EMBED_HDR "${CMAKE_CURRENT_BINARY_DIR}/generated/metal_shaders_embed.hpp")
   file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
@@ -123,7 +125,7 @@ elseif(APPLE AND LOOM_ENABLE_METAL)
       "-DSHADER_FILES=${LOOM_METAL_SHADERS}"
       -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_metal_shaders.cmake"
     DEPENDS ${LOOM_METAL_SHADERS} "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_metal_shaders.cmake"
-    COMMENT "[loom/kernels] Embedding 5 standalone .metal shaders -> metal_shaders_embed.hpp"
+    COMMENT "[loom/kernels] Embedding 6 standalone .metal shaders -> metal_shaders_embed.hpp"
     VERBATIM
   )
   add_library(loom_device_ops SHARED

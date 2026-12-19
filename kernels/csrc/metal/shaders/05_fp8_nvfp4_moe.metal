@@ -746,27 +746,31 @@ kernel void fp8_g32_mpp_h_8x16x128_f32out_k(
     fp8_g32_mpp_h_8x16x128_impl<true>(A, Bw, Bsf, nullptr, D, Bs, p, tgid, tid);
 }
 
-/* Vectorized Direct-A Half-Bs Metal 4 Neural Accelerator NVFP4 Linear for M=3..8 (TN=16, TK=128, 2 SGs):
- * 64 threads load 16 rows x 4 groups of 32 E2M1 nibbles (128-bit uint4 + SWAR decode_e2m1_16_h4 -> exact half!). */
-kernel void nvfp4_mpp_h_8x16x128_f32out_k(
-    device bfloat* A [[buffer(0)]], device const uchar* Bw [[buffer(1)]],
-    device const uchar* Bsf [[buffer(2)]], device float* D [[buffer(3)]],
-    constant Nvfp4LinearParams& p [[buffer(4)]], uint tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
+/* Vectorized Direct-A Half-Bs Metal 4 Neural Accelerator NVFP4 Linear (0-ULP exact half Bs!):
+ * Uses exact 2^-8 * E2M1 * E4M3 half dequantization (decode_fp8_h_x64 * decode_e2m1_16_h4)
+ * with scale2 * 256.0f folded once at epilogue. Requires TN * (TK / 32) == kSGs * 32. */
+template <int TM, int TN, int TK, int kSGs, bool F32_OUT>
+static inline void nvfp4_mpp_h_tile_impl(
+    device bfloat* A, device const uchar* Bw, device const uchar* Bsf,
+    device bfloat* D_bf16, device float* D_f32, threadgroup half* Bs,
+    constant Nvfp4LinearParams& p, uint2 tgid, uint tid)
 {
-    constexpr int TN = 16, TK = 128;
-    threadgroup half Bs[TN * TK];
-    int n0 = int(tgid) * TN;
+    int m0 = int(tgid.y) * TM;
+    int n0 = int(tgid.x) * TN;
+    if (m0 >= p.M || n0 >= p.N) return;
     auto tA = tensor<device bfloat, dextents<int, 2>, tensor_inline>(A, dextents<int, 2>(p.K, p.M));
     auto tBs = tensor<threadgroup half, extents<int, TK, TN>, tensor_inline>(Bs, extents<int, TK, TN>());
-    constexpr auto desc = matmul2d_descriptor(8, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<desc, execution_simdgroups<2>> op;
-    auto sA0 = tA.slice(0, 0);
+    constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<kSGs>> op;
+    auto sA0 = tA.slice(0, m0);
     auto cT = op.template get_destination_cooperative_tensor<decltype(sA0), decltype(tBs), float>();
     #pragma clang loop unroll(full)
     for (ushort i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
 
-    int r = int(tid >> 2), g = int(tid & 3u), gn = n0 + r;
+    constexpr int kGroupsPerRow = TK >> 5;
+    int r = int(tid) / kGroupsPerRow;
+    int g = int(tid) - r * kGroupsPerRow;
+    int gn = n0 + r;
     threadgroup half4* dst = (threadgroup half4*)(Bs + r * TK) + g * 8;
     device const uint4* brow = (gn < p.N) ? (device const uint4*)(Bw + ulong(gn) * ulong(p.K >> 1)) : nullptr;
     device const ushort* srow = (gn < p.N) ? (device const ushort*)(Bsf + ulong(gn) * ulong(p.K >> 4)) : nullptr;
@@ -794,7 +798,7 @@ kernel void nvfp4_mpp_h_8x16x128_f32out_k(
             for (int j = 0; j < 8; ++j) dst[j] = half4(0.0h);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto sA = tA.slice(k0, 0);
+        auto sA = tA.slice(k0, m0);
         op.run(sA, tBs, cT);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -803,10 +807,87 @@ kernel void nvfp4_mpp_h_8x16x128_f32out_k(
     for (ushort i = 0; i < cT.get_capacity(); ++i) {
         if (cT.is_valid_element(i)) {
             auto idx = cT.get_multidimensional_index(i);
-            int gm = idx[1], gn_o = n0 + idx[0];
-            if (gm < p.M && gn_o < p.N) D[ulong(gm) * ulong(p.N) + ulong(gn_o)] = cT[i] * s2_x256;
+            int gm = m0 + idx[1], gn_o = n0 + idx[0];
+            if (gm < p.M && gn_o < p.N) {
+                float v = cT[i] * s2_x256;
+                ulong oidx = ulong(gm) * ulong(p.N) + ulong(gn_o);
+                if (F32_OUT) D_f32[oidx] = v;
+                else D_bf16[oidx] = bfloat(v);
+            }
         }
     }
+}
+
+kernel void nvfp4_mpp_h_8x16x128_bf16_k(
+    device bfloat* A [[buffer(0)]], device const uchar* Bw [[buffer(1)]],
+    device const uchar* Bsf [[buffer(2)]], device bfloat* D [[buffer(3)]],
+    constant Nvfp4LinearParams& p [[buffer(4)]], uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half Bs[16 * 128];
+    nvfp4_mpp_h_tile_impl<8, 16, 128, 2, false>(A, Bw, Bsf, D, nullptr, Bs, p, uint2(tgid, 0u), tid);
+}
+
+kernel void nvfp4_mpp_h_8x16x128_f32out_k(
+    device bfloat* A [[buffer(0)]], device const uchar* Bw [[buffer(1)]],
+    device const uchar* Bsf [[buffer(2)]], device float* D [[buffer(3)]],
+    constant Nvfp4LinearParams& p [[buffer(4)]], uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half Bs[16 * 128];
+    nvfp4_mpp_h_tile_impl<8, 16, 128, 2, true>(A, Bw, Bsf, nullptr, D, Bs, p, uint2(tgid, 0u), tid);
+}
+
+kernel void nvfp4_mpp_h_16x16x128_bf16_k(
+    device bfloat* A [[buffer(0)]], device const uchar* Bw [[buffer(1)]],
+    device const uchar* Bsf [[buffer(2)]], device bfloat* D [[buffer(3)]],
+    constant Nvfp4LinearParams& p [[buffer(4)]], uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half Bs[16 * 128];
+    nvfp4_mpp_h_tile_impl<16, 16, 128, 2, false>(A, Bw, Bsf, D, nullptr, Bs, p, tgid, tid);
+}
+
+kernel void nvfp4_mpp_h_16x16x128_f32out_k(
+    device bfloat* A [[buffer(0)]], device const uchar* Bw [[buffer(1)]],
+    device const uchar* Bsf [[buffer(2)]], device float* D [[buffer(3)]],
+    constant Nvfp4LinearParams& p [[buffer(4)]], uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half Bs[16 * 128];
+    nvfp4_mpp_h_tile_impl<16, 16, 128, 2, true>(A, Bw, Bsf, nullptr, D, Bs, p, tgid, tid);
+}
+
+kernel void nvfp4_mpp_h_16x32x128_bf16_k(
+    device bfloat* A [[buffer(0)]], device const uchar* Bw [[buffer(1)]],
+    device const uchar* Bsf [[buffer(2)]], device bfloat* D [[buffer(3)]],
+    constant Nvfp4LinearParams& p [[buffer(4)]], uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half Bs[32 * 128];
+    nvfp4_mpp_h_tile_impl<16, 32, 128, 4, false>(A, Bw, Bsf, D, nullptr, Bs, p, tgid, tid);
+}
+
+kernel void nvfp4_mpp_h_16x32x128_f32out_k(
+    device bfloat* A [[buffer(0)]], device const uchar* Bw [[buffer(1)]],
+    device const uchar* Bsf [[buffer(2)]], device float* D [[buffer(3)]],
+    constant Nvfp4LinearParams& p [[buffer(4)]], uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half Bs[32 * 128];
+    nvfp4_mpp_h_tile_impl<16, 32, 128, 4, true>(A, Bw, Bsf, nullptr, D, Bs, p, tgid, tid);
+}
+
+kernel void nvfp4_mpp_h_32x64x64_bf16_k(
+    device bfloat* A [[buffer(0)]], device const uchar* Bw [[buffer(1)]],
+    device const uchar* Bsf [[buffer(2)]], device bfloat* D [[buffer(3)]],
+    constant Nvfp4LinearParams& p [[buffer(4)]], uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half Bs[64 * 64];
+    nvfp4_mpp_h_tile_impl<32, 64, 64, 4, false>(A, Bw, Bsf, D, nullptr, Bs, p, tgid, tid);
+}
+
+kernel void nvfp4_mpp_h_32x64x64_f32out_k(
+    device bfloat* A [[buffer(0)]], device const uchar* Bw [[buffer(1)]],
+    device const uchar* Bsf [[buffer(2)]], device float* D [[buffer(3)]],
+    constant Nvfp4LinearParams& p [[buffer(4)]], uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half Bs[64 * 64];
+    nvfp4_mpp_h_tile_impl<32, 64, 64, 4, true>(A, Bw, Bsf, nullptr, D, Bs, p, tgid, tid);
 }
 #endif
 

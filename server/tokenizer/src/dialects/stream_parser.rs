@@ -10,7 +10,9 @@ use crate::dialects::{
     ReasoningEffort, ToolCall, ToolDefinition, ALL_THINK_CLOSE_TAGS, ARG_KEY_BEGIN_TOKEN,
     ARG_KEY_END_TOKEN, ARG_VALUE_BEGIN_TOKEN, ARG_VALUE_END_TOKEN, DSV41_DSML_CALLS_BEGIN,
     DSV41_DSML_CALLS_END, DSV41_DSML_INVOKE_BEGIN, DSV41_DSML_INVOKE_END, DSV41_DSML_PARAM_BEGIN,
-    DSV41_DSML_PARAM_END, DSV41_THINK_BEGIN_TOKEN, QWEN_TOOL_CALL_BEGIN_TOKEN,
+    DSV41_DSML_PARAM_END, DSV41_THINK_BEGIN_TOKEN, MUSE_ATEM_CALLS_BEGIN, MUSE_ATEM_CALLS_END,
+    MUSE_ATEM_INVOKE_BEGIN, MUSE_ATEM_INVOKE_END, MUSE_ATEM_PARAM_BEGIN, MUSE_ATEM_PARAM_END,
+    MUSE_EOM_TOKEN, MUSE_MESSAGE_TOKEN, MUSE_START_TOKEN, QWEN_TOOL_CALL_BEGIN_TOKEN,
     QWEN_TOOL_CALL_END_TOKEN, THINK_BEGIN_TOKEN, TOOL_CALLS_BEGIN_TOKEN, TOOL_CALLS_END_TOKEN,
     TOOL_CALL_BEGIN_TOKEN, TOOL_CALL_END_TOKEN,
 };
@@ -53,6 +55,8 @@ enum ParsePhase {
     Hy4ToolCalls,
     QwenToolCall,
     DsmlToolCalls,
+    MuseHeader,
+    MuseAtemToolCalls,
 }
 
 /// Streaming parser that splits model text chunks into reasoning, content, and tool calls,
@@ -65,27 +69,34 @@ pub struct ChatStreamParser<'a> {
     saw_tool_calls: bool,
     suppress_ws_after_tool: bool,
     stripped_leading_think_open: bool,
+    checked_leading_muse_header: bool,
+    muse_header_fallback_phase: ParsePhase,
     hy4_in_group: bool,
     dsml_in_group: bool,
+    atem_in_group: bool,
 }
 
 impl<'a> ChatStreamParser<'a> {
     /// Create a new streaming parser configured for `reasoning_effort` and active `tools`.
     pub fn new(reasoning_effort: ReasoningEffort, tools: &'a [ToolDefinition]) -> Self {
+        let initial_phase = if reasoning_effort == ReasoningEffort::NoThink {
+            ParsePhase::Content
+        } else {
+            ParsePhase::Reasoning
+        };
         Self {
-            phase: if reasoning_effort == ReasoningEffort::NoThink {
-                ParsePhase::Content
-            } else {
-                ParsePhase::Reasoning
-            },
+            phase: initial_phase,
             buf: String::new(),
             tools,
             tool_index: 0,
             saw_tool_calls: false,
             suppress_ws_after_tool: false,
             stripped_leading_think_open: false,
+            checked_leading_muse_header: false,
+            muse_header_fallback_phase: initial_phase,
             hy4_in_group: false,
             dsml_in_group: false,
+            atem_in_group: false,
         }
     }
 
@@ -190,6 +201,22 @@ impl<'a> ChatStreamParser<'a> {
         loop {
             match self.phase {
                 ParsePhase::Reasoning => {
+                    if !self.checked_leading_muse_header {
+                        if let Some(action) = classify_leading_muse_prefix(&self.buf, eof) {
+                            match action {
+                                LeadingMuseAction::Wait => break,
+                                LeadingMuseAction::EnterHeader => {
+                                    self.checked_leading_muse_header = true;
+                                    self.muse_header_fallback_phase = ParsePhase::Reasoning;
+                                    self.phase = ParsePhase::MuseHeader;
+                                    continue;
+                                }
+                                LeadingMuseAction::NotMuse => {
+                                    self.checked_leading_muse_header = true;
+                                }
+                            }
+                        }
+                    }
                     if !self.stripped_leading_think_open {
                         let trimmed_start = self.buf.trim_start();
                         let ws_len = self.buf.len() - trimmed_start.len();
@@ -214,6 +241,7 @@ impl<'a> ChatStreamParser<'a> {
                         self.stripped_leading_think_open = true;
                     }
 
+                    let muse_delim_tags = [MUSE_EOM_TOKEN, MUSE_START_TOKEN];
                     let tool_tags = [
                         TOOL_CALLS_BEGIN_TOKEN,
                         TOOL_CALL_BEGIN_TOKEN,
@@ -221,39 +249,50 @@ impl<'a> ChatStreamParser<'a> {
                         DSV41_DSML_CALLS_DELIM,
                         DSV41_DSML_CALLS_BEGIN,
                         DSV41_DSML_INVOKE_BEGIN,
+                        MUSE_ATEM_CALLS_BEGIN,
+                        MUSE_ATEM_INVOKE_BEGIN,
                     ];
                     let close_hit = find_earliest_tag(&self.buf, ALL_THINK_CLOSE_TAGS);
+                    let muse_hit = find_earliest_tag(&self.buf, &muse_delim_tags);
                     let tool_hit = if self.tools.is_empty() {
                         None
                     } else {
                         find_earliest_tag(&self.buf, &tool_tags)
                     };
-                    match (close_hit, tool_hit) {
-                        (Some((cpos, _)), Some((tpos, _))) if tpos < cpos => {
-                            if tpos > 0 {
-                                out.push(ChatDelta::Reasoning(self.buf[..tpos].to_string()));
-                            }
-                            self.buf.drain(..tpos);
-                            self.phase = ParsePhase::Content;
-                            continue;
+                    let mut best: Option<(usize, usize, u8)> = None;
+                    if let Some((p, l)) = close_hit {
+                        best = Some((p, l, 0));
+                    }
+                    if let Some((p, l)) = muse_hit {
+                        if best.is_none_or(|(bp, _, _)| p < bp) {
+                            best = Some((p, l, 1));
                         }
-                        (Some((cpos, clen)), _) => {
-                            if cpos > 0 {
-                                out.push(ChatDelta::Reasoning(self.buf[..cpos].to_string()));
-                            }
-                            self.buf.drain(..cpos + clen);
-                            self.phase = ParsePhase::Content;
-                            continue;
+                    }
+                    if let Some((p, l)) = tool_hit {
+                        if best.is_none_or(|(bp, _, _)| p < bp) {
+                            best = Some((p, l, 2));
                         }
-                        (None, Some((tpos, _))) => {
-                            if tpos > 0 {
-                                out.push(ChatDelta::Reasoning(self.buf[..tpos].to_string()));
-                            }
-                            self.buf.drain(..tpos);
-                            self.phase = ParsePhase::Content;
-                            continue;
+                    }
+                    if let Some((pos, len, kind)) = best {
+                        if pos > 0 {
+                            out.push(ChatDelta::Reasoning(self.buf[..pos].to_string()));
                         }
-                        (None, None) => {}
+                        match kind {
+                            0 => {
+                                self.buf.drain(..pos + len);
+                                self.phase = ParsePhase::Content;
+                            }
+                            1 => {
+                                self.buf.drain(..pos + len);
+                                self.muse_header_fallback_phase = ParsePhase::Content;
+                                self.phase = ParsePhase::MuseHeader;
+                            }
+                            _ => {
+                                self.buf.drain(..pos);
+                                self.phase = ParsePhase::Content;
+                            }
+                        }
+                        continue;
                     }
 
                     if eof {
@@ -263,12 +302,11 @@ impl<'a> ChatStreamParser<'a> {
                         break;
                     }
 
-                    let hold = if self.tools.is_empty() {
-                        longest_partial_tag_suffix(&self.buf, ALL_THINK_CLOSE_TAGS)
-                    } else {
-                        longest_partial_tag_suffix(&self.buf, ALL_THINK_CLOSE_TAGS)
-                            .max(longest_partial_tag_suffix(&self.buf, &tool_tags))
-                    };
+                    let mut hold = longest_partial_tag_suffix(&self.buf, ALL_THINK_CLOSE_TAGS)
+                        .max(longest_partial_tag_suffix(&self.buf, &muse_delim_tags));
+                    if !self.tools.is_empty() {
+                        hold = hold.max(longest_partial_tag_suffix(&self.buf, &tool_tags));
+                    }
                     let safe = self.buf.len().saturating_sub(hold);
                     if safe > 0 && self.buf.is_char_boundary(safe) {
                         let emit = self.buf[..safe].to_string();
@@ -278,11 +316,28 @@ impl<'a> ChatStreamParser<'a> {
                     break;
                 }
                 ParsePhase::Content => {
+                    if !self.checked_leading_muse_header {
+                        if let Some(action) = classify_leading_muse_prefix(&self.buf, eof) {
+                            match action {
+                                LeadingMuseAction::Wait => break,
+                                LeadingMuseAction::EnterHeader => {
+                                    self.checked_leading_muse_header = true;
+                                    self.muse_header_fallback_phase = ParsePhase::Content;
+                                    self.phase = ParsePhase::MuseHeader;
+                                    continue;
+                                }
+                                LeadingMuseAction::NotMuse => {
+                                    self.checked_leading_muse_header = true;
+                                }
+                            }
+                        }
+                    }
                     let think_open_tags = [
                         THINK_BEGIN_TOKEN,
                         DSV41_THINK_BEGIN_TOKEN,
                         THOUGHT_BEGIN_TOKEN,
                     ];
+                    let muse_delim_tags = [MUSE_EOM_TOKEN, MUSE_START_TOKEN];
                     let hy4_tool_tags = [TOOL_CALLS_BEGIN_TOKEN, TOOL_CALL_BEGIN_TOKEN];
                     let qwen_tool_tags = [QWEN_TOOL_CALL_BEGIN_TOKEN];
                     let dsml_tool_tags = [
@@ -290,6 +345,7 @@ impl<'a> ChatStreamParser<'a> {
                         DSV41_DSML_CALLS_BEGIN,
                         DSV41_DSML_INVOKE_BEGIN,
                     ];
+                    let atem_tool_tags = [MUSE_ATEM_CALLS_BEGIN, MUSE_ATEM_INVOKE_BEGIN];
 
                     let mut best: Option<(usize, usize, u8)> = None;
                     if let Some((p, l)) = find_earliest_tag(&self.buf, &think_open_tags) {
@@ -298,6 +354,11 @@ impl<'a> ChatStreamParser<'a> {
                     if let Some((p, l)) = find_earliest_tag(&self.buf, ALL_THINK_CLOSE_TAGS) {
                         if best.is_none_or(|(bp, _, _)| p < bp) {
                             best = Some((p, l, 1));
+                        }
+                    }
+                    if let Some((p, l)) = find_earliest_tag(&self.buf, &muse_delim_tags) {
+                        if best.is_none_or(|(bp, _, _)| p < bp) {
+                            best = Some((p, l, 5));
                         }
                     }
                     if !self.tools.is_empty() {
@@ -316,13 +377,20 @@ impl<'a> ChatStreamParser<'a> {
                                 best = Some((p, l, 4));
                             }
                         }
+                        if let Some((p, l)) = find_earliest_tag(&self.buf, &atem_tool_tags) {
+                            if best.is_none_or(|(bp, _, _)| p < bp) {
+                                best = Some((p, l, 6));
+                            }
+                        }
                     }
 
                     if let Some((pos, tag_len, kind)) = best {
                         if pos > 0 {
                             let prefix = self.buf[..pos].to_string();
                             let entering_tool_after_tool =
-                                kind >= 2 && self.saw_tool_calls && prefix.trim().is_empty();
+                                (kind == 2 || kind == 3 || kind == 4 || kind == 6)
+                                    && self.saw_tool_calls
+                                    && prefix.trim().is_empty();
                             if !entering_tool_after_tool {
                                 self.emit_content(prefix, &mut out);
                             }
@@ -350,7 +418,7 @@ impl<'a> ChatStreamParser<'a> {
                                 self.buf.drain(..pos + tag_len);
                                 self.phase = ParsePhase::QwenToolCall;
                             }
-                            _ => {
+                            4 => {
                                 if self.buf[pos..].starts_with(DSV41_DSML_CALLS_DELIM) {
                                     self.buf.drain(..pos + DSV41_DSML_CALLS_DELIM.len());
                                     self.dsml_in_group = true;
@@ -363,6 +431,21 @@ impl<'a> ChatStreamParser<'a> {
                                 }
                                 self.phase = ParsePhase::DsmlToolCalls;
                             }
+                            5 => {
+                                self.buf.drain(..pos + tag_len);
+                                self.muse_header_fallback_phase = ParsePhase::Content;
+                                self.phase = ParsePhase::MuseHeader;
+                            }
+                            _ => {
+                                if self.buf[pos..].starts_with(MUSE_ATEM_CALLS_BEGIN) {
+                                    self.buf.drain(..pos + MUSE_ATEM_CALLS_BEGIN.len());
+                                    self.atem_in_group = true;
+                                } else {
+                                    self.buf.drain(..pos);
+                                    self.atem_in_group = false;
+                                }
+                                self.phase = ParsePhase::MuseAtemToolCalls;
+                            }
                         }
                         continue;
                     }
@@ -373,29 +456,77 @@ impl<'a> ChatStreamParser<'a> {
                         break;
                     }
 
-                    let hold = if self.tools.is_empty() {
-                        longest_partial_tag_suffix(&self.buf, &think_open_tags)
-                            .max(longest_partial_tag_suffix(&self.buf, ALL_THINK_CLOSE_TAGS))
-                    } else {
-                        longest_partial_tag_suffix(&self.buf, &think_open_tags)
-                            .max(longest_partial_tag_suffix(&self.buf, ALL_THINK_CLOSE_TAGS))
-                            .max(longest_partial_tag_suffix(
-                                &self.buf,
-                                &[
-                                    TOOL_CALLS_BEGIN_TOKEN,
-                                    TOOL_CALL_BEGIN_TOKEN,
-                                    QWEN_TOOL_CALL_BEGIN_TOKEN,
-                                    DSV41_DSML_CALLS_DELIM,
-                                    DSV41_DSML_CALLS_BEGIN,
-                                    DSV41_DSML_INVOKE_BEGIN,
-                                ],
-                            ))
-                    };
+                    let mut hold = longest_partial_tag_suffix(&self.buf, &think_open_tags)
+                        .max(longest_partial_tag_suffix(&self.buf, ALL_THINK_CLOSE_TAGS))
+                        .max(longest_partial_tag_suffix(&self.buf, &muse_delim_tags));
+                    if !self.tools.is_empty() {
+                        hold = hold.max(longest_partial_tag_suffix(
+                            &self.buf,
+                            &[
+                                TOOL_CALLS_BEGIN_TOKEN,
+                                TOOL_CALL_BEGIN_TOKEN,
+                                QWEN_TOOL_CALL_BEGIN_TOKEN,
+                                DSV41_DSML_CALLS_DELIM,
+                                DSV41_DSML_CALLS_BEGIN,
+                                DSV41_DSML_INVOKE_BEGIN,
+                                MUSE_ATEM_CALLS_BEGIN,
+                                MUSE_ATEM_INVOKE_BEGIN,
+                            ],
+                        ));
+                    }
                     let safe = self.buf.len().saturating_sub(hold);
                     if safe > 0 && self.buf.is_char_boundary(safe) {
                         let emit = self.buf[..safe].to_string();
                         self.buf.drain(..safe);
                         self.emit_content(emit, &mut out);
+                    }
+                    break;
+                }
+                ParsePhase::MuseHeader => {
+                    if let Some(msg_pos) = self.buf.find(MUSE_MESSAGE_TOKEN) {
+                        let header = self.buf[..msg_pos].to_string();
+                        self.buf.drain(..msg_pos + MUSE_MESSAGE_TOKEN.len());
+                        self.stripped_leading_think_open = true;
+                        let recipient = parse_muse_recipient(&header);
+                        if recipient == Some("self") {
+                            self.phase = ParsePhase::Reasoning;
+                        } else {
+                            self.phase = ParsePhase::Content;
+                        }
+                        continue;
+                    }
+                    // Guard against false-positive header capture if text contains newline or grows too long.
+                    let aborted = eof || self.buf.contains('\n') || self.buf.len() > 160;
+                    if aborted {
+                        let fallback = self.muse_header_fallback_phase;
+                        self.phase = fallback;
+                        if eof && !self.buf.is_empty() {
+                            let leftover = std::mem::take(&mut self.buf);
+                            if fallback == ParsePhase::Reasoning {
+                                out.push(ChatDelta::Reasoning(leftover));
+                            } else {
+                                self.emit_content(leftover, &mut out);
+                            }
+                            break;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                ParsePhase::MuseAtemToolCalls => {
+                    if self.drain_wrapped_tool_calls(
+                        mode,
+                        (
+                            MUSE_ATEM_INVOKE_BEGIN,
+                            MUSE_ATEM_INVOKE_END,
+                            MUSE_ATEM_CALLS_END,
+                        ),
+                        parse_atem_invoke_block,
+                        self.atem_in_group,
+                        true,
+                        &mut out,
+                    ) {
+                        continue;
                     }
                     break;
                 }
@@ -723,6 +854,97 @@ fn parse_dsml_invoke_block(block: &str, tools: &[ToolDefinition]) -> Option<Tool
     })
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum LeadingMuseAction {
+    Wait,
+    EnterHeader,
+    NotMuse,
+}
+
+/// Detect whether the very beginning of an assistant stream starts with a Muse Glimmer
+/// recipient header (`" to=..."`, `"to=..."`, or `"<|start|>..."`) without risking false
+/// triggers on normal prose from other model dialects.
+fn classify_leading_muse_prefix(buf: &str, eof: bool) -> Option<LeadingMuseAction> {
+    const PREFIXES: &[&str] = &[" to=", "to=", MUSE_START_TOKEN];
+    if buf.is_empty() {
+        return Some(if eof {
+            LeadingMuseAction::NotMuse
+        } else {
+            LeadingMuseAction::Wait
+        });
+    }
+    if PREFIXES.iter().any(|p| buf.starts_with(p)) {
+        return Some(LeadingMuseAction::EnterHeader);
+    }
+    if !eof && PREFIXES.iter().any(|p| p.starts_with(buf)) {
+        return Some(LeadingMuseAction::Wait);
+    }
+    Some(LeadingMuseAction::NotMuse)
+}
+
+fn parse_muse_recipient(header: &str) -> Option<&str> {
+    let idx = header.find("to=")?;
+    let rest = header[idx + 3..].trim();
+    if rest.is_empty() {
+        None
+    } else {
+        Some(rest)
+    }
+}
+
+fn unescape_xml_attr(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_string();
+    }
+    raw.replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// Parse a Muse Glimmer `<atem:invoke name="...">` block with `<atem:parameter name="...">` children.
+/// Preserves string parameter whitespace verbatim per `chat_template.jinja`.
+fn parse_atem_invoke_block(block: &str, tools: &[ToolDefinition]) -> Option<ToolCall> {
+    let inv_pos = block.find(MUSE_ATEM_INVOKE_BEGIN)?;
+    let after_inv = &block[inv_pos + MUSE_ATEM_INVOKE_BEGIN.len()..];
+    let gt = after_inv.find('>')?;
+    let inv_attrs = &after_inv[..gt];
+    let raw_name = extract_xml_attr(inv_attrs, "name")?;
+    let name = unescape_xml_attr(raw_name.trim());
+    if name.is_empty() {
+        return None;
+    }
+
+    let mut rest = after_inv.get(gt + 1..)?;
+    let mut args = Map::new();
+    while let Some(ps) = rest.find(MUSE_ATEM_PARAM_BEGIN) {
+        let after_ps = &rest[ps + MUSE_ATEM_PARAM_BEGIN.len()..];
+        let Some(pgt) = after_ps.find('>') else {
+            break;
+        };
+        let pattrs = &after_ps[..pgt];
+        let after_pgt = after_ps.get(pgt + 1..).unwrap_or("");
+        let pe = after_pgt.find(MUSE_ATEM_PARAM_END)?;
+        let raw_val = &after_pgt[..pe];
+        rest = &after_pgt[pe + MUSE_ATEM_PARAM_END.len()..];
+
+        let Some(raw_key) = extract_xml_attr(pattrs, "name") else {
+            continue;
+        };
+        let key = unescape_xml_attr(raw_key);
+        let val = coerce_typed_arg_value(tools, &name, &key, raw_val);
+        args.insert(key, val);
+    }
+
+    Some(ToolCall {
+        id: next_tool_call_id("call_loom"),
+        name,
+        arguments: args,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -875,5 +1097,72 @@ mod tests {
             .collect();
         assert_eq!(reasoning, "abc");
         assert_eq!(content, "hi");
+    }
+
+    #[test]
+    fn muse_glimmer_multi_recipient_and_atem_tool_calls_stream_char_by_char() {
+        let params: Value = serde_json::from_str(
+            r#"{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"},"opts":{"type":"object"}}}"#,
+        )
+        .unwrap();
+        let tools = vec![
+            ToolDefinition::function("get_weather", None, params.clone()),
+            ToolDefinition::function("get_time", None, Value::Object(Map::new())),
+        ];
+        let stream = " to=self<|message|>Need weather and time.<|eom|><|start|>assistant to=commentary<|message|>Checking now...<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\"> San Francisco </atem:parameter>\n<atem:parameter name=\"days\">3</atem:parameter>\n<atem:parameter name=\"opts\">{\"unit\": \"C\"}</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|><|start|>assistant to=get_time<|message|><atem:function_calls>\n<atem:invoke name=\"get_time\">\n</atem:invoke>\n</atem:function_calls><|eom|><|start|>assistant to=user<|message|>Done!";
+
+        let mut parser = ChatStreamParser::new(ReasoningEffort::High, &tools);
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut calls = Vec::new();
+        for ch in stream.chars() {
+            for ev in parser.push(&ch.to_string()) {
+                match ev {
+                    ChatDelta::Reasoning(s) => reasoning.push_str(&s),
+                    ChatDelta::Content(s) => content.push_str(&s),
+                    ChatDelta::ToolCall { call, .. } => calls.push(call),
+                }
+            }
+        }
+        for ev in parser.finish() {
+            match ev {
+                ChatDelta::Reasoning(s) => reasoning.push_str(&s),
+                ChatDelta::Content(s) => content.push_str(&s),
+                ChatDelta::ToolCall { call, .. } => calls.push(call),
+            }
+        }
+
+        assert_eq!(reasoning, "Need weather and time.");
+        assert_eq!(content, "Checking now...Done!");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "get_weather");
+        // Muse Glimmer spec: spaces in string parameter values are NOT stripped.
+        assert_eq!(
+            calls[0].arguments.get("city"),
+            Some(&Value::String(" San Francisco ".into()))
+        );
+        assert_eq!(calls[0].arguments.get("days"), Some(&Value::from(3)));
+        assert_eq!(
+            calls[0].arguments.get("opts").and_then(|v| v.get("unit")),
+            Some(&Value::String("C".into()))
+        );
+        assert_eq!(calls[1].name, "get_time");
+        assert!(calls[1].arguments.is_empty());
+
+        // Non-Muse stream starting with " to=foo\nbar" must not get swallowed as a header.
+        let mut plain = ChatStreamParser::new(ReasoningEffort::NoThink, &[]);
+        let deltas: Vec<_> = plain
+            .push(" to=foo\nbar")
+            .into_iter()
+            .chain(plain.finish())
+            .collect();
+        let plain_text: String = deltas
+            .into_iter()
+            .filter_map(|d| match d {
+                ChatDelta::Content(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(plain_text, " to=foo\nbar");
     }
 }
