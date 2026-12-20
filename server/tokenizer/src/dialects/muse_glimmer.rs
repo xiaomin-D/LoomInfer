@@ -190,16 +190,34 @@ fn render_valid_recipients(tools: &[ToolDefinition]) -> String {
     out
 }
 
+/// Match Muse Glimmer's dot-qualified `ns.fn` tool wire name without loosening the
+/// shared `ToolDefinition::matches_name()` contract for other dialects.
+pub(crate) fn matches_muse_dot_name(tool: &ToolDefinition, target_name: &str) -> bool {
+    if let Some(ns) = &tool.namespace {
+        if !ns.name.is_empty() {
+            if let Some(rest) = target_name
+                .strip_prefix(&ns.name)
+                .and_then(|s| s.strip_prefix('.'))
+            {
+                return rest == tool.name;
+            }
+        }
+    }
+    false
+}
+
 /// Normalize a canonical tool name (`ns::fn` or bare `fn`) into Muse Glimmer's dot-qualified
 /// wire/prompt representation (`ns.fn` when namespaced, bare `fn` otherwise).
 fn format_muse_tool_name(name: &str, tools: &[ToolDefinition]) -> String {
-    for tool in tools {
-        if tool.matches_name(name) {
-            return match &tool.namespace {
-                Some(ns) if !ns.name.is_empty() => format!("{}.{}", ns.name, tool.name),
-                _ => tool.name.clone(),
-            };
-        }
+    let format_def = |tool: &ToolDefinition| match &tool.namespace {
+        Some(ns) if !ns.name.is_empty() => format!("{}.{}", ns.name, tool.name),
+        _ => tool.name.clone(),
+    };
+    if let Some(tool) = tools.iter().find(|t| t.matches_name(name)) {
+        return format_def(tool);
+    }
+    if let Some(tool) = tools.iter().find(|t| matches_muse_dot_name(t, name)) {
+        return format_def(tool);
     }
     if name.contains("::") {
         name.replace("::", ".")

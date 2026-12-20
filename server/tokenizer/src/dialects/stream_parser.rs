@@ -564,9 +564,12 @@ impl<'a> ChatStreamParser<'a> {
                     break;
                 }
                 ParsePhase::MuseHeader => {
+                    const MUSE_HEADER_MAX_PREFIX: usize = 160;
                     if let Some(msg_pos) = self.buf.find(MUSE_MESSAGE_TOKEN) {
                         let header_prefix = &self.buf[..msg_pos];
-                        if !header_prefix.contains('\n') && header_prefix.len() <= 160 {
+                        if !header_prefix.contains('\n')
+                            && header_prefix.len() <= MUSE_HEADER_MAX_PREFIX
+                        {
                             let header = header_prefix.to_string();
                             self.buf.drain(..msg_pos + MUSE_MESSAGE_TOKEN.len());
                             self.stripped_leading_think_open = true;
@@ -583,8 +586,10 @@ impl<'a> ChatStreamParser<'a> {
                         }
                     }
                     // Guard against false-positive header capture if text contains newline or grows too long
-                    // (checked before accepting `<|message|>` above so multi-token bursts match char-by-char).
-                    let aborted = eof || self.buf.contains('\n') || self.buf.len() > 160;
+                    // (include `<|message|>` length so 150-160B prefixes match between single-chunk and char-by-char).
+                    let aborted = eof
+                        || self.buf.contains('\n')
+                        || self.buf.len() > MUSE_HEADER_MAX_PREFIX + MUSE_MESSAGE_TOKEN.len();
                     if aborted {
                         let from_delim = self.muse_header_from_delim;
                         self.muse_header_from_delim = false;
@@ -1004,10 +1009,14 @@ fn unescape_xml_attr(raw: &str) -> String {
 }
 
 fn normalize_muse_tool_name(raw_name: &str, tools: &[ToolDefinition]) -> String {
-    for tool in tools {
-        if tool.matches_name(raw_name) {
-            return tool.qualified_name();
-        }
+    if let Some(tool) = tools.iter().find(|t| t.matches_name(raw_name)) {
+        return tool.qualified_name();
+    }
+    if let Some(tool) = tools
+        .iter()
+        .find(|t| crate::dialects::muse_glimmer::matches_muse_dot_name(t, raw_name))
+    {
+        return tool.qualified_name();
     }
     raw_name.to_string()
 }
@@ -1396,8 +1405,19 @@ mod tests {
         });
         assert!(tool.matches_name("lookup"));
         assert!(tool.matches_name("search::lookup"));
-        assert!(tool.matches_name("search.lookup"));
+        assert!(!tool.matches_name("search.lookup"));
         assert!(!tool.matches_name("other.lookup"));
+
+        // Exact bare tool named `search.lookup` takes priority over namespaced `search::lookup`.
+        let bare_dotted = ToolDefinition::function(
+            "search.lookup",
+            Some("Bare dotted tool".into()),
+            Value::Null,
+        );
+        assert_eq!(
+            normalize_muse_tool_name("search.lookup", &[tool.clone(), bare_dotted]),
+            "search.lookup"
+        );
 
         let tools = vec![tool];
         let stream = " to=search.lookup<|message|><atem:function_calls>\n<atem:invoke name=\"search.lookup\">\n<atem:parameter name=\"query\">rust</atem:parameter>\n<atem:parameter name=\"limit\">42</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
@@ -1448,6 +1468,43 @@ mod tests {
         assert!(prompt.contains(
             "<|start|>tool search.lookup<|message|><tool_output name=\"search.lookup\">"
         ));
+
+        // 155-byte Muse header prefix must be accepted identically in single-chunk and char-by-char modes,
+        // while a 161-byte prefix must abort identically in both modes.
+        let run_stream = |text: &str, char_by_char: bool| -> (String, String) {
+            let mut parser =
+                ChatStreamParser::for_dialect(DialectKind::MuseGlimmer, ReasoningEffort::High, &[]);
+            let mut reasoning = String::new();
+            let mut content = String::new();
+            let mut collect = |deltas: Vec<ChatDelta>| {
+                for d in deltas {
+                    match d {
+                        ChatDelta::Reasoning(s) => reasoning.push_str(&s),
+                        ChatDelta::Content(s) => content.push_str(&s),
+                        ChatDelta::ToolCall { .. } => {}
+                    }
+                }
+            };
+            if char_by_char {
+                for ch in text.chars() {
+                    collect(parser.push(&ch.to_string()));
+                }
+            } else {
+                collect(parser.push(text));
+            }
+            collect(parser.finish());
+            (reasoning, content)
+        };
+        let long_ok = format!(" to=self{}<|message|>plan", " ".repeat(147));
+        assert_eq!(long_ok.find(MUSE_MESSAGE_TOKEN), Some(155));
+        assert_eq!(run_stream(&long_ok, false), ("plan".into(), String::new()));
+        assert_eq!(run_stream(&long_ok, true), ("plan".into(), String::new()));
+
+        let too_long = format!(" to=self{}<|message|>plan", " ".repeat(153));
+        assert_eq!(too_long.find(MUSE_MESSAGE_TOKEN), Some(161));
+        assert_eq!(run_stream(&too_long, false), run_stream(&too_long, true));
+        assert!(run_stream(&too_long, false).0.contains(MUSE_MESSAGE_TOKEN));
+        assert_eq!(run_stream(&too_long, false).1, "");
     }
 
     #[test]

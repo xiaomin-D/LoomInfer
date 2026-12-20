@@ -1117,9 +1117,10 @@ __global__ void muse_w4a16_tk128_bankfree_sk_kernel(
   }
 }
 
-/* SM120a TK=256 Bank-Free Split-K W4A16 Linear (M=1..16, 0-ULP identical to TK=128):
+/* SM120a TK=256 Bank-Free Split-K W4A16 Linear (M=1..16, 0-ULP M=1..16 invariant):
  * 8 threads/row = 128B full-cacheline coalesced weight cp.async + 16B scale cp.async ->
- * 1,540 GB/s on lm_head (+44%), 1,448 GB/s on draft gate_up (+55%), 1,337 GB/s on draft down. */
+ * 1,540 GB/s on lm_head (+44%), 1,448 GB/s on draft gate_up (+55%), 1,337 GB/s on draft down.
+ * Uses hardware E2M1/E4M3->F16 + FP16 MMA on SM120a, with full BF16 MMA fallback on other SM80+ builds. */
 template <bool kF32Out>
 __launch_bounds__(128, 2)
 __global__ void muse_w4a16_tk256_bankfree_sk_kernel(
@@ -1133,7 +1134,6 @@ __global__ void muse_w4a16_tk256_bankfree_sk_kernel(
     int32_t split_k,
     float* __restrict__ ws_f32,
     void* __restrict__ out) {
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
   const int32_t n0 = static_cast<int32_t>(blockIdx.x) * 64;
   const int32_t sp = static_cast<int32_t>(blockIdx.y);
   if (n0 >= N || sp >= split_k) return;
@@ -1209,8 +1209,9 @@ __global__ void muse_w4a16_tk256_bankfree_sk_kernel(
         *reinterpret_cast<uint4*>(&SFs[s][tid][0]) = make_uint4(0u, 0u, 0u, 0u);
       }
     }
-    q4_cp_async_commit();
     const int32_t k0 = tile << 8;
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+    q4_cp_async_commit();
     if (a_ok0) {
       const uint4 v0 = __ldg(reinterpret_cast<const uint4*>(a_ptr0 + k0));
       const uint4 v1 = __ldg(reinterpret_cast<const uint4*>(a_ptr0 + k0 + 128));
@@ -1237,6 +1238,23 @@ __global__ void muse_w4a16_tk256_bankfree_sk_kernel(
       *reinterpret_cast<uint4*>(&As[s][a_r + 8][a_c8]) = make_uint4(0u, 0u, 0u, 0u);
       *reinterpret_cast<uint4*>(&As[s][a_r + 8][128 + a_c8]) = make_uint4(0u, 0u, 0u, 0u);
     }
+#else
+    if (a_ok0) {
+      q4_cp_async_cg_16(&As[s][a_r][a_c8], a_ptr0 + k0);
+      q4_cp_async_cg_16(&As[s][a_r][128 + a_c8], a_ptr0 + k0 + 128);
+    } else {
+      *reinterpret_cast<uint4*>(&As[s][a_r][a_c8]) = make_uint4(0u, 0u, 0u, 0u);
+      *reinterpret_cast<uint4*>(&As[s][a_r][128 + a_c8]) = make_uint4(0u, 0u, 0u, 0u);
+    }
+    if (a_ok1) {
+      q4_cp_async_cg_16(&As[s][a_r + 8][a_c8], a_ptr1 + k0);
+      q4_cp_async_cg_16(&As[s][a_r + 8][128 + a_c8], a_ptr1 + k0 + 128);
+    } else {
+      *reinterpret_cast<uint4*>(&As[s][a_r + 8][a_c8]) = make_uint4(0u, 0u, 0u, 0u);
+      *reinterpret_cast<uint4*>(&As[s][a_r + 8][128 + a_c8]) = make_uint4(0u, 0u, 0u, 0u);
+    }
+    q4_cp_async_commit();
+#endif
   };
 
   float acc00 = 0.0f, acc01 = 0.0f, acc02 = 0.0f, acc03 = 0.0f;
@@ -1256,6 +1274,7 @@ __global__ void muse_w4a16_tk256_bankfree_sk_kernel(
 
     const uint4 sf_lo = *reinterpret_cast<const uint4*>(&SFs[cur][row_lo][0]);
     const uint4 sf_hi = *reinterpret_cast<const uint4*>(&SFs[cur][row_hi][0]);
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
     const uint16_t sf_lo16[8] = {
         static_cast<uint16_t>(sf_lo.x), static_cast<uint16_t>(sf_lo.x >> 16),
         static_cast<uint16_t>(sf_lo.y), static_cast<uint16_t>(sf_lo.y >> 16),
@@ -1304,6 +1323,45 @@ __global__ void muse_w4a16_tk256_bankfree_sk_kernel(
         }
       }
     }
+#else
+    const uint32_t sfl_arr[4] = {sf_lo.x, sf_lo.y, sf_lo.z, sf_lo.w};
+    const uint32_t sfh_arr[4] = {sf_hi.x, sf_hi.y, sf_hi.z, sf_hi.w};
+#pragma unroll 1
+    for (int g = 0; g < 16; ++g) {
+      const uint32_t sfl_w = sfl_arr[g >> 2];
+      const uint32_t sfh_w = sfh_arr[g >> 2];
+      const int sh = (g & 3) << 3;
+      const float sc_lo = decode_e4m3_dev(static_cast<uint8_t>((sfl_w >> sh) & 0xFFu));
+      const float sc_hi = decode_e4m3_dev(static_cast<uint8_t>((sfh_w >> sh) & 0xFFu));
+      const uint2 w8_lo = *reinterpret_cast<const uint2*>(&Bs[cur][row_lo][g << 3]);
+      const uint2 w8_hi = *reinterpret_cast<const uint2*>(&Bs[cur][row_hi][g << 3]);
+      const uint32_t a0 = e2m1x2_to_bf16x2_fast((w8_lo.x >> shift8) & 0xFFu);
+      const uint32_t a1 = e2m1x2_to_bf16x2_fast((w8_hi.x >> shift8) & 0xFFu);
+      const uint32_t a2 = e2m1x2_to_bf16x2_fast((w8_lo.y >> shift8) & 0xFFu);
+      const uint32_t a3 = e2m1x2_to_bf16x2_fast((w8_hi.y >> shift8) & 0xFFu);
+      const int kk = (g << 4) + (t4 << 1);
+      {
+        const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&As[cur][gid][kk]);
+        const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&As[cur][gid][kk + 8]);
+        float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+        mma_m16n8k16_bf16_acc(p0, p1, p2, p3, a0, a1, a2, a3, b0, b1);
+        acc00 = fmaf(p0, sc_lo, acc00);
+        acc01 = fmaf(p1, sc_lo, acc01);
+        acc02 = fmaf(p2, sc_hi, acc02);
+        acc03 = fmaf(p3, sc_hi, acc03);
+      }
+      if (has_m8) {
+        const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&As[cur][gid + 8][kk]);
+        const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&As[cur][gid + 8][kk + 8]);
+        float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+        mma_m16n8k16_bf16_acc(p0, p1, p2, p3, a0, a1, a2, a3, b0, b1);
+        acc10 = fmaf(p0, sc_lo, acc10);
+        acc11 = fmaf(p1, sc_lo, acc11);
+        acc12 = fmaf(p2, sc_hi, acc12);
+        acc13 = fmaf(p3, sc_hi, acc13);
+      }
+    }
+#endif
     if (tile + 1 < te) __syncthreads();
   }
 
@@ -1338,9 +1396,6 @@ __global__ void muse_w4a16_tk256_bankfree_sk_kernel(
       st(tok1 + 8, gn_hi, acc13 * scale2);
     }
   }
-#else
-  (void)a; (void)b_w; (void)b_sf; (void)scale2; (void)M; (void)N; (void)K; (void)split_k; (void)ws_f32; (void)out;
-#endif
 }
 
 /* Multi-CTA Split-K BF16 TensorCore GEMM for M <= 16 (DFlash-2 conv projections: 208 CTAs across 170 SMs,

@@ -175,23 +175,9 @@ impl ToolDefinition {
         )
     }
 
-    /// Return `true` if `target_name` matches the bare name, canonical `ns::name`, or
-    /// dot-qualified `ns.name` (used by Muse Glimmer's official tool prompt format).
+    /// Return `true` if `target_name` matches the bare name or canonical `ns::name`.
     pub fn matches_name(&self, target_name: &str) -> bool {
-        if self.name == target_name || self.qualified_name() == target_name {
-            return true;
-        }
-        if let Some(ns) = &self.namespace {
-            if !ns.name.is_empty() {
-                if let Some(rest) = target_name
-                    .strip_prefix(&ns.name)
-                    .and_then(|s| s.strip_prefix('.'))
-                {
-                    return rest == self.name;
-                }
-            }
-        }
-        false
+        self.name == target_name || self.qualified_name() == target_name
     }
 
     /// Look up the declared JSON Schema `"type"` string for parameter `arg_key`, if present.

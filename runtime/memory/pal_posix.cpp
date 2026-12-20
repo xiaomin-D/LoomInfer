@@ -79,10 +79,20 @@ void munmap_keep_fd(MmapRegion& region) {
 void advise_willneed(const void* ptr, size_t bytes) {
   if (!ptr || bytes == 0) return;
   const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
-  const uintptr_t page = static_cast<uintptr_t>(::sysconf(_SC_PAGESIZE));
+  const long ps = ::sysconf(_SC_PAGESIZE);
+  const uintptr_t page = (ps > 0) ? static_cast<uintptr_t>(ps) : 4096u;
   const uintptr_t aligned = addr & ~(page - 1u);
   const size_t len = bytes + static_cast<size_t>(addr - aligned);
   (void)::madvise(reinterpret_cast<void*>(aligned), len, MADV_WILLNEED);
+  /* madvise(MADV_WILLNEED) is advisory and leaves pages unmapped under WSL2;
+   * explicitly fault one byte per OS page (4 KB on Linux, 16 KB on Apple Silicon). */
+  const auto* p = static_cast<const volatile uint8_t*>(ptr);
+  uint64_t sink = 0;
+  for (size_t off = 0; off < bytes; off += static_cast<size_t>(page)) {
+    sink += p[off];
+  }
+  sink += p[bytes - 1u];
+  (void)sink;
 }
 
 void advise_fd_random(FileHandle fd) {

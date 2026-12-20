@@ -398,9 +398,20 @@ LoomStatus MuseGlimmerModel::load(const LoomEngineConfig& cfg) {
 
   qwen4_ops_ = loom_dev_get_ext_qwen4();
   hy4_ops_ = loom_dev_get_ext_hy4();
+  if (hy4_ops_ && (hy4_ops_->abi_version != LOOM_KERNEL_ABI_VERSION ||
+                   hy4_ops_->struct_size < sizeof(LoomExtHy4Ops))) {
+    hy4_ops_ = nullptr;
+  }
   muse_ops_ = loom_dev_get_ext_muse();
-  if (!qwen4_ops_ || !muse_ops_) {
-    set_last_error_detail("MuseGlimmer requires CUDA SM120 or Apple Metal 4 device ops");
+  if (!qwen4_ops_ || qwen4_ops_->abi_version != LOOM_KERNEL_ABI_VERSION ||
+      qwen4_ops_->struct_size < sizeof(LoomExtQwen4Ops) ||
+      !muse_ops_ || muse_ops_->abi_version != LOOM_KERNEL_ABI_VERSION ||
+      muse_ops_->struct_size < sizeof(LoomExtMuseOps)) {
+    std::fprintf(stderr,
+                 "[Loom][MuseGlimmer] Model requires compatible GPU kernel extension ABI v%u "
+                 "(unavailable on active backend)\n",
+                 LOOM_KERNEL_ABI_VERSION);
+    set_last_error_detail("MuseGlimmer requires compatible CUDA SM120 or Apple Metal 4 device ops");
     return LOOM_ERR_UNSUPPORTED_MODEL;
   }
 
@@ -733,22 +744,6 @@ LoomStatus MuseGlimmerModel::init_dflash2(const std::string& model_dir) {
   }
   pal::advise_willneed(dflash2_.pred_codebook_bf16, static_cast<size_t>(m_pred->nbytes));
   pal::advise_willneed(dflash2_.succ_codebook_bf16, static_cast<size_t>(m_succ->nbytes));
-  /* Explicitly fault the ~207 MB selector codebooks into RAM once at load time: madvise(WILLNEED)
-   * is advisory and leaves pages unmapped under WSL2, causing 0.8+ ms/step major page-fault stalls
-   * during random Top-16 CandidateSelector lookups. */
-  {
-    auto prefault_pages = [](const void* base, size_t nbytes) {
-      const auto* p = static_cast<const volatile uint8_t*>(base);
-      uint64_t sink = 0;
-      for (size_t off = 0; off < nbytes; off += 4096u) {
-        sink += p[off];
-      }
-      if (nbytes > 0u) sink += p[nbytes - 1u];
-      (void)sink;
-    };
-    prefault_pages(dflash2_.pred_codebook_bf16, static_cast<size_t>(m_pred->nbytes));
-    prefault_pages(dflash2_.succ_codebook_bf16, static_cast<size_t>(m_succ->nbytes));
-  }
 
   dflash2_.enabled = true;
   const double df_gib = static_cast<double>(vram_used_bytes_ - vram_before) / (1024.0 * 1024.0 * 1024.0);
