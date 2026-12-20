@@ -563,8 +563,8 @@ template <typename... Args>
 int32_t try_mpp_splitk_reduce(MetalRuntime& rt, MetalStream* s, id<MTLComputeCommandEncoder> enc, const char* sk_kn,
                               int32_t m, int32_t n, int32_t k, float alpha, float beta, int32_t has_bias,
                               bool f32_out, const BufferBinding& bbias, const BufferBinding& bd,
-                              int32_t tile_m, int32_t tile_n, const Args&... mat_bufs) {
-  const int32_t sk = (k >= 4096) ? 8 : 4;
+                              int32_t tile_m, int32_t tile_n, int32_t sk_override, const Args&... mat_bufs) {
+  const int32_t sk = (sk_override > 0) ? sk_override : ((k >= 4096) ? 8 : 4);
   id<MTLBuffer> pbuf = nil;
   { auto& ms = moe_scratch(); std::lock_guard<std::mutex> lk(ms.mu); pbuf = ms.ensure_partial_out(static_cast<size_t>(sk) * m * n * sizeof(float)); }
   const char* red_kn = f32_out ? "gemm_splitk_reduce_f32_k" : "gemm_splitk_reduce_bf16_k";
@@ -621,8 +621,9 @@ int32_t dispatch_gemm_bf16_impl(void* stream, const void* a_bf16, const void* b_
     return emit(f32_out ? "gemm_bf16_f32out_small_m_k" : "gemm_bf16_small_m_k", sz3((n + 3) / 4), sz3(128));
   }
   if (rt.has_mpp()) {
-    if (n <= 1025 && k >= 2048) {
-      const int32_t rc = try_mpp_splitk_reduce(rt, s, enc, "gemm_bf16_mpp_sk_k", m, n, k, alpha, beta, has_bias ? 1 : 0, f32_out, bbias, bd, 32, 64, ba, bb);
+    if ((n <= 1025 && k >= 2048) || (m <= 32 && n <= 2048 && k >= 4096)) {
+      const int32_t sk_ov = (n > 1025) ? 4 : 0;
+      const int32_t rc = try_mpp_splitk_reduce(rt, s, enc, "gemm_bf16_mpp_sk_k", m, n, k, alpha, beta, has_bias ? 1 : 0, f32_out, bbias, bd, 32, 64, sk_ov, ba, bb);
       if (rc <= 0) return rc;
     }
     const bool big = (m >= 64 && n >= 256);
@@ -666,7 +667,7 @@ int32_t dispatch_fp8_g32_linear_impl(void* stream, const void* a_bf16, const voi
   }
   if (rt.has_mpp()) {
     if (n <= 1025 && k >= 2048) {
-      const int32_t rc = try_mpp_splitk_reduce(rt, s, enc, "fp8_g32_mpp_sk_k", m, n, k, 1.0f, beta, 0, f32_out, bo, bo, 32, 64, ba, bw, bs);
+      const int32_t rc = try_mpp_splitk_reduce(rt, s, enc, "fp8_g32_mpp_sk_k", m, n, k, 1.0f, beta, 0, f32_out, bo, bo, 32, 64, 0, ba, bw, bs);
       if (rc <= 0) return rc;
     }
     const bool use64 = (m > 32);
@@ -2815,6 +2816,7 @@ const LoomExtMuseOps kMetalMuseOps = {
     .nvfp4_w4a16_linear_sk = metal_muse_nvfp4_w4a16_linear_sk,
     .nvfp4_w4a4_linear_sk_bf16 = nullptr,
     .swiglu_split_quant_nvfp4_bf16 = nullptr,
+    .bf16_gemm_m16_sk_bf16 = nullptr,
 };
 
 }  // namespace

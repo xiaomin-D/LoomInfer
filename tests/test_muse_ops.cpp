@@ -705,10 +705,12 @@ void test_nvfp4_w4a16_sk_0ulp(void* stream, const LoomExtMuseOps* muse) {
     int32_t f32_out;
   };
   const ShapeCase cases[] = {
+      {"qkvg_sk2", 8704, 6656, 2, 0},
       {"qkvg_sk4", 8704, 6656, 4, 0},
       {"oproj_sk4", 6656, 4096, 4, 0},
       {"down_sk8", 6656, 19968, 8, 0},
       {"gu_sk2", 4096, 6656, 2, 0},
+      {"unaligned_n_tk256_sk2", 130, 6656, 2, 0},
       {"lmhead_f32_sk1", 2048, 6656, 1, 1},
   };
   constexpr float scale2 = 0.0078125f;
@@ -938,6 +940,80 @@ void test_sm120_w4a4_and_swiglu_quant(void* stream, const LoomExtMuseOps* muse, 
   }
 }
 
+void test_bf16_gemm_m16_sk(void* stream, const LoomExtMuseOps* muse) {
+  if (!muse->bf16_gemm_m16_sk_bf16) return;
+  struct Case {
+    const char* name;
+    int32_t N;
+    int32_t K;
+    int32_t sk;
+  };
+  const Case cases[] = {
+      {"conv_1664x6656_sk8", 1664, 6656, 8},
+      {"unaligned_130x512_sk4", 130, 512, 4},
+      {"unaligned_130x256_sk1", 130, 256, 1},
+  };
+  const int32_t test_ms[] = {1, 5, 9, 15};
+  for (const auto& c : cases) {
+    constexpr int32_t M16 = 16;
+    std::vector<uint16_t> h_a(static_cast<size_t>(M16) * c.K);
+    std::vector<uint16_t> h_b(static_cast<size_t>(c.N) * c.K);
+    for (size_t i = 0; i < h_a.size(); ++i) {
+      h_a[i] = f32_bits_bf16(std::sin(static_cast<float>(i) * 0.011f) * 0.4f);
+    }
+    for (size_t i = 0; i < h_b.size(); ++i) {
+      h_b[i] = f32_bits_bf16(std::cos(static_cast<float>(i) * 0.007f) * 0.35f);
+    }
+    DevBuf d_a, d_b, d_ws, d_o16, d_om;
+    d_a.upload(h_a.data(), h_a.size() * sizeof(uint16_t));
+    d_b.upload(h_b.data(), h_b.size() * sizeof(uint16_t));
+    d_ws.alloc(static_cast<size_t>(c.sk) * M16 * c.N * sizeof(float));
+    d_o16.alloc(static_cast<size_t>(M16) * c.N * sizeof(uint16_t));
+    d_om.alloc(static_cast<size_t>(M16) * c.N * sizeof(uint16_t));
+
+    if (muse->bf16_gemm_m16_sk_bf16(stream, d_a.ptr, d_b.ptr, M16, c.N, c.K, c.sk,
+                                    (c.sk > 1) ? static_cast<float*>(d_ws.ptr) : nullptr, d_o16.ptr) != 0 ||
+        loom_cuda_stream_sync(stream) != 0) {
+      std::fprintf(stderr, "FAIL [bf16_gemm_m16_sk %s]: M=16 failed\n", c.name);
+      ++g_fail;
+      continue;
+    }
+    std::vector<uint16_t> o16(static_cast<size_t>(M16) * c.N);
+    d2h(stream, d_o16, o16.data(), o16.size() * sizeof(uint16_t));
+
+    for (int32_t m : test_ms) {
+      if (muse->bf16_gemm_m16_sk_bf16(stream, d_a.ptr, d_b.ptr, m, c.N, c.K, c.sk,
+                                      (c.sk > 1) ? static_cast<float*>(d_ws.ptr) : nullptr, d_om.ptr) != 0 ||
+          loom_cuda_stream_sync(stream) != 0) {
+        std::fprintf(stderr, "FAIL [bf16_gemm_m16_sk %s]: M=%d failed\n", c.name, m);
+        ++g_fail;
+        continue;
+      }
+      std::vector<uint16_t> om(static_cast<size_t>(m) * c.N);
+      d2h(stream, d_om, om.data(), om.size() * sizeof(uint16_t));
+      if (std::memcmp(om.data(), o16.data(), om.size() * sizeof(uint16_t)) != 0) {
+        std::fprintf(stderr, "FAIL [bf16_gemm_m16_sk %s]: M=%d vs M=16 0-ULP mismatch\n", c.name, m);
+        ++g_fail;
+      }
+    }
+
+    const int32_t rows_chk[2] = {0, 15};
+    const int32_t cols_chk[3] = {0, c.N / 2, c.N - 1};
+    for (int32_t r : rows_chk) {
+      for (int32_t n : cols_chk) {
+        double acc = 0.0;
+        for (int32_t k = 0; k < c.K; ++k) {
+          acc += static_cast<double>(bf16_to_f32_host(h_a[static_cast<size_t>(r) * c.K + k])) *
+                 static_cast<double>(bf16_to_f32_host(h_b[static_cast<size_t>(n) * c.K + k]));
+        }
+        const float got = bf16_to_f32_host(o16[static_cast<size_t>(r) * c.N + n]);
+        const float tol = std::max(0.05f, 0.015f * std::fabs(static_cast<float>(acc)));
+        check_close(c.name, got, static_cast<float>(acc), tol);
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -968,6 +1044,7 @@ int main() {
   test_nvfp4_linear_0ulp_m_invariance(stream, q4);
   test_nvfp4_w4a16_sk_0ulp(stream, muse);
   test_sm120_w4a4_and_swiglu_quant(stream, muse, q4);
+  test_bf16_gemm_m16_sk(stream, muse);
 
   return finish_qwen4_test_stream("muse_ops", stream);
 }

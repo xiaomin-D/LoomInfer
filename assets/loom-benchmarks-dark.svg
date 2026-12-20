@@ -45,12 +45,12 @@
     <text x="682" y="176" font-size="14.5" font-weight="700" fill="#34D399" text-anchor="end">324.5</text>
     <text x="690" y="176" font-size="11.5" fill="#8B949E">tok/s</text>
 
-    <!-- Muse Glimmer 1.5 30B 5090 (Emerald: 256.5 / 600 -> 137 px) -->
+    <!-- Muse Glimmer 1.5 30B 5090 (Emerald: 311.7 / 600 -> 166 px) -->
     <text x="34" y="222" font-size="14" font-weight="600" fill="#F0F6FC">Muse-Glimmer-1.5 (30B)</text>
-    <text x="34" y="238" font-size="11" fill="#8B949E">5090 · 17.7 GiB · DFlash2 · up to 364.1</text>
+    <text x="34" y="238" font-size="11" fill="#8B949E">5090 · 17.7 GiB · DFlash2 · up to 472.1</text>
     <rect x="306" y="210" width="320" height="22" rx="6" fill="#1C2533"/>
-    <rect x="306" y="210" width="137" height="22" rx="6" fill="url(#emeraldBarD)"/>
-    <text x="682" y="226" font-size="14.5" font-weight="700" fill="#34D399" text-anchor="end">256.5</text>
+    <rect x="306" y="210" width="166" height="22" rx="6" fill="url(#emeraldBarD)"/>
+    <text x="682" y="226" font-size="14.5" font-weight="700" fill="#34D399" text-anchor="end">311.7</text>
     <text x="690" y="226" font-size="11.5" fill="#8B949E">tok/s</text>
 
     <!-- Qwen4 NVFP4 M5 Pro (Sky Blue: 111.1 / 600 -> 59 px) -->
@@ -61,12 +61,12 @@
     <text x="682" y="276" font-size="14.5" font-weight="700" fill="#38BDF8" text-anchor="end">111.1</text>
     <text x="690" y="276" font-size="11.5" fill="#8B949E">tok/s</text>
 
-    <!-- Muse Glimmer 1.5 30B M5 Pro (Sky Blue: 36.1 / 600 -> 19 px) -->
+    <!-- Muse Glimmer 1.5 30B M5 Pro (Sky Blue: 38.0 / 600 -> 20 px) -->
     <text x="34" y="322" font-size="14" font-weight="600" fill="#F0F6FC">Muse-Glimmer-1.5 (30B)</text>
-    <text x="34" y="338" font-size="11" fill="#8B949E">M5 Pro · 16.2 GiB · DFlash2 · up to 59.4</text>
+    <text x="34" y="338" font-size="11" fill="#8B949E">M5 Pro · 16.2 GiB · DFlash2 · up to 61.2</text>
     <rect x="306" y="310" width="320" height="22" rx="6" fill="#1C2533"/>
-    <rect x="306" y="310" width="19" height="22" rx="6" fill="url(#skyBarD)"/>
-    <text x="682" y="326" font-size="14.5" font-weight="700" fill="#38BDF8" text-anchor="end">36.1</text>
+    <rect x="306" y="310" width="20" height="22" rx="6" fill="url(#skyBarD)"/>
+    <text x="682" y="326" font-size="14.5" font-weight="700" fill="#38BDF8" text-anchor="end">38.0</text>
     <text x="690" y="326" font-size="11.5" fill="#8B949E">tok/s</text>
 
     <line x1="34" y1="358" x2="728" y2="358" stroke="#243041" stroke-width="1" stroke-dasharray="4 4"/>

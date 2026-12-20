@@ -268,6 +268,21 @@ LoomStatus MuseGlimmerModel::decode_verify_dflash2(MuseSeqState& seq,
         : loom_cuda_rmsnorm_bf16(stream_, src, w, rows, dim, dflash2_.rms_norm_eps, dst);
   };
 
+  auto run_df_conv_proj = [&](const void* a, const void* w, void* out) -> int32_t {
+    if (muse_ops_->bf16_gemm_m16_sk_bf16 && B <= 16 && (D & 63) == 0 && D >= 64) {
+      int32_t sk = 8;
+      while (sk > 1 &&
+             (static_cast<size_t>(sk) * static_cast<size_t>(B) * static_cast<size_t>(CONV_N) > scratch_.gemm_split_ws_elems ||
+              !scratch_.gemm_split_ws.ptr)) {
+        sk /= 2;
+      }
+      return muse_ops_->bf16_gemm_m16_sk_bf16(
+          stream_, a, w, B, CONV_N, D, sk,
+          (sk > 1) ? static_cast<float*>(scratch_.gemm_split_ws.ptr) : nullptr, out);
+    }
+    return loom_cuda_gemm_bf16(stream_, a, w, nullptr, B, CONV_N, D, 1.0f, 0.0f, out);
+  };
+
   auto run_dflash2_body = [&](bool graph_mode) -> LoomStatus {
     /* CRITICAL: DFlash-2 embeds tokens WITHOUT MuseGlimmer's embed_norm (modeling_muse_glimmer.py:417)! */
     if (muse_ops_->nvfp4_embed_lookup_bf16(stream_, embed_tokens_.weight.ptr, embed_tokens_.scale_linear.ptr,
@@ -284,8 +299,7 @@ LoomStatus MuseGlimmerModel::decode_verify_dflash2(MuseSeqState& seq,
 
       /* 1a. Attention sublayer */
       if (run_df_norm(scratch_.dflash2_h.ptr, dl.input_layernorm.ptr, B, D, scratch_.dflash2_norm.ptr) != 0 ||
-          loom_cuda_gemm_bf16(stream_, scratch_.dflash2_norm.ptr, dl.attn_conv.kernel_projection.ptr, nullptr,
-                              B, CONV_N, D, 1.0f, 0.0f, scratch_.dflash2_conv_delta.ptr) != 0 ||
+          run_df_conv_proj(scratch_.dflash2_norm.ptr, dl.attn_conv.kernel_projection.ptr, scratch_.dflash2_conv_delta.ptr) != 0 ||
           qwen4_ops_->dflash_grouped_conv_bf16(stream_, scratch_.dflash2_norm.ptr, scratch_.dflash2_conv_delta.ptr,
                                                dl.attn_conv.base_kernel.ptr, B, D, B,
                                                dflash2_.conv_taps, dflash2_.conv_group_size,
@@ -411,8 +425,7 @@ LoomStatus MuseGlimmerModel::decode_verify_dflash2(MuseSeqState& seq,
 
       /* 1b. MLP sublayer */
       if (run_df_norm(scratch_.dflash2_h.ptr, dl.post_attention_layernorm.ptr, B, D, scratch_.dflash2_norm.ptr) != 0 ||
-          loom_cuda_gemm_bf16(stream_, scratch_.dflash2_norm.ptr, dl.mlp_conv.kernel_projection.ptr, nullptr,
-                              B, CONV_N, D, 1.0f, 0.0f, scratch_.dflash2_conv_delta.ptr) != 0 ||
+          run_df_conv_proj(scratch_.dflash2_norm.ptr, dl.mlp_conv.kernel_projection.ptr, scratch_.dflash2_conv_delta.ptr) != 0 ||
           qwen4_ops_->dflash_grouped_conv_bf16(stream_, scratch_.dflash2_norm.ptr, scratch_.dflash2_conv_delta.ptr,
                                                dl.mlp_conv.base_kernel.ptr, B, D, B,
                                                dflash2_.conv_taps, dflash2_.conv_group_size,

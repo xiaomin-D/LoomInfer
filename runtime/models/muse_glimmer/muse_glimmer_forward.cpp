@@ -14,6 +14,9 @@ int32_t MuseGlimmerModel::choose_w4a16_sk(int32_t n, int32_t k) const {
     sk = 8;
   } else if (n <= 2048 && k >= 4096) {
     sk = unified_memory_ ? 4 : 8;
+  } else if (!unified_memory_ && n <= 10240 && k >= 6656) {
+    /* On CUDA SM120a, TK=256 W4A16 achieves higher DRAM efficiency on qkvg at sk=2 and halves reduce traffic. */
+    sk = 2;
   } else if (n <= 10240 && k >= 4096) {
     sk = 4;
   } else if (unified_memory_ && n >= 16384 && k >= 4096) {
@@ -157,10 +160,11 @@ LoomStatus MuseGlimmerModel::run_target_layers(MuseSeqState& seq,
   }
 
   const bool use_fused_norm = (muse_ops_->rmsnorm_plus1_add_prenorm_bf16 != nullptr);
+  const int32_t want_attn_sk = unified_memory_ ? 4 : 8;
   const int32_t attn_sk =
       (T <= 16 && scratch_.attn_split_ws.ptr &&
-       16u * static_cast<size_t>(Hq) * 8u * 130u <= scratch_.attn_split_ws_elems)
-          ? 8
+       16u * static_cast<size_t>(Hq) * static_cast<size_t>(want_attn_sk) * 130u <= scratch_.attn_split_ws_elems)
+          ? want_attn_sk
           : 1;
 
   /* 2. 52 Decoder Layers: [Local(SWA-2048, RoPE) x 3, Global(NoPE)] x 13. */
@@ -561,7 +565,7 @@ LoomStatus MuseGlimmerModel::forward_tokens_commit(MuseSeqState& seq,
           size_t mask_words = 0;
           const uint64_t* mask_ptr = get_sequence_logit_mask(seq.seq_id, &mask_words);
           const uint64_t step_seed = sampling::derive_step_seed(
-              sampling, seq.rng_seed, static_cast<uint64_t>(cur_pos + tile - 1));
+              sampling, seq.rng_seed, static_cast<uint64_t>(cur_pos + tile));
           bool all_masked = false;
           sampled = sampling::sample_from_logits_row(
               h_logits, V, sampling, step_seed,

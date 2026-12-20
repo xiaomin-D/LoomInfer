@@ -161,6 +161,21 @@ typedef struct LoomExtMuseOps {
       float down_input_scale,
       void* out_mid_fp4,
       void* out_mid_sf);
+
+  /* Multi-CTA Split-K BF16 TensorCore GEMM for M <= 16 (optional, NULL on Metal).
+   * Computes out_bf16[M, N] = A[M, K] @ B[N, K]^T with 128B-coalesced cp.async and FP32 Split-K reduction.
+   * Preconditions: 1 <= m <= 16, n > 0, k >= 64 && (k % 64) == 0, a/b 16-byte aligned;
+   * when split_k > 1, split_ws_f32 must hold at least (size_t)split_k * m * n floats. */
+  int32_t (*bf16_gemm_m16_sk_bf16)(
+      void* stream,
+      const void* a_bf16,
+      const void* b_bf16,
+      int32_t m,
+      int32_t n,
+      int32_t k,
+      int32_t split_k,
+      float* split_ws_f32,
+      void* out_bf16);
 } LoomExtMuseOps;
 
 /* Returns static extension table on CUDA and Metal 4, or NULL on CPU-only stub. */

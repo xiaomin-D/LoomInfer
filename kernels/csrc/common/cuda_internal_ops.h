@@ -203,6 +203,7 @@ int32_t loom_dev_muse_gqa_attn_d128_splitk_bf16(void* stream, const LoomMuseGqaA
 int32_t loom_dev_muse_nvfp4_w4a16_linear_sk(void* stream, const void* a_bf16, const void* b_nvfp4, const void* b_sf_linear, float b_scale2, int32_t m, int32_t n, int32_t k, int32_t split_k, int32_t f32_out, float* split_ws_f32, void* out_ptr);
 int32_t loom_dev_muse_nvfp4_w4a4_linear_sk_bf16(void* stream, const void* a_bf16_opt, float a_input_scale, const void* b_nvfp4, const void* b_sf_linear, float b_scale2, int32_t m, int32_t n, int32_t k, int32_t split_k, void* act_q_ws, void* act_sf_ws, float* split_ws_f32, void* out_bf16);
 int32_t loom_dev_muse_swiglu_split_quant_nvfp4_bf16(void* stream, const void* gate_up_bf16, int32_t rows, int32_t inter_dim, float down_input_scale, void* out_mid_fp4, void* out_mid_sf);
+int32_t loom_dev_muse_bf16_gemm_m16_sk_bf16(void* stream, const void* a_bf16, const void* b_bf16, int32_t m, int32_t n, int32_t k, int32_t split_k, float* split_ws_f32, void* out_bf16);
 
 #ifdef __cplusplus
 }

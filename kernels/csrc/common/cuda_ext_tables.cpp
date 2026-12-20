@@ -638,6 +638,7 @@ const LoomExtMuseOps kCudaMuseOps = {
     .nvfp4_w4a16_linear_sk = loom_dev_muse_nvfp4_w4a16_linear_sk,
     .nvfp4_w4a4_linear_sk_bf16 = loom_dev_muse_nvfp4_w4a4_linear_sk_bf16,
     .swiglu_split_quant_nvfp4_bf16 = loom_dev_muse_swiglu_split_quant_nvfp4_bf16,
+    .bf16_gemm_m16_sk_bf16 = loom_dev_muse_bf16_gemm_m16_sk_bf16,
 };
 
 }  // namespace

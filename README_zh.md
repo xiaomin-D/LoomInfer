@@ -92,7 +92,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 
 柱状图为开箱默认配置下通过 `POST /v1/chat/completions` 流式 SSE 实测的 **4 项完整 Coding Agent 代码生成均值**（每题 `2,048 tokens`，每模型实测输出 `8,192 tokens`，直出代码 `enable_thinking=false`、`temperature = 0`，包含鹈鹕骑车 SVG、Python LRU+TTL 缓存与单测、单文件前端遥测看板、Rust 无锁环形缓冲与单测）。
 
-- **单项任务实测速率区间**：RTX 5090 上 Qwen4 NVFP4 `463.4–713.5 tok/s`、Qwen4 FP8 `276.8–413.4`、Muse Glimmer 1.5 30B `177.9–364.1`、Hy4 220B `56.5–67.5`、DeepSeek 748B `9.4–17.6 tok/s`；M5 Pro 上 Qwen4 NVFP4 `86.8–144.6 tok/s`、Muse Glimmer 1.5 30B `22.3–59.4 tok/s`。
+- **单项任务实测速率区间**：RTX 5090 上 Qwen4 NVFP4 `463.4–713.5 tok/s`、Qwen4 FP8 `276.8–413.4`、Muse Glimmer 1.5 30B `220.6–472.1`、Hy4 220B `56.5–67.5`、DeepSeek 748B `9.4–17.6 tok/s`；M5 Pro 上 Qwen4 NVFP4 `86.8–144.6 tok/s`、Muse Glimmer 1.5 30B `25.3–61.2 tok/s`。
 - 完整分题明细、长上下文实测、预算模拟数据与一致性说明见 [完整基准](docs/BENCHMARKS.md) 与 [精度说明](docs/PRECISION.md)。
 
 ---

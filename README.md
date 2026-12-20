@@ -92,7 +92,7 @@ Relocatable tarballs (`bin/loom-server` + bundled shared libraries) are also pub
 
 Bars show out-of-the-box `POST /v1/chat/completions` streaming decode averages across **4 full coding agent tasks × 2,048 tokens** (`8,192` output tokens per model, direct code output, `temperature = 0`: pelican-on-bicycle SVG, Python LRU+TTL cache & tests, single-file Web telemetry UI, and Rust SPSC ring buffer & tests).
 
-- **Per-task streaming range**: RTX 5090 `463.4–713.5 tok/s` (Qwen4 NVFP4), `276.8–413.4` (Qwen4 FP8), `177.9–364.1` (Muse Glimmer 1.5 30B), `56.5–67.5` (Hy4 220B), `9.4–17.6 tok/s` (DeepSeek 748B); Apple M5 Pro `86.8–144.6 tok/s` (Qwen4 NVFP4), `22.3–59.4 tok/s` (Muse Glimmer 1.5 30B).
+- **Per-task streaming range**: RTX 5090 `463.4–713.5 tok/s` (Qwen4 NVFP4), `276.8–413.4` (Qwen4 FP8), `220.6–472.1` (Muse Glimmer 1.5 30B), `56.5–67.5` (Hy4 220B), `9.4–17.6 tok/s` (DeepSeek 748B); Apple M5 Pro `86.8–144.6 tok/s` (Qwen4 NVFP4), `25.3–61.2 tok/s` (Muse Glimmer 1.5 30B).
 - Full per-task breakdown, long-context runs, and budget-simulated tables live in [Benchmarks](docs/BENCHMARKS.md) and [Precision](docs/PRECISION.md).
 
 ---
