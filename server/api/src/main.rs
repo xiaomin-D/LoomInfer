@@ -9,7 +9,7 @@ use loom_server::protocol::responses::ResponseStore;
 use loom_server::protocol::unix_timestamp_secs;
 use loom_server::routes::build_router;
 use loom_server::telemetry::{HardwareProbe, RuntimeStats, ServerRuntimeMeta};
-use loom_server::worker::{spawn_engine_worker, WorkerHandle};
+use loom_server::worker::{spawn_engine_worker_with_idle_timeout, WorkerHandle};
 use std::process;
 use std::sync::Arc;
 use std::time::Duration;
@@ -118,14 +118,19 @@ async fn main() {
 
     let model_id = cli.resolve_served_model_id();
     let init_cfg = cli.to_engine_init_config();
-    let (worker, worker_join) =
-        match spawn_engine_worker(init_cfg, tokenizer, cli.draft_k, cli.prefill_chunk_size) {
-            Ok(w) => w,
-            Err(err) => {
-                tracing::error!(error = %err, "failed to initialize LoomEngine");
-                process::exit(1);
-            }
-        };
+    let (worker, worker_join) = match spawn_engine_worker_with_idle_timeout(
+        init_cfg,
+        tokenizer,
+        cli.draft_k,
+        cli.prefill_chunk_size,
+        cli.idle_timeout_secs,
+    ) {
+        Ok(w) => w,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to initialize LoomEngine");
+            process::exit(1);
+        }
+    };
 
     let caps = worker.capabilities();
     let effective_cfg = worker.effective_config();
@@ -158,6 +163,7 @@ async fn main() {
         draft_k = runtime_meta.effective_draft_k,
         draft_mode = runtime_meta.draft_mode,
         max_connections = cli.max_connections,
+        idle_timeout_secs = cli.idle_timeout_secs,
         auth = ctx.api_key.is_some(),
         dummy_weights = cli.dummy_weights,
         "loom-server ready"

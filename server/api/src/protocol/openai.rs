@@ -514,6 +514,8 @@ pub(crate) struct OpenAiUsageCounts {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct HealthResponse<'a> {
+    #[serde(flatten)]
+    pub residency: crate::worker::ModelResidency,
     pub status: &'static str,
     pub model: &'a str,
     pub layers: u32,

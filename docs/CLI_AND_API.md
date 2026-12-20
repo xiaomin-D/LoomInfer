@@ -21,6 +21,7 @@ loom-server [MODEL_DIR] [OPTIONS]
 | `--served-model-name <NAME>` / `--model-id <NAME>` | directory basename | Model ID advertised on `/v1/models` and `/health` |
 | `--draft-k <auto\|N>` | `auto` | Speculative draft depth (`auto` = model max; `0` = disable; `0..=16`) |
 | `--dflash2-dir <DIR>` | auto sibling `../Qwen4-35B-A3B-Dflash2` | Optional `RadixArk/Qwen4-35B-A3B-Dflash2` drafter directory (`LOOM_DFLASH2_DIR`); automatically falls back to built-in Qwen4 `MTP` when absent |
+| `--idle-timeout-secs <N>` | `0` (disabled) | Unload the engine after N idle seconds (1–31536000). The next inference request reloads it. |
 | `--no-warmup` | `false` | Disable automatic cold-start multi-domain prefill self-warmup on tiered MoE models (`LOOM_AUTO_WARMUP=0`; default `512` tokens, clamped `128..1024`) |
 | `--quant <bf16\|fp8>` | model native | Qwen4 dense backbone precision (`LOOM_QWEN4_DENSE_QUANT`) |
 | `--vram-budget <GiB>` | auto-calibrated | Cap ShuttlePaging L1 VRAM budget (`LOOM_VRAM_BUDGET_GIB`) |
@@ -37,6 +38,20 @@ loom-server [MODEL_DIR] [OPTIONS]
 | `--log-format <text\|json>` | `text` | Structured log output format via `tracing-subscriber` |
 | `--override <KEY=VAL>` | *(repeatable)* | Pass a validated internal runtime/kernel override directly through `LoomEngineConfig.overrides[]` (highest precedence, zero process-env mutation) |
 | `-V`, `--version` / `-h`, `--help` | — | Print version or help message |
+
+### Keep the HTTP server running between sessions
+
+To release model memory after five idle minutes, start the server with the following option on Linux, WSL2 or macOS.
+
+```bash
+loom-server ~/models/Qwen4-35B-A3B-NVFP4 --idle-timeout-secs 300
+```
+
+The server loads the checkpoint once at startup. The timer starts when the scheduler has no active or queued work and has released all sequences. Generation can run longer than the timeout. When the timer expires, the engine releases model weights, in-memory KV caches and scratch buffers. It keeps no extra copy of the weights on disk. The HTTP listener, tokenizer and stored Responses objects retain their normal lifetime. Driver contexts, OS file caches and some process memory can remain allocated.
+
+The first inference request waits for the model to reload from the original checkpoint. Concurrent arrivals share the same load. Set client and reverse proxy timeouts high enough for a cold start, including the wait for the first SSE headers. Keep the checkpoint, tokenizer and configuration unchanged while serving. A failed reload returns HTTP 503 to waiting clients. A subsequent request can retry after the problem is fixed.
+
+Read `GET /health` or the `framework` object in `GET /system` to inspect `model_state` (`ready`, `unloading`, `unloaded`, `loading`, `load_failed`), `idle_timeout_secs`, `load_count` (successful loads including startup) and `last_load_ms`. Health reports worker liveness even while unloaded. Polling, listing models and counting tokens do not wake the model. Engine-specific counters reset across unloads. Scheduler totals span the process lifetime.
 
 ### Environment Variables
 

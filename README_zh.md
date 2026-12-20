@@ -58,6 +58,8 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"Qwen4-35B-A3B-NVFP4","messages":[{"role":"user","content":"你好！"}],"max_tokens":128}'
 ```
 
+想让服务常驻，可在启动命令末尾加上 [`--idle-timeout-secs 300`](docs/CLI_AND_API.md#keep-the-http-server-running-between-sessions)。空闲 5 分钟后自动卸载模型，下次推理请求会等待模型重新加载。
+
 也可直接从 [GitHub Releases](https://github.com/xiaomin-D/LoomInfer/releases) 下载对应平台压缩包（内含 `bin/loom-server` 与随附动态库）解压即用。健康检查与排错见 [首次请求指南](docs/FIRST_REQUEST.md)。
 
 ---

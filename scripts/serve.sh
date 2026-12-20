@@ -23,6 +23,7 @@ Options:
   --dummy                  Fast <1s synthetic-weights mode (0 disk I/O)
   --host <ADDR>            Bind host (default: 127.0.0.1)
   --port <PORT>            Bind port (default: 8080)
+  --idle-timeout-secs <N>  Unload after N idle seconds, reload on inference (0 disables, max 31536000)
   --quant <bf16|fp8>       Qwen4 dense backbone precision
   --draft-k <auto|N>       Speculative draft K (default: auto)
   --dflash2-dir <DIR>      Optional Qwen4 official DFlash2 drafter directory
@@ -80,6 +81,16 @@ while [ $# -gt 0 ]; do
       ;;
     --port)
       PORT="${2:?missing value for --port}"
+      shift 2
+      ;;
+    --idle-timeout-secs)
+      case "${2:-}" in
+        ''|*[!0-9]*)
+          echo "[loominfer] --idle-timeout-secs requires an integer from 0 to 31536000" >&2
+          exit 2
+          ;;
+      esac
+      EXTRA_ARGS+=(--idle-timeout-secs "$2")
       shift 2
       ;;
     --quant)

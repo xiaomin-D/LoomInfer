@@ -58,6 +58,8 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"Qwen4-35B-A3B-NVFP4","messages":[{"role":"user","content":"Hello!"}],"max_tokens":128}'
 ```
 
+For an always-on server, add [`--idle-timeout-secs 300`](docs/CLI_AND_API.md#keep-the-http-server-running-between-sessions) to unload the model after five idle minutes. The next inference request waits for it to reload.
+
 Relocatable tarballs (`bin/loom-server` + bundled shared libraries) are also published on [GitHub Releases](https://github.com/xiaomin-D/LoomInfer/releases). See the [First Request Guide](docs/FIRST_REQUEST.md) for health checks and troubleshooting.
 
 ---

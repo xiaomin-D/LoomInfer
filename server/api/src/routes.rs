@@ -133,9 +133,10 @@ async fn fallback_method_not_allowed(uri: Uri) -> Response {
 fn map_submit_error(path: &str, err: WorkerError) -> Response {
     match err {
         WorkerError::InvalidRequest(_) => bad_request(path, &err.to_string()),
-        WorkerError::ShutDown | WorkerError::ClosedBeforeAccept | WorkerError::NotRunning => {
-            service_unavailable(path, &err.to_string())
-        }
+        WorkerError::ShutDown
+        | WorkerError::ClosedBeforeAccept
+        | WorkerError::NotRunning
+        | WorkerError::ReloadFailed => service_unavailable(path, &err.to_string()),
     }
 }
 
@@ -708,6 +709,7 @@ async fn handle_health(State(ctx): State<ServerContext>) -> Response {
     }
     let caps = ctx.worker.capabilities();
     let dto = HealthResponse {
+        residency: ctx.worker.residency(),
         status: "ok",
         model: &ctx.model_id,
         layers: caps.num_layers,
@@ -774,10 +776,11 @@ async fn handle_metrics(
 }
 
 async fn handle_system(State(ctx): State<ServerContext>) -> Response {
-    let (telem, stats) = match ctx.worker.metrics() {
-        Ok(m) => m,
-        Err(err) => return service_unavailable("/system", &err.to_string()),
-    };
+    if !ctx.worker.is_alive() {
+        return service_unavailable("/system", &WorkerError::NotRunning.to_string());
+    }
+    let snapshot = ctx.worker.snapshot();
+    let (telem, stats) = (snapshot.telem, snapshot.stats);
     let caps = ctx.worker.capabilities();
     let rt = ctx.runtime_stats.snapshot_and_sample(
         stats.total_tokens_generated,
@@ -786,6 +789,7 @@ async fn handle_system(State(ctx): State<ServerContext>) -> Response {
     );
     let hw = ctx.hardware.sample(Some(&telem));
     let dto = build_system_response(SystemResponseInput {
+        residency: snapshot.residency,
         model_id: &ctx.model_id,
         caps: &caps,
         dummy_weights: ctx.worker.is_dummy_weights(),
