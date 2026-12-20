@@ -202,7 +202,7 @@ LoomStatus MuseGlimmerModel::decode_verify_dflash2(MuseSeqState& seq,
   const int32_t RANK = dflash2_.selector_rank;  /* 256 */
 
   if (K == 0u || !dflash2_.enabled || seq.dflash2_ctx_len != start_pos ||
-      start_pos + B > max_ctx || has_sequence_logit_mask(seq.seq_id)) {
+      start_pos + static_cast<int32_t>(K) + 1 + B > max_ctx || has_sequence_logit_mask(seq.seq_id)) {
     int32_t next_tok = cfg_.eos_token_id;
     /* Keep DFlash-2 context KV synchronized across temporary draft_k==0 (e.g. concurrent batches,
      * AdaptiveDraftController backoff/probe) and logit-masked steps so speculative decoding can
@@ -236,7 +236,9 @@ LoomStatus MuseGlimmerModel::decode_verify_dflash2(MuseSeqState& seq,
   if (st != LOOM_OK) return st;
   st = ensure_seq_kv_capacity(seq, start_pos + actual_T);
   if (st != LOOM_OK) return st;
-  st = ensure_dflash2_kv_capacity(seq, start_pos + B);
+  /* Reserve full post-commit capacity (start_pos + max_acc + B) before any sequence mutation
+   * so OOM remains cleanly retryable rather than tripping LOOM_ERR_SEQ_CORRUPT during commit. */
+  st = ensure_dflash2_kv_capacity(seq, start_pos + actual_T + B);
   if (st != LOOM_OK) return st;
   reserve_token_history(seq.token_history, static_cast<size_t>(actual_T));
 

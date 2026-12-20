@@ -766,18 +766,6 @@ __global__ void nvfp4_linear_tm_impl_kernel(
   }
 }
 
-/* Branchless 0-ULP exact E2M1 nibble -> BF16 (low 16 bits) + packed pair -> uint32_t bf16x2. */
-__device__ __forceinline__ uint32_t e2m1_nib_to_bf16_u32(uint32_t nib) {
-  const uint32_t mag = nib & 7u;
-  const uint32_t sign = (nib & 8u) << 12;
-  const uint32_t body = (mag <= 1u) ? (mag * 0x3F00u) : (0x3F00u + (mag << 6));
-  return sign | body;
-}
-
-__device__ __forceinline__ uint32_t e2m1x2_to_bf16x2_fast(uint32_t byte) {
-  return e2m1_nib_to_bf16_u32(byte & 0xFu) | (e2m1_nib_to_bf16_u32((byte >> 4) & 0xFu) << 16);
-}
-
 /* SM120 2-Stage cp.async.cg + BF16 Tensor Core Linear-Scale NVFP4 W4A16 GEMM (TM=16, TN=64, TK=128).
  * 4 warps each own 16 N-rows across ALL 16 M-tokens (2x m16n8k16 MMAs reusing dequantized weights a0..a3,
  * 2x less A/L2 traffic via TN=64, broadcast uint2 SMEM weight loads, bitwise E2M1->BF16, 0 SMEM epilogue, 0 spills!). */
@@ -962,9 +950,9 @@ cudaError_t launch_nvfp4_linear(cudaStream_t stream,
   const bool tc_aligned = (k >= 128 && (k & 127) == 0 &&
       ((reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(b_w)) & 15u) == 0u &&
       (reinterpret_cast<uintptr_t>(b_sf) & 7u) == 0u);
-  /* Use 2-stage cp.async BF16 Tensor Core for M > 8 (all shapes) AND for large dense projections
-   * (N>=4096, K>=4096, e.g. Muse Glimmer 30B) at M=1..8 so K=0 and K=15 share the exact 0-ULP MMA tree! */
-  if (tc_aligned && (m > 8 || (n >= 4096 && k >= 4096))) {
+  /* Gate purely on shape/alignment (independent of m) so every caller preserves strict
+   * bitwise M-invariance across M<=8 vs M>8 (e.g. Qwen4 NVFP4 lm_head at K=2048). */
+  if (tc_aligned && n >= 4096 && k >= 4096) {
     dim3 grid(static_cast<uint32_t>((n + 63) / 64), static_cast<uint32_t>((m + 15) / 16));
     nvfp4_tc_cpasync_m16_n64_kernel<F32Out><<<grid, 128, 0, stream>>>(a, b_w, b_sf, scale2, m, n, k, out);
     return cudaGetLastError();

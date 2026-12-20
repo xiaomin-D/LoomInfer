@@ -712,10 +712,15 @@ mod tests {
     #[test]
     #[ignore = "requires LOOM_TEST_MUSE_DIR pointing to real Muse-Glimmer-1.5 model weights"]
     fn real_muse_glimmer_tokenizer_parity_when_model_present() {
-        let model_dir = match std::env::var("LOOM_TEST_MUSE_DIR") {
-            Ok(v) if !v.is_empty() => PathBuf::from(v),
-            _ => return,
-        };
+        let model_dir = PathBuf::from(
+            std::env::var("LOOM_TEST_MUSE_DIR")
+                .expect("LOOM_TEST_MUSE_DIR must be set when running ignored parity test"),
+        );
+        assert!(
+            model_dir.join("tokenizer.json").exists(),
+            "tokenizer.json missing under {}",
+            model_dir.display()
+        );
         let tok = Tokenizer::from_model_dir(&model_dir).unwrap();
         assert_eq!(tok.dialect_kind(), DialectKind::MuseGlimmer);
         assert_eq!(tok.pre_tokenizer_kind(), PreTokenizerKind::O200kRegex);

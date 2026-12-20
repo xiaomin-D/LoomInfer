@@ -26,12 +26,14 @@ struct MuseQkvgPrepParams {
 struct MuseRmsNormAddParams {
     int rows;
     int dim;
+    int use_vec4;
     float eps;
 };
 
 struct MuseRmsNormAddPrenormParams {
     int rows;
     int dim;
+    int use_vec4;
     float post_eps;
     float pre_eps;
 };
@@ -251,7 +253,7 @@ kernel void muse_rmsnorm_plus1_add_bf16_k(
     device bfloat* rr = inout_res + ulong(row) * ulong(p.dim);
 
     float sq = 0.0f;
-    if ((p.dim & 3) == 0) {
+    if (p.use_vec4 != 0) {
         int d4_n = p.dim >> 2;
         device const bfloat4* xr4 = (device const bfloat4*)xr;
         for (int i = int(tid); i < d4_n; i += 256) {
@@ -305,7 +307,7 @@ kernel void muse_rmsnorm_plus1_add_prenorm_bf16_k(
     device bfloat* oo = out_prenorm + ulong(row) * ulong(p.dim);
     threadgroup float smem[8];
 
-    if ((p.dim & 3) == 0) {
+    if (p.use_vec4 != 0) {
         int d4_n = p.dim >> 2;
         device const bfloat4* xr4 = (device const bfloat4*)xr;
         device const bfloat4* pw4 = (device const bfloat4*)post_w;
@@ -375,7 +377,7 @@ kernel void muse_logit_scale_softcap_f32_k(
     long idx = long(gid);
     if (idx >= p.total_elems) return;
     float v = inout_logits[idx] * p.output_multiplier;
-    if (p.softcap > 0.0f) {
+    if (p.softcap > 0.0f && !isnan(v)) {
         v = p.softcap * tanh(clamp(v / p.softcap, -20.0f, 20.0f));
     }
     inout_logits[idx] = v;

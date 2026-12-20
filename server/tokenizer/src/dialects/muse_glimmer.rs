@@ -30,6 +30,7 @@ pub const MUSE_ATEM_PARAM_BEGIN: &str = "<atem:parameter";
 pub const MUSE_ATEM_PARAM_END: &str = "</atem:parameter>";
 
 const MUSE_PRESERVED_TOKENS: &[&str] = &[MUSE_START_TOKEN, MUSE_MESSAGE_TOKEN, MUSE_EOM_TOKEN];
+const MUSE_THINK_CLOSE_TAGS: &[&str] = &[MUSE_USER_MSG_MARKER];
 
 /// Formatter mirroring `Muse-Glimmer-1.5-30B-NVFP4/chat_template.jinja`.
 pub struct MuseGlimmerChatTemplate;
@@ -189,10 +190,29 @@ fn render_valid_recipients(tools: &[ToolDefinition]) -> String {
     out
 }
 
-fn render_atem_call(out: &mut String, tc: &ToolCall) {
+/// Normalize a canonical tool name (`ns::fn` or bare `fn`) into Muse Glimmer's dot-qualified
+/// wire/prompt representation (`ns.fn` when namespaced, bare `fn` otherwise).
+fn format_muse_tool_name(name: &str, tools: &[ToolDefinition]) -> String {
+    for tool in tools {
+        if tool.matches_name(name) {
+            return match &tool.namespace {
+                Some(ns) if !ns.name.is_empty() => format!("{}.{}", ns.name, tool.name),
+                _ => tool.name.clone(),
+            };
+        }
+    }
+    if name.contains("::") {
+        name.replace("::", ".")
+    } else {
+        name.to_string()
+    }
+}
+
+fn render_atem_call(out: &mut String, tc: &ToolCall, tools: &[ToolDefinition]) {
+    let wire_name = format_muse_tool_name(&tc.name, tools);
     out.push_str(MUSE_ATEM_CALLS_BEGIN);
     out.push_str("\n<atem:invoke name=\"");
-    out.push_str(&esc_attr(&tc.name));
+    out.push_str(&esc_attr(&wire_name));
     out.push_str("\">\n");
     for (k, v) in &tc.arguments {
         out.push_str("<atem:parameter name=\"");
@@ -304,13 +324,13 @@ impl MuseGlimmerChatTemplate {
                     out.push_str(MUSE_EOT_TOKEN);
                 }
                 ChatRole::Tool => {
-                    let tname = resolve_tool_name(messages, msg);
+                    let tname = format_muse_tool_name(resolve_tool_name(messages, msg), tools);
                     out.push_str(MUSE_START_TOKEN);
                     out.push_str("tool ");
-                    out.push_str(&esc_header(tname));
+                    out.push_str(&esc_header(&tname));
                     out.push_str(MUSE_MESSAGE_TOKEN);
                     out.push_str("<tool_output name=\"");
-                    out.push_str(&esc_attr(tname));
+                    out.push_str(&esc_attr(&tname));
                     out.push_str("\">\n");
                     out.push_str(&esc(&msg.content));
                     out.push_str("\n</tool_output>");
@@ -335,11 +355,12 @@ impl MuseGlimmerChatTemplate {
                             out.push_str(MUSE_EOM_TOKEN);
                         }
                         for (tc_idx, tc) in msg.tool_calls.iter().enumerate() {
+                            let wire_name = format_muse_tool_name(&tc.name, tools);
                             out.push_str(MUSE_START_TOKEN);
                             out.push_str("assistant to=");
-                            out.push_str(&esc_header(&tc.name));
+                            out.push_str(&esc_header(&wire_name));
                             out.push_str(MUSE_MESSAGE_TOKEN);
-                            render_atem_call(&mut out, tc);
+                            render_atem_call(&mut out, tc, tools);
                             if tc_idx + 1 == msg.tool_calls.len() {
                                 out.push_str(end_token);
                             } else {
@@ -387,6 +408,14 @@ impl ChatDialect for MuseGlimmerChatTemplate {
 
     fn think_tags(&self) -> (&'static str, &'static str) {
         ("to=self<|message|>", MUSE_USER_MSG_MARKER)
+    }
+
+    fn think_close_tags(&self) -> &'static [&'static str] {
+        MUSE_THINK_CLOSE_TAGS
+    }
+
+    fn requires_thinking_prefix_for_structured_tools(&self) -> bool {
+        true
     }
 
     fn preserved_markup_tokens(&self) -> &'static [&'static str] {

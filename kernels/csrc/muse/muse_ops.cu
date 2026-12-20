@@ -11,49 +11,8 @@ using namespace loom_kernel_cuda;
 using namespace loom_kernel_qwen4;
 
 /* ============================================================================
- * 0. Local NVFP4 / E2M1 / UE4M3 Helpers (0-spill, SM120)
+ * 0. Local NVFP4 Quantization Helper (reuses common/cuda_utils.cuh & qwen4_common.cuh)
  * ============================================================================ */
-
-__device__ __forceinline__ uint32_t muse_e2m1_nib_to_bf16_u32(uint32_t nib) {
-  const uint32_t mag = nib & 7u;
-  const uint32_t sign = (nib & 8u) << 12;
-  const uint32_t body = (mag <= 1u) ? (mag * 0x3F00u) : (0x3F00u + (mag << 6));
-  return sign | body;
-}
-
-__device__ __forceinline__ uint32_t muse_e2m1x2_to_bf16x2(uint32_t byte) {
-  return muse_e2m1_nib_to_bf16_u32(byte & 0xFu) |
-         (muse_e2m1_nib_to_bf16_u32((byte >> 4) & 0xFu) << 16);
-}
-
-__device__ __forceinline__ uint8_t muse_encode_ue4m3_rn(float val) {
-  if (!(val > 0.0f)) return 0u;
-  if (val >= 448.0f) return 0x7Eu;
-  __nv_fp8_e4m3 f = __nv_fp8_e4m3(val);
-  const uint8_t bits = f.__x & 0x7Fu;
-  return (bits == 0x7Fu) ? 0x7Eu : bits;
-}
-
-__device__ __forceinline__ float muse_decode_ue4m3(uint8_t bits) {
-  __nv_fp8_e4m3 f;
-  f.__x = bits & 0x7Fu;
-  return static_cast<float>(f);
-}
-
-__device__ __forceinline__ uint8_t muse_encode_e2m1_rn(float val) {
-  const uint8_t sign = (val < 0.0f) ? 8u : 0u;
-  const float a = fabsf(val);
-  uint8_t mag = 0u;
-  if (a <= 0.25f) mag = 0u;
-  else if (a < 0.75f) mag = 1u;
-  else if (a <= 1.25f) mag = 2u;
-  else if (a < 1.75f) mag = 3u;
-  else if (a <= 2.5f) mag = 4u;
-  else if (a < 3.5f) mag = 5u;
-  else if (a <= 5.0f) mag = 6u;
-  else mag = 7u;
-  return static_cast<uint8_t>(sign | mag);
-}
 
 __device__ __forceinline__ void muse_quant_pack_blk16_halfwarp(
     float v,
@@ -69,10 +28,10 @@ __device__ __forceinline__ void muse_quant_pack_blk16_halfwarp(
   for (int off = 8; off > 0; off >>= 1) {
     amax = fmaxf(amax, __shfl_xor_sync(hw_mask, amax, off));
   }
-  const uint8_t sf_u8 = muse_encode_ue4m3_rn(amax * inv_6_in);
-  const float sf_full = muse_decode_ue4m3(sf_u8) * safe_in;
+  const uint8_t sf_u8 = encode_ue4m3_rn_dev(amax * inv_6_in);
+  const float sf_full = decode_ue4m3_dev(sf_u8) * safe_in;
   const float inv_sf = (sf_full > 0.0f) ? (1.0f / sf_full) : 0.0f;
-  const uint32_t nib = static_cast<uint32_t>(muse_encode_e2m1_rn(v * inv_sf));
+  const uint32_t nib = static_cast<uint32_t>(encode_e2m1_rn_dev(v * inv_sf));
   const uint32_t mate = __shfl_xor_sync(hw_mask, nib, 1);
   if ((hlane & 1) == 0) {
     dst_fp4_8b[hlane >> 1] = static_cast<uint8_t>((nib & 0x0Fu) | ((mate & 0x0Fu) << 4));
@@ -497,7 +456,7 @@ __global__ void logit_scale_softcap_f32_kernel(
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * 256LL + static_cast<int64_t>(threadIdx.x);
   if (idx >= total_elems) return;
   float v = inout_logits[idx] * output_multiplier;
-  if (softcap > 0.0f) {
+  if (softcap > 0.0f && !isnan(v)) {
     const float x = fmaxf(-20.0f, fminf(20.0f, v / softcap));
     v = softcap * tanhf(x);
   }
@@ -883,8 +842,8 @@ __device__ __forceinline__ void muse_mma_m16n8k16_f16_acc(
 __device__ __forceinline__ uint32_t muse_bf16x2_to_f16x2_clamp(uint32_t u) {
   const __nv_bfloat162 b = *reinterpret_cast<const __nv_bfloat162*>(&u);
   float2 f = __bfloat1622float2(b);
-  f.x = fminf(fmaxf(f.x, -65504.0f), 65504.0f);
-  f.y = fminf(fmaxf(f.y, -65504.0f), 65504.0f);
+  if (!isnan(f.x)) f.x = fminf(fmaxf(f.x, -65504.0f), 65504.0f);
+  if (!isnan(f.y)) f.y = fminf(fmaxf(f.y, -65504.0f), 65504.0f);
   const __half2 h = __float22half2_rn(f);
   return *reinterpret_cast<const uint32_t*>(&h);
 }
@@ -1095,10 +1054,10 @@ __global__ void muse_w4a16_tk128_bankfree_sk_kernel(
       const float sc_hi = decode_e4m3_dev(static_cast<uint8_t>((sfh_w >> sh) & 0xFFu));
       const uint2 w8_lo = *reinterpret_cast<const uint2*>(&Bs[cur][row_lo][g << 3]);
       const uint2 w8_hi = *reinterpret_cast<const uint2*>(&Bs[cur][row_hi][g << 3]);
-      const uint32_t a0 = muse_e2m1x2_to_bf16x2((w8_lo.x >> shift8) & 0xFFu);
-      const uint32_t a1 = muse_e2m1x2_to_bf16x2((w8_hi.x >> shift8) & 0xFFu);
-      const uint32_t a2 = muse_e2m1x2_to_bf16x2((w8_lo.y >> shift8) & 0xFFu);
-      const uint32_t a3 = muse_e2m1x2_to_bf16x2((w8_hi.y >> shift8) & 0xFFu);
+      const uint32_t a0 = e2m1x2_to_bf16x2_fast((w8_lo.x >> shift8) & 0xFFu);
+      const uint32_t a1 = e2m1x2_to_bf16x2_fast((w8_hi.x >> shift8) & 0xFFu);
+      const uint32_t a2 = e2m1x2_to_bf16x2_fast((w8_lo.y >> shift8) & 0xFFu);
+      const uint32_t a3 = e2m1x2_to_bf16x2_fast((w8_hi.y >> shift8) & 0xFFu);
       const int kk = (g << 4) + (t4 << 1);
       {
         const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&As[cur][gid][kk]);
@@ -1410,14 +1369,22 @@ __global__ void muse_w4a4_sm120_smemA_m16_sk_kernel(
 }
 
 bool device_supports_sm120() {
-  static const bool kSm120 = []() {
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) return false;
-    int major = 0;
-    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
-    return major >= 12;
-  }();
-  return kSm120;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
+  static std::atomic<int8_t> kSm120ByDev[64]{};
+  if (dev < 64) {
+    const int8_t cached = kSm120ByDev[dev].load(std::memory_order_relaxed);
+    if (cached != 0) return cached == 2;
+  }
+  int major = 0;
+  if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+    return false;
+  }
+  const bool ok = (major >= 12);
+  if (dev < 64) {
+    kSm120ByDev[dev].store(ok ? 2 : 1, std::memory_order_relaxed);
+  }
+  return ok;
 }
 
 }  // namespace loom_kernel_muse
@@ -1441,6 +1408,11 @@ int32_t loom_dev_muse_nvfp4_embed_lookup_bf16(
       num_tokens <= 0 || vocab_size <= 0 || hidden_dim <= 0 || (hidden_dim & 15) != 0) {
     return -1;
   }
+  if ((reinterpret_cast<uintptr_t>(embed_nvfp4) & 7u) != 0u ||
+      (reinterpret_cast<uintptr_t>(token_ids_dev) & 3u) != 0u ||
+      ((reinterpret_cast<uintptr_t>(out_bf16) | reinterpret_cast<uintptr_t>(out_raw_bf16_opt)) & 1u) != 0u) {
+    return -1;
+  }
   loom_kernel_muse::nvfp4_embed_lookup_bf16_kernel<<<
       static_cast<uint32_t>(num_tokens), 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const uint8_t*>(embed_nvfp4),
@@ -1462,6 +1434,12 @@ int32_t loom_dev_muse_qkvg_prep_bf16(void* stream, const LoomMuseQkvgPrepDesc* d
       !desc->gate_out_bf16 || !desc->k_cache_bf16 || !desc->v_cache_bf16 ||
       desc->num_tokens <= 0 || desc->num_q_heads <= 0 || desc->num_kv_heads <= 0 ||
       desc->head_dim != 128 || desc->ring_cap < 0) {
+    return -1;
+  }
+  if (((reinterpret_cast<uintptr_t>(desc->fused_qkvg_bf16) | reinterpret_cast<uintptr_t>(desc->q_out_bf16) |
+        reinterpret_cast<uintptr_t>(desc->gate_out_bf16) | reinterpret_cast<uintptr_t>(desc->k_cache_bf16) |
+        reinterpret_cast<uintptr_t>(desc->v_cache_bf16)) & 7u) != 0u ||
+      (reinterpret_cast<uintptr_t>(desc->pos_dev) & 3u) != 0u) {
     return -1;
   }
   const int32_t total_units = 2 * desc->num_q_heads + 2 * desc->num_kv_heads;

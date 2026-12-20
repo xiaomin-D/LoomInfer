@@ -10,7 +10,6 @@
 //!   + per-decoder state cache.
 
 use crate::bpe::Tokenizer;
-use crate::dialects::ALL_THINK_CLOSE_TAGS;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -1838,7 +1837,7 @@ fn step_branches(schema: &CompiledSchema, branches: &[ParserState], b: u8) -> Ve
 // Stateful Per-Sequence Constrained JSON / JSON-Schema Decoder
 
 enum DecoderPhase {
-    /// Free generation until a closing thinking tag (`ALL_THINK_CLOSE_TAGS`).
+    /// Free generation until a closing thinking tag for the active dialect.
     Thinking { tail: Vec<u8> },
     /// Active strict JSON-Schema token masking.
     Json,
@@ -2028,8 +2027,9 @@ impl JsonConstrainedDecoder {
         let tid = token_id as u32;
         match &mut self.phase {
             DecoderPhase::Thinking { tail } => {
+                let close_tags = tokenizer.dialect().think_close_tags();
                 if let Some((content, _)) = tokenizer.added_token_info(tid) {
-                    if ALL_THINK_CLOSE_TAGS.contains(&content) {
+                    if close_tags.contains(&content) {
                         self.phase = DecoderPhase::Json;
                         return true;
                     }
@@ -2040,7 +2040,7 @@ impl JsonConstrainedDecoder {
                 // Match close tags anywhere in `tail` so BPE tokens like `"</think>\n{"` transition
                 // immediately and feed any trailing JSON bytes into the schema parser.
                 let mut found_tag: Option<(usize, usize)> = None;
-                for &tag_str in ALL_THINK_CLOSE_TAGS {
+                for &tag_str in close_tags {
                     let tag = tag_str.as_bytes();
                     if let Some(pos) = tail.windows(tag.len()).position(|w| w == tag) {
                         if found_tag.is_none_or(|(best, _)| pos < best) {
@@ -2762,5 +2762,33 @@ mod tests {
         assert!(!is_allowed(&m_root, b'a' as u32));
         assert!(dec.advance_bytes(b"{\"answer\":42}"));
         assert!(dec.is_complete());
+    }
+
+    #[test]
+    fn non_muse_tokenizer_ignores_muse_user_marker_in_thinking_phase() {
+        let tok = make_test_tokenizer();
+        let schema_json = parse_json(
+            r#"{
+              "type": "object",
+              "properties": {"ok": {"type": "boolean"}},
+              "required": ["ok"],
+              "additionalProperties": false
+            }"#,
+        )
+        .unwrap();
+        let schema = Arc::new(CompiledSchema::compile(&schema_json, true).unwrap());
+        let mut dec = JsonConstrainedDecoder::new(tok.schema_vocab_index(), schema, true);
+        assert!(dec.is_in_thinking_phase());
+        for &b in b"discussing to=user<|message|> inside thinking" {
+            assert!(dec.advance_token(&tok, i32::from(b)));
+        }
+        assert!(
+            dec.is_in_thinking_phase(),
+            "non-Muse tokenizer must not exit Thinking phase on Muse marker"
+        );
+        for &b in b"</think>" {
+            assert!(dec.advance_token(&tok, i32::from(b)));
+        }
+        assert!(!dec.is_in_thinking_phase());
     }
 }

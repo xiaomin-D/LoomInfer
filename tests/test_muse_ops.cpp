@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -312,6 +313,45 @@ void test_rmsnorm_plus1_add(void* stream, const LoomExtMuseOps* muse) {
       check_close("rmsnorm_plus1_add", bf16_to_f32_host(got[idx]), ref, 2.5e-2f);
     }
   }
+
+  /* Verify misaligned sub-buffer offset (+2 bytes) safely takes scalar path instead of faulting. */
+  {
+    constexpr int32_t m_dim = 64;
+    std::vector<uint16_t> mx(m_dim + 1), mw(m_dim + 1), mres(m_dim + 1);
+    for (int32_t i = 0; i < m_dim + 1; ++i) {
+      mx[i] = f32_bits_bf16(0.25f * std::sin(static_cast<float>(i)));
+      mw[i] = f32_bits_bf16(0.1f * std::cos(static_cast<float>(i)));
+      mres[i] = f32_bits_bf16(-0.5f + 0.02f * static_cast<float>(i));
+    }
+    DevBuf dx, dw, dr;
+    dx.upload(mx.data(), mx.size() * sizeof(uint16_t));
+    dw.upload(mw.data(), mw.size() * sizeof(uint16_t));
+    dr.upload(mres.data(), mres.size() * sizeof(uint16_t));
+    const void* x_off = static_cast<const uint8_t*>(dx.ptr) + 2u;
+    const void* w_off = static_cast<const uint8_t*>(dw.ptr) + 2u;
+    void* r_off = static_cast<uint8_t*>(dr.ptr) + 2u;
+    if (muse->rmsnorm_plus1_add_bf16(stream, x_off, w_off, 1, m_dim, eps, r_off) != 0 ||
+        loom_cuda_stream_sync(stream) != 0) {
+      std::fprintf(stderr, "FAIL [rmsnorm_plus1_add_unaligned]: launch/sync failed\n");
+      ++g_fail;
+    } else {
+      std::vector<uint16_t> mgot(m_dim + 1);
+      d2h(stream, dr, mgot.data(), mgot.size() * sizeof(uint16_t));
+      double ss = 0.0;
+      for (int32_t c = 0; c < m_dim; ++c) {
+        const double xv = static_cast<double>(bf16_to_f32_host(mx[c + 1]));
+        ss += xv * xv;
+      }
+      const double inv_rms = 1.0 / std::sqrt(ss / static_cast<double>(m_dim) + static_cast<double>(eps));
+      for (int32_t c = 0; c < m_dim; ++c) {
+        const double xv = static_cast<double>(bf16_to_f32_host(mx[c + 1]));
+        const double wv = 1.0 + static_cast<double>(bf16_to_f32_host(mw[c + 1]));
+        const float normed = bf16_to_f32_host(f32_bits_bf16(static_cast<float>(xv * inv_rms * wv)));
+        const float ref = bf16_to_f32_host(mres[c + 1]) + normed;
+        check_close("rmsnorm_plus1_add_unaligned", bf16_to_f32_host(mgot[c + 1]), ref, 2.5e-2f);
+      }
+    }
+  }
 }
 
 void test_logit_scale_softcap(void* stream, const LoomExtMuseOps* muse) {
@@ -322,7 +362,8 @@ void test_logit_scale_softcap(void* stream, const LoomExtMuseOps* muse) {
 
   std::vector<float> h_in(static_cast<size_t>(rows) * vocab);
   for (size_t i = 0; i < h_in.size(); ++i) {
-    if (i % 97 == 0) h_in[i] = 15000.0f;
+    if (i == 7 || i == 512) h_in[i] = std::numeric_limits<float>::quiet_NaN();
+    else if (i % 97 == 0) h_in[i] = 15000.0f;
     else if (i % 97 == 1) h_in[i] = -15000.0f;
     else h_in[i] = std::sin(static_cast<float>(i) * 0.11f) * 2000.0f;
   }
@@ -344,6 +385,14 @@ void test_logit_scale_softcap(void* stream, const LoomExtMuseOps* muse) {
   d2h(stream, d_nocap, got_nocap.data(), got_nocap.size() * sizeof(float));
 
   for (size_t i = 0; i < h_in.size(); ++i) {
+    if (std::isnan(h_in[i])) {
+      if (!std::isnan(got_cap[i]) || !std::isnan(got_nocap[i])) {
+        std::fprintf(stderr, "FAIL [logit_softcap_nan]: idx=%zu cap=%f nocap=%f (expected NaN)\n",
+                     i, got_cap[i], got_nocap[i]);
+        ++g_fail;
+      }
+      continue;
+    }
     const double scaled = static_cast<double>(h_in[i]) * static_cast<double>(mult);
     const double capped = static_cast<double>(cap) * std::tanh(scaled / static_cast<double>(cap));
     check_close("logit_softcap", got_cap[i], static_cast<float>(capped), 1e-4f);
@@ -352,84 +401,116 @@ void test_logit_scale_softcap(void* stream, const LoomExtMuseOps* muse) {
 }
 
 void test_nvfp4_linear_0ulp_m_invariance(void* stream, const LoomExtQwen4Ops* q4) {
-  constexpr int32_t N = 4096;
-  constexpr int32_t K = 4096;
+  struct Shape { int32_t N; int32_t K; };
+  /* Verify both large dense projections (N>=4096, K>=4096) AND smaller shared-caller shapes
+   * (e.g. Qwen4 K=2048 < 4096) preserve strict bitwise 0-ULP M-invariance across M=1, 8, 9, 16. */
+  const Shape shapes[2] = {{4096, 4096}, {1280, 2048}};
   constexpr int32_t M_BIG = 16;
   constexpr float scale2 = 0.0078125f;
 
-  std::vector<uint16_t> h_a(static_cast<size_t>(M_BIG) * K);
-  for (int32_t m = 0; m < M_BIG; ++m) {
-    for (int32_t k = 0; k < K; ++k) {
-      const float v = std::sin(static_cast<float>(m * 131 + k) * 0.007f) * 0.5f;
-      h_a[static_cast<size_t>(m) * K + k] = f32_bits_bf16(v);
+  for (const auto& sh : shapes) {
+    const int32_t N = sh.N;
+    const int32_t K = sh.K;
+
+    std::vector<uint16_t> h_a(static_cast<size_t>(M_BIG) * K);
+    for (int32_t m = 0; m < M_BIG; ++m) {
+      for (int32_t k = 0; k < K; ++k) {
+        const float v = std::sin(static_cast<float>(m * 131 + k) * 0.007f) * 0.5f;
+        h_a[static_cast<size_t>(m) * K + k] = f32_bits_bf16(v);
+      }
     }
-  }
-  std::vector<uint8_t> h_bw(static_cast<size_t>(N) * (K / 2));
-  std::vector<uint8_t> h_bsf(static_cast<size_t>(N) * (K / 16));
-  for (int32_t n = 0; n < N; ++n) {
-    for (int32_t kb = 0; kb < K / 2; ++kb) {
-      const uint8_t lo = static_cast<uint8_t>((n * 5 + kb * 3 + 1) & 0x0Fu);
-      const uint8_t hi = static_cast<uint8_t>((n * 7 + kb * 11 + 2) & 0x0Fu);
-      h_bw[static_cast<size_t>(n) * (K / 2) + kb] = static_cast<uint8_t>(lo | (hi << 4));
+    std::vector<uint8_t> h_bw(static_cast<size_t>(N) * (K / 2));
+    std::vector<uint8_t> h_bsf(static_cast<size_t>(N) * (K / 16));
+    for (int32_t n = 0; n < N; ++n) {
+      for (int32_t kb = 0; kb < K / 2; ++kb) {
+        const uint8_t lo = static_cast<uint8_t>((n * 5 + kb * 3 + 1) & 0x0Fu);
+        const uint8_t hi = static_cast<uint8_t>((n * 7 + kb * 11 + 2) & 0x0Fu);
+        h_bw[static_cast<size_t>(n) * (K / 2) + kb] = static_cast<uint8_t>(lo | (hi << 4));
+      }
+      for (int32_t sb = 0; sb < K / 16; ++sb) {
+        const float sv = 0.25f + 0.125f * static_cast<float>((n + sb * 5) % 7);
+        h_bsf[static_cast<size_t>(n) * (K / 16) + sb] = encode_fp8_e4m3_simple(sv);
+      }
     }
-    for (int32_t sb = 0; sb < K / 16; ++sb) {
-      const float sv = 0.25f + 0.125f * static_cast<float>((n + sb * 5) % 7);
-      h_bsf[static_cast<size_t>(n) * (K / 16) + sb] = encode_fp8_e4m3_simple(sv);
+
+    DevBuf d_a, d_bw, d_bsf;
+    DevBuf d_bf16_m1, d_bf16_m8, d_bf16_m9, d_bf16_m16;
+    DevBuf d_f32_m1, d_f32_m8, d_f32_m9, d_f32_m16;
+    d_a.upload(h_a.data(), h_a.size() * sizeof(uint16_t));
+    d_bw.upload(h_bw.data(), h_bw.size());
+    d_bsf.upload(h_bsf.data(), h_bsf.size());
+    d_bf16_m1.alloc(static_cast<size_t>(N) * sizeof(uint16_t));
+    d_bf16_m8.alloc(static_cast<size_t>(8) * N * sizeof(uint16_t));
+    d_bf16_m9.alloc(static_cast<size_t>(9) * N * sizeof(uint16_t));
+    d_bf16_m16.alloc(static_cast<size_t>(M_BIG) * N * sizeof(uint16_t));
+    d_f32_m1.alloc(static_cast<size_t>(N) * sizeof(float));
+    d_f32_m8.alloc(static_cast<size_t>(8) * N * sizeof(float));
+    d_f32_m9.alloc(static_cast<size_t>(9) * N * sizeof(float));
+    d_f32_m16.alloc(static_cast<size_t>(M_BIG) * N * sizeof(float));
+
+    if (q4->nvfp4_linear_bf16(stream, d_a.ptr, d_bw.ptr, d_bsf.ptr, scale2, 1, N, K, d_bf16_m1.ptr) != 0 ||
+        q4->nvfp4_linear_bf16(stream, d_a.ptr, d_bw.ptr, d_bsf.ptr, scale2, 8, N, K, d_bf16_m8.ptr) != 0 ||
+        q4->nvfp4_linear_bf16(stream, d_a.ptr, d_bw.ptr, d_bsf.ptr, scale2, 9, N, K, d_bf16_m9.ptr) != 0 ||
+        q4->nvfp4_linear_bf16(stream, d_a.ptr, d_bw.ptr, d_bsf.ptr, scale2, M_BIG, N, K, d_bf16_m16.ptr) != 0 ||
+        q4->nvfp4_linear_f32out(stream, d_a.ptr, d_bw.ptr, d_bsf.ptr, scale2, 1, N, K,
+                                static_cast<float*>(d_f32_m1.ptr)) != 0 ||
+        q4->nvfp4_linear_f32out(stream, d_a.ptr, d_bw.ptr, d_bsf.ptr, scale2, 8, N, K,
+                                static_cast<float*>(d_f32_m8.ptr)) != 0 ||
+        q4->nvfp4_linear_f32out(stream, d_a.ptr, d_bw.ptr, d_bsf.ptr, scale2, 9, N, K,
+                                static_cast<float*>(d_f32_m9.ptr)) != 0 ||
+        q4->nvfp4_linear_f32out(stream, d_a.ptr, d_bw.ptr, d_bsf.ptr, scale2, M_BIG, N, K,
+                                static_cast<float*>(d_f32_m16.ptr)) != 0 ||
+        loom_cuda_stream_sync(stream) != 0) {
+      std::fprintf(stderr, "FAIL [nvfp4_linear_0ulp(N=%d,K=%d)]: launch/sync failed\n", N, K);
+      ++g_fail;
+      return;
     }
-  }
 
-  DevBuf d_a, d_bw, d_bsf, d_bf16_m1, d_bf16_m16, d_f32_m1, d_f32_m16;
-  d_a.upload(h_a.data(), h_a.size() * sizeof(uint16_t));
-  d_bw.upload(h_bw.data(), h_bw.size());
-  d_bsf.upload(h_bsf.data(), h_bsf.size());
-  d_bf16_m1.alloc(static_cast<size_t>(N) * sizeof(uint16_t));
-  d_bf16_m16.alloc(static_cast<size_t>(M_BIG) * N * sizeof(uint16_t));
-  d_f32_m1.alloc(static_cast<size_t>(N) * sizeof(float));
-  d_f32_m16.alloc(static_cast<size_t>(M_BIG) * N * sizeof(float));
+    std::vector<uint16_t> bf16_m1(N), bf16_m8(static_cast<size_t>(8) * N),
+        bf16_m9(static_cast<size_t>(9) * N), bf16_m16(static_cast<size_t>(M_BIG) * N);
+    std::vector<float> f32_m1(N), f32_m8(static_cast<size_t>(8) * N),
+        f32_m9(static_cast<size_t>(9) * N), f32_m16(static_cast<size_t>(M_BIG) * N);
+    d2h(stream, d_bf16_m1, bf16_m1.data(), bf16_m1.size() * sizeof(uint16_t));
+    d2h(stream, d_bf16_m8, bf16_m8.data(), bf16_m8.size() * sizeof(uint16_t));
+    d2h(stream, d_bf16_m9, bf16_m9.data(), bf16_m9.size() * sizeof(uint16_t));
+    d2h(stream, d_bf16_m16, bf16_m16.data(), bf16_m16.size() * sizeof(uint16_t));
+    d2h(stream, d_f32_m1, f32_m1.data(), f32_m1.size() * sizeof(float));
+    d2h(stream, d_f32_m8, f32_m8.data(), f32_m8.size() * sizeof(float));
+    d2h(stream, d_f32_m9, f32_m9.data(), f32_m9.size() * sizeof(float));
+    d2h(stream, d_f32_m16, f32_m16.data(), f32_m16.size() * sizeof(float));
 
-  if (q4->nvfp4_linear_bf16(stream, d_a.ptr, d_bw.ptr, d_bsf.ptr, scale2, 1, N, K, d_bf16_m1.ptr) != 0 ||
-      q4->nvfp4_linear_bf16(stream, d_a.ptr, d_bw.ptr, d_bsf.ptr, scale2, M_BIG, N, K, d_bf16_m16.ptr) != 0 ||
-      q4->nvfp4_linear_f32out(stream, d_a.ptr, d_bw.ptr, d_bsf.ptr, scale2, 1, N, K,
-                              static_cast<float*>(d_f32_m1.ptr)) != 0 ||
-      q4->nvfp4_linear_f32out(stream, d_a.ptr, d_bw.ptr, d_bsf.ptr, scale2, M_BIG, N, K,
-                              static_cast<float*>(d_f32_m16.ptr)) != 0 ||
-      loom_cuda_stream_sync(stream) != 0) {
-    std::fprintf(stderr, "FAIL [nvfp4_linear_0ulp]: launch/sync failed\n");
-    ++g_fail;
-    return;
-  }
-
-  std::vector<uint16_t> bf16_m1(N), bf16_m16(static_cast<size_t>(M_BIG) * N);
-  std::vector<float> f32_m1(N), f32_m16(static_cast<size_t>(M_BIG) * N);
-  d2h(stream, d_bf16_m1, bf16_m1.data(), bf16_m1.size() * sizeof(uint16_t));
-  d2h(stream, d_bf16_m16, bf16_m16.data(), bf16_m16.size() * sizeof(uint16_t));
-  d2h(stream, d_f32_m1, f32_m1.data(), f32_m1.size() * sizeof(float));
-  d2h(stream, d_f32_m16, f32_m16.data(), f32_m16.size() * sizeof(float));
-
-  int bf16_mismatches = 0;
-  int f32_mismatches = 0;
-  for (int32_t n = 0; n < N; ++n) {
-    if (bf16_m1[n] != bf16_m16[n]) ++bf16_mismatches;
-    if (f32_to_u32(f32_m1[n]) != f32_to_u32(f32_m16[n])) ++f32_mismatches;
-  }
-  if (bf16_mismatches > 0 || f32_mismatches > 0) {
-    std::fprintf(stderr, "FAIL [nvfp4_linear_0ulp]: bf16_mismatches=%d f32_mismatches=%d (N=%d K=%d)\n",
-                 bf16_mismatches, f32_mismatches, N, K);
-    ++g_fail;
-  }
-
-  // Spot-check first 16 output columns of row 0 against FP64 CPU reference.
-  for (int32_t n = 0; n < 16; ++n) {
-    double acc = 0.0;
-    for (int32_t k = 0; k < K; ++k) {
-      const double av = static_cast<double>(bf16_to_f32_host(h_a[k]));
-      const uint8_t packed = h_bw[static_cast<size_t>(n) * (K / 2) + (k / 2)];
-      const uint8_t nib = (k & 1) ? ((packed >> 4) & 0x0Fu) : (packed & 0x0Fu);
-      const float sf = decode_fp8_e4m3_ref(h_bsf[static_cast<size_t>(n) * (K / 16) + (k / 16)]);
-      acc += av * static_cast<double>(kE2M1Lut[nib]) * static_cast<double>(sf) * static_cast<double>(scale2);
+    int bf16_mismatches = 0;
+    int f32_mismatches = 0;
+    for (int32_t n = 0; n < N; ++n) {
+      if (bf16_m1[n] != bf16_m16[n]) ++bf16_mismatches;
+      if (f32_to_u32(f32_m1[n]) != f32_to_u32(f32_m16[n])) ++f32_mismatches;
     }
-    check_close("nvfp4_linear_f32_ref", f32_m1[n], static_cast<float>(acc), 5e-2f);
-    check_close("nvfp4_linear_bf16_ref", bf16_to_f32_host(bf16_m1[n]), static_cast<float>(acc), 1.5e-1f);
+    for (size_t i = 0; i < static_cast<size_t>(8) * N; ++i) {
+      if (bf16_m8[i] != bf16_m9[i] || bf16_m8[i] != bf16_m16[i]) ++bf16_mismatches;
+      if (f32_to_u32(f32_m8[i]) != f32_to_u32(f32_m9[i]) ||
+          f32_to_u32(f32_m8[i]) != f32_to_u32(f32_m16[i])) {
+        ++f32_mismatches;
+      }
+    }
+    if (bf16_mismatches > 0 || f32_mismatches > 0) {
+      std::fprintf(stderr, "FAIL [nvfp4_linear_0ulp]: bf16_mismatches=%d f32_mismatches=%d (N=%d K=%d)\n",
+                   bf16_mismatches, f32_mismatches, N, K);
+      ++g_fail;
+    }
+
+    // Spot-check first 16 output columns of row 0 against FP64 CPU reference.
+    for (int32_t n = 0; n < 16; ++n) {
+      double acc = 0.0;
+      for (int32_t k = 0; k < K; ++k) {
+        const double av = static_cast<double>(bf16_to_f32_host(h_a[k]));
+        const uint8_t packed = h_bw[static_cast<size_t>(n) * (K / 2) + (k / 2)];
+        const uint8_t nib = (k & 1) ? ((packed >> 4) & 0x0Fu) : (packed & 0x0Fu);
+        const float sf = decode_fp8_e4m3_ref(h_bsf[static_cast<size_t>(n) * (K / 16) + (k / 16)]);
+        acc += av * static_cast<double>(kE2M1Lut[nib]) * static_cast<double>(sf) * static_cast<double>(scale2);
+      }
+      check_close("nvfp4_linear_f32_ref", f32_m1[n], static_cast<float>(acc), 5e-2f);
+      check_close("nvfp4_linear_bf16_ref", bf16_to_f32_host(bf16_m1[n]), static_cast<float>(acc), 1.5e-1f);
+    }
   }
 }
 
@@ -715,6 +796,37 @@ void test_nvfp4_w4a16_sk_0ulp(void* stream, const LoomExtMuseOps* muse) {
             : bf16_to_f32_host(reinterpret_cast<const uint16_t*>(ref16.data())[idx]);
         const float tol = std::max(0.2f, 0.02f * std::fabs(static_cast<float>(acc)));
         check_close(sc.name, got_v, static_cast<float>(acc), tol);
+      }
+    }
+  }
+
+  /* Verify NaN activation propagates as NaN through W4A16 (never silently clamped to +65504). */
+  {
+    constexpr int32_t N = 64;
+    constexpr int32_t K = 256;
+    std::vector<uint16_t> h_a(K, f32_bits_bf16(0.25f));
+    h_a[3] = 0x7FC0u;  // BF16 quiet NaN
+    std::vector<uint8_t> h_bw(static_cast<size_t>(N) * (K / 2), 0x22u);
+    std::vector<uint8_t> h_bsf(static_cast<size_t>(N) * (K / 16), encode_fp8_e4m3_simple(1.0f));
+    DevBuf d_a, d_bw, d_bsf, d_out;
+    d_a.upload(h_a.data(), h_a.size() * sizeof(uint16_t));
+    d_bw.upload(h_bw.data(), h_bw.size());
+    d_bsf.upload(h_bsf.data(), h_bsf.size());
+    d_out.alloc(static_cast<size_t>(N) * sizeof(float));
+    if (muse->nvfp4_w4a16_linear_sk(stream, d_a.ptr, d_bw.ptr, d_bsf.ptr, 1.0f,
+                                    1, N, K, 1, /*f32_out=*/1, nullptr, d_out.ptr) != 0 ||
+        loom_cuda_stream_sync(stream) != 0) {
+      std::fprintf(stderr, "FAIL [nvfp4_w4a16_nan]: launch/sync failed\n");
+      ++g_fail;
+    } else {
+      std::vector<float> got(N);
+      d2h(stream, d_out, got.data(), got.size() * sizeof(float));
+      for (int32_t n = 0; n < N; ++n) {
+        if (!std::isnan(got[n])) {
+          std::fprintf(stderr, "FAIL [nvfp4_w4a16_nan]: col=%d got=%f (expected NaN)\n", n, got[n]);
+          ++g_fail;
+          break;
+        }
       }
     }
   }

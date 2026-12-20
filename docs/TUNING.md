@@ -58,7 +58,7 @@ User-facing runtime configuration backed by `loom.toml` and/or supported environ
 | `LOOM_CACHE_DIR` | `engine` | `auto` | — | Override user cache root directory for persistent hotset and Engram map files (never falls back to /tmp). |
 | `LOOM_CUDA_DEVICE` | `engine` | `0` | `engine.device_id` | Select GPU device index (overridden by CLI `--device`). |
 | `LOOM_CUDA_GRAPH` | `engine` | `1` | `engine.cuda_graph` | Enable CUDA Graph capture/replay for decode and drafter paths (`0` disables). |
-| `LOOM_DFLASH2_DIR` | `qwen4` | `auto` | `qwen4.dflash2_dir` | Explicit directory path for a Qwen4 DFlash2 speculative draft model. |
+| `LOOM_DFLASH2_DIR` | `qwen4`, `muse` | `auto` | `qwen4.dflash2_dir` | Explicit directory path for a Qwen4 or Muse Glimmer 1.5 DFlash2 speculative draft model. |
 | `LOOM_DSV41_1LA` | `dsv41` | `auto` | `dsv41.l1_lookahead` | Maximum 1-layer-ahead L2-to-L1 expert prefetch width (0..16, clamped to 3 active slots at runtime) for DeepSeek-V4.1. |
 | `LOOM_DSV41_DSPARK` | `dsv41` | `1` | `dsv41.dspark` | Enable DeepSeek-V4.1 DSpark speculative drafter (`0` disables). |
 | `LOOM_DSV41_L3_LOOKAHEAD_K` | `dsv41` | `auto` | `dsv41.l3_lookahead_k` | Number of experts prefetched per layer from L3 NVMe into L2 RAM for DeepSeek-V4.1 (0..16). |
@@ -80,7 +80,7 @@ User-facing runtime configuration backed by `loom.toml` and/or supported environ
 | `LOOM_PREFIX_CACHE_GIB` | `engine` | `auto` | `engine.prefix_cache_gib` | Host RAM budget in GiB for the Radix KV prefix cache (`0` disables). |
 | `LOOM_QWEN4_BATCH_MIN_B` | `qwen4` | `4` | `qwen4.batch_min_b` | Minimum active batch size to enter Qwen4 batched decode path (2..32). |
 | `LOOM_QWEN4_DENSE_QUANT` | `qwen4` | `bf16` | `qwen4.dense_quant` | Dense backbone precision for Qwen4 (`bf16` or `fp8`). |
-| `LOOM_QWEN4_DFLASH2` | `qwen4` | `1` | `qwen4.dflash2` | Enable Qwen4 DFlash2 speculative drafter auto-discovery/loading (`0` disables). |
+| `LOOM_QWEN4_DFLASH2` | `qwen4`, `muse` | `1` | `qwen4.dflash2` | Enable Qwen4 and Muse Glimmer 1.5 DFlash2 speculative drafter auto-discovery/loading (`0` disables). |
 | `LOOM_QWEN4_DFLASH2_MAX_CTX` | `qwen4` | `auto` | `qwen4.dflash2_max_ctx` | Maximum context length (2048..1048576) for Qwen4 DFlash2 draft KV cache. |
 | `LOOM_QWEN4_DFLASH2_MIN_PROB` | `qwen4` | `auto` | `qwen4.dflash2_min_prob` | Minimum cumulative draft probability cutoff [0, 1] for Qwen4 DFlash2. |
 | `LOOM_QWEN4_KV_FP8` | `qwen4` | `1` | `qwen4.kv_fp8` | Enable FP8 QSA KV cache storage for Qwen4. |

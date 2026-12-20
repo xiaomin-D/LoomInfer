@@ -80,6 +80,7 @@ def check_no_hot_sync(root: pathlib.Path) -> list[str]:
     for folder in [
         root / "runtime" / "models",
         root / "kernels" / "csrc" / "qwen4",
+        root / "kernels" / "csrc" / "muse",
         root / "kernels" / "csrc" / "moe",
         root / "kernels" / "csrc" / "dsv41",
         root / "kernels" / "csrc" / "attention",

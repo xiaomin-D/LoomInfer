@@ -141,6 +141,7 @@ LoomStatus MuseGlimmerModel::ensure_dflash2_kv_capacity(MuseSeqState& seq, int32
   }
 
   if (loom_cuda_stream_sync(stream_) != 0) return LOOM_ERR_CUDA;
+  seq.dflash2_commit_graphs.clear();
   seq.dflash2_draft_graph.reset();
   seq.dflash2_graph_warm = false;
   for (uint32_t dl = 0; dl < dflash2_.num_layers; ++dl) {
@@ -281,6 +282,7 @@ LoomStatus MuseGlimmerModel::step_unified(const LoomUnifiedBatchDesc& batch,
     if (it == seqs_.end()) return LOOM_ERR_NOT_FOUND;
     if (it->second.corrupt) return LOOM_ERR_SEQ_CORRUPT;
     if (sl.num_tokens == 0u ||
+        (!sl.is_prefill_chunk && sl.num_tokens != 1u) ||
         sl.token_offset > batch.total_input_tokens ||
         sl.num_tokens > batch.total_input_tokens - sl.token_offset) {
       return LOOM_ERR_INVALID_ARG;
@@ -317,7 +319,7 @@ LoomStatus MuseGlimmerModel::step_unified(const LoomUnifiedBatchDesc& batch,
         out_tokens->accepted_counts[i] = 0u;
       }
     } else {
-      const int32_t last_tok = batch.token_ids[sl.token_offset + sl.num_tokens - 1u];
+      const int32_t last_tok = batch.token_ids[sl.token_offset];
       uint32_t acc = 0u;
       LoomStatus st = decode_verify_dflash2(seq, last_tok, sl.draft_k, sl.sampling,
                                             &acc, tok_out, lp_out);

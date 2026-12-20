@@ -47,9 +47,10 @@ LoomStatus MuseGlimmerModel::run_nvfp4_linear_bf16(const MuseNvfp4Mat& w,
   }
   /* 2. Decode & DFlash-2 verify (m <= 16) on calibrated NVFP4 MLP tensors: native SM120 W4A4 MMA
    *    (1,500+ GB/s cold DRAM, linear scales, deterministic Split-K, 0-ULP M=1..16 parity). */
-  if (m <= 16 && use_sm120_w4a4_decode_ && w.input_scale > 0.0f &&
+  if (m <= 16 && w.allow_w4a4_decode && w.input_scale > 0.0f &&
       muse_ops_->nvfp4_w4a4_linear_sk_bf16 && scratch_.nvfp4_act_q_lin.ptr &&
-      scratch_.nvfp4_act_sf_lin.ptr && w.cols >= 256 && ((w.cols & 255) == 0)) {
+      scratch_.nvfp4_act_sf_lin.ptr && w.cols >= 256 && ((w.cols & 255) == 0) &&
+      w.cols <= scratch_.nvfp4_act_lin_max_k) {
     int32_t sk = (w.rows <= 10240 && w.cols >= 16384) ? 6 : 1;
     if (sk > 1 &&
         (static_cast<size_t>(sk) * 16u * static_cast<size_t>(w.rows) > scratch_.gemm_split_ws_elems ||
@@ -59,9 +60,10 @@ LoomStatus MuseGlimmerModel::run_nvfp4_linear_bf16(const MuseNvfp4Mat& w,
     if (muse_ops_->nvfp4_w4a4_linear_sk_bf16(
             stream_, a_bf16, w.input_scale, w.weight.ptr, w.scale_linear.ptr, w.scale2,
             m, w.rows, w.cols, sk, scratch_.nvfp4_act_q_lin.ptr, scratch_.nvfp4_act_sf_lin.ptr,
-            (sk > 1) ? static_cast<float*>(scratch_.gemm_split_ws.ptr) : nullptr, out_bf16) == 0) {
-      return LOOM_OK;
+            (sk > 1) ? static_cast<float*>(scratch_.gemm_split_ws.ptr) : nullptr, out_bf16) != 0) {
+      return LOOM_ERR_CUDA;
     }
+    return LOOM_OK;
   }
   /* 3. Decode & DFlash-2 verify (m <= 16) on W4A16_NVFP4 projections (and all Apple Metal 4 layers):
    *    bank-free Split-K W4A16 TC (CUDA) / bit-trick Split-K 16x16x128 MPP (Metal 4). */
@@ -309,13 +311,13 @@ LoomStatus MuseGlimmerModel::run_target_layers(MuseSeqState& seq,
 
     /* 2g. SwiGLU MLP (SM120 W4A4 + fused SwiGLU-quant on Blackwell CUDA; bit-trick Split-K MPP on Metal 4). */
     const bool fused_swiglu_w4a4 =
-        (T <= 16) && lg.gate_up_fused && use_sm120_w4a4_decode_ &&
+        (T <= 16) && lg.gate_up_fused && lg.mlp_down_proj.allow_w4a4_decode &&
         (lg.mlp_down_proj.input_scale > 0.0f) &&
         (muse_ops_->swiglu_split_quant_nvfp4_bf16 != nullptr) &&
         (muse_ops_->nvfp4_w4a4_linear_sk_bf16 != nullptr) &&
         (scratch_.nvfp4_act_q_lin.ptr != nullptr) &&
         (scratch_.nvfp4_act_sf_lin.ptr != nullptr) &&
-        (I >= 256) && ((I & 255) == 0);
+        (I >= 256) && ((I & 255) == 0) && (I <= scratch_.nvfp4_act_lin_max_k);
     if (fused_swiglu_w4a4) {
       st = run_nvfp4_linear_bf16(lg.gate_up_proj, scratch_.h_norm.ptr, T, scratch_.mlp_gu.ptr);
       if (st != LOOM_OK) return st;

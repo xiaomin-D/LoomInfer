@@ -104,13 +104,49 @@ std::string resolve_muse_dflash2_dir(const std::string& target_model_dir) {
   return {};
 }
 
+bool validate_nvfp4_tensor_meta(const blocks::TensorMeta* wm,
+                                const blocks::TensorMeta* sm,
+                                const std::string& prefix) {
+  if (!wm || !sm || wm->shape.size() != 2 || sm->shape.size() != 2) {
+    std::fprintf(stderr, "[Loom][MuseGlimmer] Incomplete NVFP4 tensor: %s\n", prefix.c_str());
+    return false;
+  }
+  if (wm->dtype != blocks::SafetensorDType::kU8 ||
+      (sm->dtype != blocks::SafetensorDType::kF8_E4M3 && sm->dtype != blocks::SafetensorDType::kU8)) {
+    std::fprintf(stderr, "[Loom][MuseGlimmer] Invalid NVFP4 dtypes (%s / %s) for %s\n",
+                 blocks::safetensor_dtype_name(wm->dtype),
+                 blocks::safetensor_dtype_name(sm->dtype),
+                 prefix.c_str());
+    return false;
+  }
+  if (wm->shape[0] <= 0 || wm->shape[1] <= 0 || (wm->shape[1] % 8) != 0 ||
+      sm->shape[0] != wm->shape[0] || sm->shape[1] != (wm->shape[1] / 8)) {
+    std::fprintf(stderr, "[Loom][MuseGlimmer] Mismatched NVFP4 shape for %s\n", prefix.c_str());
+    return false;
+  }
+  const uint64_t expect_w = static_cast<uint64_t>(wm->shape[0]) * static_cast<uint64_t>(wm->shape[1]);
+  const uint64_t expect_s = static_cast<uint64_t>(sm->shape[0]) * static_cast<uint64_t>(sm->shape[1]);
+  if (wm->nbytes != expect_w || sm->nbytes != expect_s) {
+    std::fprintf(stderr, "[Loom][MuseGlimmer] Invalid NVFP4 byte size for %s (got %llu/%llu, expect %llu/%llu)\n",
+                 prefix.c_str(),
+                 static_cast<unsigned long long>(wm->nbytes),
+                 static_cast<unsigned long long>(sm->nbytes),
+                 static_cast<unsigned long long>(expect_w),
+                 static_cast<unsigned long long>(expect_s));
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 MuseGlimmerModel::~MuseGlimmerModel() {
+  if (stream_) {
+    loom_cuda_stream_sync(stream_);
+  }
   for (auto& kv : seqs_) kv.second.destroy_graphs();
   seqs_.clear();
   if (stream_) {
-    loom_cuda_stream_sync(stream_);
     loom_cuda_stream_destroy(stream_);
     stream_ = nullptr;
   }
@@ -229,15 +265,15 @@ LoomStatus MuseGlimmerModel::upload_nvfp4_mat(const blocks::SafetensorsLoader& l
   bool has_in = false;
   const float in_sc = read_f32_scalar_meta(ldr, prefix + ".input_scale", &has_in);
 
-  if (!wm || !sm || !wp || !sp || !has_s2 || wm->shape.size() != 2) {
-    std::fprintf(stderr, "[Loom][MuseGlimmer] Incomplete NVFP4 tensor: %s\n", prefix.c_str());
+  if (!wp || !sp || !has_s2 || !validate_nvfp4_tensor_meta(wm, sm, prefix)) {
     return LOOM_ERR_IO;
   }
   dst.rows = static_cast<int32_t>(wm->shape[0]);
   dst.cols = static_cast<int32_t>(wm->shape[1] * 2);
   dst.scale2 = s2;
-  dst.input_scale = (has_in && in_sc > 0.0f) ? in_sc : 0.0f;
+  dst.input_scale = (allow_w4a4 && has_in && in_sc > 0.0f) ? in_sc : 0.0f;
   dst.use_w4a4 = false;
+  dst.allow_w4a4_decode = (allow_w4a4 && use_sm120_w4a4_decode_ && dst.input_scale > 0.0f);
 
   if (!dst.weight.upload(wp, static_cast<size_t>(wm->nbytes), &vram_used_bytes_)) {
     return LOOM_ERR_OOM_VRAM;
@@ -281,12 +317,12 @@ LoomStatus MuseGlimmerModel::upload_nvfp4_concat(const blocks::SafetensorsLoader
     const float s2 = read_f32_scalar_meta(ldr, prefixes[i] + ".weight_scale_2", &has_s2);
     bool has_in = false;
     const float in_sc = read_f32_scalar_meta(ldr, prefixes[i] + ".input_scale", &has_in);
-    if (!wm || !sm || !has_s2 || wm->shape.size() != 2) return LOOM_ERR_IO;
+    if (!has_s2 || !validate_nvfp4_tensor_meta(wm, sm, prefixes[i])) return LOOM_ERR_IO;
     const int32_t c = static_cast<int32_t>(wm->shape[1] * 2);
     if (i == 0) {
       cols = c;
       common_s2 = s2;
-      any_in = has_in && (in_sc > 0.0f);
+      any_in = allow_w4a4 && has_in && (in_sc > 0.0f);
       common_in = any_in ? in_sc : 0.0f;
     } else {
       if (c != cols || !same_f32(s2, common_s2)) {
@@ -322,8 +358,9 @@ LoomStatus MuseGlimmerModel::upload_nvfp4_concat(const blocks::SafetensorsLoader
   dst.rows = total_rows;
   dst.cols = cols;
   dst.scale2 = common_s2;
-  dst.input_scale = common_in;
+  dst.input_scale = allow_w4a4 ? common_in : 0.0f;
   dst.use_w4a4 = false;
+  dst.allow_w4a4_decode = (allow_w4a4 && use_sm120_w4a4_decode_ && dst.input_scale > 0.0f);
 
   if (!dst.weight.upload(h_w.data(), h_w.size(), &vram_used_bytes_)) return LOOM_ERR_OOM_VRAM;
   if (!dst.scale_linear.upload(h_s.data(), h_s.size(), &vram_used_bytes_)) return LOOM_ERR_OOM_VRAM;
@@ -469,13 +506,13 @@ LoomStatus MuseGlimmerModel::load(const LoomEngineConfig& cfg) {
     if (st != LOOM_OK) return st;
     if (lg.gate_up_fused) {
       ++fused_mlp_cnt;
-      if (lg.gate_up_proj.use_w4a4 || (use_sm120_w4a4_decode_ && lg.gate_up_proj.input_scale > 0.0f)) ++w4a4_mlp_cnt;
+      if (lg.gate_up_proj.use_w4a4 || lg.gate_up_proj.allow_w4a4_decode) ++w4a4_mlp_cnt;
     } else {
       if ((st = upload_nvfp4_mat(loader_, mlp + ".gate_proj", true, lg.mlp_gate_proj)) != LOOM_OK ||
           (st = upload_nvfp4_mat(loader_, mlp + ".up_proj", true, lg.mlp_up_proj)) != LOOM_OK) {
         return st;
       }
-      if (lg.mlp_gate_proj.use_w4a4 || (use_sm120_w4a4_decode_ && lg.mlp_gate_proj.input_scale > 0.0f)) ++w4a4_mlp_cnt;
+      if (lg.mlp_gate_proj.use_w4a4 || lg.mlp_gate_proj.allow_w4a4_decode) ++w4a4_mlp_cnt;
     }
     if ((st = upload_nvfp4_mat(loader_, mlp + ".down_proj", true, lg.mlp_down_proj)) != LOOM_OK) return st;
   }
@@ -583,12 +620,33 @@ LoomStatus MuseGlimmerModel::init_dflash2(const std::string& model_dir) {
     dflash2_.target_layer_ids = {1u, 13u, 25u, 37u, 49u};
   }
 
-  if (dflash2_.hidden_size != cfg_.hidden_size ||
+  bool target_ids_valid = !dflash2_.target_layer_ids.empty();
+  for (uint32_t tid : dflash2_.target_layer_ids) {
+    if (tid >= active_num_layers_) {
+      target_ids_valid = false;
+      break;
+    }
+  }
+  if (dflash2_.num_layers == 0u ||
+      dflash2_.hidden_size != cfg_.hidden_size ||
+      dflash2_.head_dim != 128u ||
+      dflash2_.num_attention_heads == 0u ||
+      dflash2_.num_key_value_heads == 0u ||
+      (dflash2_.num_attention_heads % dflash2_.num_key_value_heads) != 0u ||
+      (dflash2_.intermediate_size & 31u) != 0u ||
+      dflash2_.conv_taps <= 0 ||
+      dflash2_.conv_group_size <= 0 ||
+      (cfg_.hidden_size % static_cast<uint32_t>(dflash2_.conv_group_size)) != 0u ||
+      !target_ids_valid ||
       dflash2_.block_size < 2 || dflash2_.block_size > static_cast<int32_t>(MuseSeqState::kMaxDraftK + 1u) ||
       dflash2_.selector_top_k <= 0 || dflash2_.selector_top_k > 32 ||
       dflash2_.selector_rank <= 0 || dflash2_.selector_rank > 512) {
-    std::fprintf(stderr, "[Loom][MuseGlimmer][DFlash2] Incompatible DFlash2 geometry (D=%u block=%d topk=%d rank=%d)\n",
-                 dflash2_.hidden_size, dflash2_.block_size, dflash2_.selector_top_k, dflash2_.selector_rank);
+    std::fprintf(stderr,
+                 "[Loom][MuseGlimmer][DFlash2] Incompatible DFlash2 geometry "
+                 "(L=%u D=%u HD=%u conv_taps=%d conv_grp=%d block=%d topk=%d rank=%d)\n",
+                 dflash2_.num_layers, dflash2_.hidden_size, dflash2_.head_dim,
+                 dflash2_.conv_taps, dflash2_.conv_group_size,
+                 dflash2_.block_size, dflash2_.selector_top_k, dflash2_.selector_rank);
     return LOOM_ERR_UNSUPPORTED_MODEL;
   }
 
@@ -608,6 +666,12 @@ LoomStatus MuseGlimmerModel::init_dflash2(const std::string& model_dir) {
       (st = upload_bf16(dflash2_.loader, "norm.weight", dflash2_.final_norm)) != LOOM_OK ||
       (st = upload_bf16(dflash2_.loader, "candidate_selector.hidden_projection.weight", dflash2_.sel_hidden_proj)) != LOOM_OK) {
     return st;
+  }
+  const int32_t expect_fc_cols = static_cast<int32_t>(dflash2_.target_layer_ids.size() * cfg_.hidden_size);
+  if (dflash2_.fc.rows != static_cast<int32_t>(cfg_.hidden_size) || dflash2_.fc.cols != expect_fc_cols) {
+    std::fprintf(stderr, "[Loom][MuseGlimmer][DFlash2] Incompatible fc shape [%d, %d] (expected [%u, %d])\n",
+                 dflash2_.fc.rows, dflash2_.fc.cols, cfg_.hidden_size, expect_fc_cols);
+    return LOOM_ERR_UNSUPPORTED_MODEL;
   }
 
   dflash2_.layers.resize(dflash2_.num_layers);
@@ -659,8 +723,11 @@ LoomStatus MuseGlimmerModel::init_dflash2(const std::string& model_dir) {
   const auto* m_succ = dflash2_.loader.find_tensor("candidate_selector.successor_codebook");
   dflash2_.pred_codebook_bf16 = static_cast<const uint16_t*>(dflash2_.loader.tensor_mmap_ptr("candidate_selector.predecessor_codebook"));
   dflash2_.succ_codebook_bf16 = static_cast<const uint16_t*>(dflash2_.loader.tensor_mmap_ptr("candidate_selector.successor_codebook"));
+  const uint64_t min_cb_bytes =
+      static_cast<uint64_t>(cfg_.vocab_size) * static_cast<uint64_t>(dflash2_.selector_rank) * sizeof(uint16_t);
   if (!m_pred || !m_succ || !dflash2_.pred_codebook_bf16 || !dflash2_.succ_codebook_bf16 ||
-      m_pred->dtype != blocks::SafetensorDType::kBF16 || m_succ->dtype != blocks::SafetensorDType::kBF16) {
+      m_pred->dtype != blocks::SafetensorDType::kBF16 || m_succ->dtype != blocks::SafetensorDType::kBF16 ||
+      m_pred->nbytes < min_cb_bytes || m_succ->nbytes < min_cb_bytes) {
     std::fprintf(stderr, "[Loom][MuseGlimmer][DFlash2] Missing/invalid candidate_selector codebooks\n");
     return LOOM_ERR_IO;
   }
@@ -671,9 +738,9 @@ LoomStatus MuseGlimmerModel::init_dflash2(const std::string& model_dir) {
   const double df_gib = static_cast<double>(vram_used_bytes_ - vram_before) / (1024.0 * 1024.0 * 1024.0);
   const double load_ms = static_cast<double>(pal::monotonic_ns() - t0) * 1e-6;
   std::fprintf(stderr,
-               "[Loom][MuseGlimmer][DFlash2] Loaded 5L NVFP4 DFlash2+Selector from %s (+%.2f GiB GPU + mmap codebooks in %.0f ms | "
+               "[Loom][MuseGlimmer][DFlash2] Loaded %uL NVFP4 DFlash2+Selector from %s (+%.2f GiB GPU + mmap codebooks in %.0f ms | "
                "block=%d proposals=%d topk=%d swa=%d causal=%d)\n",
-               df_dir.c_str(), df_gib, load_ms, dflash2_.block_size, dflash2_.num_proposals,
+               dflash2_.num_layers, df_dir.c_str(), df_gib, load_ms, dflash2_.block_size, dflash2_.num_proposals,
                dflash2_.selector_top_k, swa_win, dflash2_.is_causal ? 1 : 0);
   return LOOM_OK;
 }
@@ -685,6 +752,12 @@ LoomStatus MuseGlimmerModel::ensure_scratch(int32_t need_t) {
   for (auto& kv : seqs_) kv.second.destroy_graphs();
 
   const int32_t cap_t = std::max<int32_t>(want_t, std::max<int32_t>(32, scratch_.max_t * 2));
+  /* Invalidate cached capacity before freeing/re-allocating so partial OOM never leaves
+   * stale max_t with null scratch pointers on a subsequent smaller retry. */
+  scratch_.max_t = 0;
+  scratch_.attn_split_ws_elems = 0;
+  scratch_.gemm_split_ws_elems = 0;
+  scratch_.nvfp4_act_lin_max_k = 0;
   const size_t D = cfg_.hidden_size;
   const size_t I = cfg_.intermediate_size;
   const size_t Q_DIM = cfg_.q_dim();
@@ -738,6 +811,7 @@ LoomStatus MuseGlimmerModel::ensure_scratch(int32_t need_t) {
         !alloc_buf(scratch_.nvfp4_act_sf_lin, 16u * static_cast<size_t>(max_k / 16))) {
       return LOOM_ERR_OOM_VRAM;
     }
+    scratch_.nvfp4_act_lin_max_k = max_k;
   }
 
   if (dflash2_.enabled) {
@@ -778,6 +852,10 @@ LoomStatus MuseGlimmerModel::ensure_scratch(int32_t need_t) {
       return LOOM_ERR_OOM_VRAM;
     }
     if (!h_dflash2_sel_pin_.ensure(pkt_bytes)) return LOOM_ERR_OOM_HOST;
+    if (h_dflash2_sel_pin_.cap > h_dflash2_sel_pin_accounted_) {
+      host_pinned_bytes_ += (h_dflash2_sel_pin_.cap - h_dflash2_sel_pin_accounted_);
+      h_dflash2_sel_pin_accounted_ = h_dflash2_sel_pin_.cap;
+    }
   }
 
   scratch_.max_t = cap_t;

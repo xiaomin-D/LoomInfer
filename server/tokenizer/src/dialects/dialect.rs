@@ -2,18 +2,15 @@
 
 use crate::dialects::{
     DeepSeekV41ChatTemplate, Hy4ChatTemplate, MuseGlimmerChatTemplate, Qwen4ChatTemplate,
-    DSV41_THINK_END_TOKEN, MUSE_USER_MSG_MARKER, THINK_END_TOKEN, THOUGHT_END_TOKEN,
+    DSV41_THINK_END_TOKEN, THINK_END_TOKEN, THOUGHT_END_TOKEN,
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-/// Canonical closing thinking tags across all supported model dialects.
-pub const ALL_THINK_CLOSE_TAGS: &[&str] = &[
-    DSV41_THINK_END_TOKEN,
-    THINK_END_TOKEN,
-    THOUGHT_END_TOKEN,
-    MUSE_USER_MSG_MARKER,
-];
+/// Canonical closing thinking tags across standard XML/token reasoning dialects
+/// (Hy4, Qwen4, DeepSeek-V4.1). Muse Glimmer uses its own dialect-specific close marker.
+pub const ALL_THINK_CLOSE_TAGS: &[&str] =
+    &[DSV41_THINK_END_TOKEN, THINK_END_TOKEN, THOUGHT_END_TOKEN];
 
 /// Supported chat template dialect families.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -178,9 +175,23 @@ impl ToolDefinition {
         )
     }
 
-    /// Return `true` if `target_name` matches either the bare name or the qualified name.
+    /// Return `true` if `target_name` matches the bare name, canonical `ns::name`, or
+    /// dot-qualified `ns.name` (used by Muse Glimmer's official tool prompt format).
     pub fn matches_name(&self, target_name: &str) -> bool {
-        self.name == target_name || self.qualified_name() == target_name
+        if self.name == target_name || self.qualified_name() == target_name {
+            return true;
+        }
+        if let Some(ns) = &self.namespace {
+            if !ns.name.is_empty() {
+                if let Some(rest) = target_name
+                    .strip_prefix(&ns.name)
+                    .and_then(|s| s.strip_prefix('.'))
+                {
+                    return rest == self.name;
+                }
+            }
+        }
+        false
     }
 
     /// Look up the declared JSON Schema `"type"` string for parameter `arg_key`, if present.
@@ -457,6 +468,16 @@ pub trait ChatDialect: Sync {
     fn name(&self) -> &'static str;
     /// Return `(open_tag, close_tag)` for this dialect's reasoning delimiters.
     fn think_tags(&self) -> (&'static str, &'static str);
+    /// Return closing thinking tags recognized for this dialect during streaming
+    /// and structured-output decoding.
+    fn think_close_tags(&self) -> &'static [&'static str] {
+        ALL_THINK_CLOSE_TAGS
+    }
+    /// Return `true` if this dialect always emits a pre-JSON recipient/thinking header
+    /// whenever tools are declared (even under `ReasoningEffort::NoThink`).
+    fn requires_thinking_prefix_for_structured_tools(&self) -> bool {
+        false
+    }
     /// Return special markup tokens preserved verbatim by streaming decoding.
     fn preserved_markup_tokens(&self) -> &'static [&'static str];
 

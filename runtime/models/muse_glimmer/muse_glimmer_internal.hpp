@@ -61,8 +61,9 @@ struct MuseNvfp4Mat {
   int32_t rows = 0;
   int32_t cols = 0;
   float scale2 = 1.0f;      /* weight_scale_2 = amax / 2688.0 */
-  float input_scale = 0.0f; /* >0 when static calibrated W4A4 input_scale is present */
+  float input_scale = 0.0f; /* >0 when static calibrated W4A4 input_scale is present and allowed */
   bool use_w4a4 = false;
+  bool allow_w4a4_decode = false;
 };
 
 struct MuseLayerWeights {
@@ -242,6 +243,7 @@ struct MuseScratch {
   DevBuf nvfp4_act_sf;     /* U8  swizzled FP8 scales for CUTLASS W4A4 prefill */
   DevBuf nvfp4_act_q_lin;  /* U8  [16, max(D, I) / 2] (for SM120 linear-scale W4A4 decode/verify) */
   DevBuf nvfp4_act_sf_lin; /* U8  [16, max(D, I) / 16] (for SM120 linear-scale W4A4 decode/verify) */
+  int32_t nvfp4_act_lin_max_k = 0;
   DevBuf attn_split_ws;    /* F32 [16 * max_hq * 8 * 130] for Split-K GQA attention */
   DevBuf gemm_split_ws;    /* F32 [gemm_split_ws_elems] for Split-K NVFP4 linear */
   size_t attn_split_ws_elems = 0;
@@ -379,6 +381,7 @@ class MuseGlimmerModel final : public ILoomModel {
 
   uint64_t vram_used_bytes_ = 0;
   uint64_t host_pinned_bytes_ = 0;
+  size_t h_dflash2_sel_pin_accounted_ = 0;
   blocks::SafetensorsLoader loader_;
 
   MuseNvfp4Mat embed_tokens_;

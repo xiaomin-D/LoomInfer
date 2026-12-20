@@ -21,7 +21,7 @@ typedef struct LoomMuseQkvgPrepDesc {
   int32_t num_tokens;
   int32_t num_q_heads;
   int32_t num_kv_heads;
-  int32_t head_dim;            /* Must be even and <= 256 (128 fast path) */
+  int32_t head_dim;            /* Must be 128; BF16 pointers must be 8-byte aligned */
   int32_t ring_cap;            /* >0 for SWA ring cache, 0 for linear global cache */
   float rope_theta;            /* >0 for local RoPE layers, <=0 for global NoPE layers */
   float qk_scale_factor;       /* Multiplied onto weightless-RMSNorm'd Q (e.g. 3.87f) */
@@ -39,14 +39,14 @@ typedef struct LoomMuseGqaAttnDesc {
   const int32_t* q_positions_dev; /* [num_q_tokens] logical positions */
   int32_t num_q_tokens;
   int32_t kv_len;               /* >0 explicit kv_len; 0 => infer q_positions_dev[T-1] + 1 (graph-safe) */
-  int32_t kv_ring_cap;          /* >0 ring capacity (power of 2 for zero-copy fast path), 0 linear */
+  int32_t kv_ring_cap;          /* >0 ring capacity (multiple of 32 for fast path), 0 linear */
   int32_t swa_window;           /* >0 sliding window span (window - 1); 0 full context */
   int32_t is_causal;            /* 1 causal, 0 bidirectional */
   int32_t num_q_heads;
   int32_t num_kv_heads;
-  int32_t head_dim;             /* 128 fast path */
+  int32_t head_dim;             /* Fast path requires head_dim == 128; other dims fall back */
   float attn_scale;
-  int32_t split_k;              /* >=1 (when >1 requires split_workspace_f32 of size T*Hq*split_k*130 floats) */
+  int32_t split_k;              /* Fast path requires power-of-2 >= 1; when >1 requires split_workspace_f32 of T*Hq*split_k*130 floats */
   float* split_workspace_f32;   /* Caller-owned graph-safe FP32 workspace, or NULL for single-pass */
   void* out_bf16;               /* [num_q_tokens, num_q_heads * head_dim] */
 } LoomMuseGqaAttnDesc;
@@ -56,6 +56,8 @@ typedef struct LoomExtMuseOps {
   uint32_t abi_version;
 
   /* Dequantize NVFP4 embedding table rows (linear FP8 E4M3 block-16 scales + scale2).
+   * Preconditions: hidden_dim > 0 && (hidden_dim % 16) == 0; embed_nvfp4 8-byte aligned
+   * (on Metal, out_bf16 and out_raw_bf16_opt must also be 8-byte aligned).
    * If apply_rmsnorm != 0, writes weightless RMSNorm(raw_bf16, eps) to out_bf16.
    * If out_raw_bf16_opt != NULL, also writes un-normed BF16 rows (for DFlash-2). */
   int32_t (*nvfp4_embed_lookup_bf16)(
@@ -129,7 +131,9 @@ typedef struct LoomExtMuseOps {
       float* split_ws_f32,
       void* out_ptr);
 
-  /* Native SM120 W4A4 NVFP4 MMA linear (M=1..16) with linear b_sf + Split-K (optional, NULL on Metal).
+  /* Native SM120 W4A4 NVFP4 MMA linear (optional, NULL on Metal).
+   * Preconditions: active device is SM120+, 1 <= m <= 16, n > 0, k >= 256 && (k % 256) == 0,
+   * b_nvfp4/b_sf_linear/act_q_ws/act_sf_ws all 16-byte aligned.
    * If a_bf16_opt != NULL, quantizes a_bf16_opt with a_input_scale into act_q_ws/act_sf_ws first;
    * if a_bf16_opt == NULL, consumes pre-quantized act_q_ws [m, k/2] and act_sf_ws [m, k/16] directly. */
   int32_t (*nvfp4_w4a4_linear_sk_bf16)(

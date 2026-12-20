@@ -101,8 +101,8 @@ struct HcInjectRmsNormParams { int32_t num_tokens, hc_count, hidden_dim, inj_str
 struct HcPartialInjectRmsNormParams { int32_t num_tokens, hc_count, hidden_dim, inj_stride, top_k; float eps; };
 struct MuseEmbedParams { int32_t num_tokens, vocab_size, hidden_dim, apply_rmsnorm, has_raw_out; float scale2, eps; };
 struct MuseQkvgPrepParams { int32_t num_tokens, num_q_heads, num_kv_heads, head_dim, ring_cap; float rope_theta, qk_scale_factor, eps; };
-struct MuseRmsNormAddParams { int32_t rows, dim; float eps; };
-struct MuseRmsNormAddPrenormParams { int32_t rows, dim; float post_eps, pre_eps; };
+struct MuseRmsNormAddParams { int32_t rows, dim, use_vec4; float eps; };
+struct MuseRmsNormAddPrenormParams { int32_t rows, dim, use_vec4; float post_eps, pre_eps; };
 struct MuseLogitSoftcapParams { int64_t total_elems; float output_multiplier, softcap; };
 struct MuseAttnParams { int32_t T, kv_len, kv_ring_cap, swa_window, is_causal, Hq, Hkv, split_k; float scale; };
 struct MuseNvfp4SkParams { int32_t M, N, K, split_k; float scale2; };
@@ -722,6 +722,26 @@ int32_t dispatch_nvfp4_linear_impl(void* stream, const void* a_bf16, const void*
                   sz3((n + 31) / 32, (m + 31) / 32), sz3(128), p, ba, bw, bs, bo);
   }
   if (rt.has_mpp() && (k & 31) == 0) {
+    if (m <= 16 && !(n >= 4096 && k >= 4096) && !(f32_out && n >= 8192)) {
+      /* Preserve strict 0-ULP M<=8 vs M=9..16 invariance on shapes where m<=8 uses the SIMD path. */
+      const bool use_small_n = (n <= 1025 && k >= 1024);
+      if (use_small_n || aligned_1row) {
+        const size_t out_elem_bytes = f32_out ? sizeof(float) : sizeof(uint16_t);
+        for (int32_t m0 = 0; m0 < m; m0 += 8) {
+          const int32_t cm = std::min<int32_t>(8, m - m0);
+          const size_t a_off = static_cast<size_t>(m0) * static_cast<size_t>(k) * sizeof(uint16_t);
+          const size_t o_off = static_cast<size_t>(m0) * static_cast<size_t>(n) * out_elem_bytes;
+          BufferBinding ba_c{ba.buffer, ba.offset + a_off, (ba.remaining > a_off) ? (ba.remaining - a_off) : 0u};
+          BufferBinding bo_c{bo.buffer, bo.offset + o_off, (bo.remaining > o_off) ? (bo.remaining - o_off) : 0u};
+          Nvfp4LinearParams pc{cm, n, k, b_scale2};
+          const int32_t rc = use_small_n
+                                 ? run_tg(enc, (f32_out ? kSnF32 : kSnBf16)[cm - 1], sz3(n), sz3(256), pc, ba_c, bw, bs, bo_c)
+                                 : run_tg(enc, (f32_out ? kF32 : kBf16)[cm - 1], sz3((n + 3) / 4), sz3(128), pc, ba_c, bw, bs, bo_c);
+          if (rc != 0) return rc;
+        }
+        return 0;
+      }
+    }
     if (m <= 16 && (k & 127) == 0 && aligned_mpp) {
       if (n <= 2048 && rt.pipeline(f32_out ? "nvfp4_mpp_h_16x16x128_f32out_k" : "nvfp4_mpp_h_16x16x128_bf16_k")) {
         return run_tg(enc, f32_out ? "nvfp4_mpp_h_16x16x128_f32out_k" : "nvfp4_mpp_h_16x16x128_bf16_k",
@@ -2586,6 +2606,9 @@ int32_t metal_muse_nvfp4_embed_lookup_bf16(
   MetalStream* s = prep_stream(stream, embed_nvfp4, bw, embed_sf_linear, bsf,
                                token_ids_dev, btok, out_bf16, bout, raw_bind, braw);
   if (!s) return -1;
+  if (((bw.offset | bout.offset | braw.offset) & 7u) != 0u || (btok.offset & 3u) != 0u) {
+    return -1;
+  }
   MuseEmbedParams p{num_tokens, vocab_size, hidden_dim, apply_rmsnorm ? 1 : 0,
                     out_raw_bf16_opt ? 1 : 0, embed_scale2, eps};
   return run_tg(s->ensure_compute_encoder(), "muse_nvfp4_embed_lookup_bf16_k",
@@ -2605,6 +2628,10 @@ int32_t metal_muse_qkvg_prep_bf16(void* stream, const LoomMuseQkvgPrepDesc* d) {
                                d->q_out_bf16, bq, d->gate_out_bf16, bg,
                                d->k_cache_bf16, bk, d->v_cache_bf16, bv);
   if (!s) return -1;
+  if (((bf.offset | bq.offset | bg.offset | bk.offset | bv.offset) & 7u) != 0u ||
+      (bpos.offset & 3u) != 0u) {
+    return -1;
+  }
   const int32_t total_units = 2 * d->num_q_heads + 2 * d->num_kv_heads;
   MuseQkvgPrepParams p{d->num_tokens, d->num_q_heads, d->num_kv_heads, d->head_dim,
                        d->ring_cap, d->rope_theta, d->qk_scale_factor, d->eps};
@@ -2625,8 +2652,9 @@ int32_t metal_muse_rmsnorm_plus1_add_bf16(
   if (!x_bf16 || !weight_bf16 || !inout_res_bf16 || rows <= 0 || dim <= 0) return -1;
   BufferBinding bx{}, bw{}, br{};
   MetalStream* s = prep_stream(stream, x_bf16, bx, weight_bf16, bw, inout_res_bf16, br);
-  if (!s) return -1;
-  MuseRmsNormAddParams p{rows, dim, eps};
+  if (!s || ((bx.offset | bw.offset | br.offset) & 1u) != 0u) return -1;
+  const int32_t use_vec4 = (((dim & 3) == 0) && (((bx.offset | bw.offset | br.offset) & 7u) == 0u)) ? 1 : 0;
+  MuseRmsNormAddParams p{rows, dim, use_vec4, eps};
   return run_tg(s->ensure_compute_encoder(), "muse_rmsnorm_plus1_add_bf16_k",
                 MTLSizeMake(static_cast<NSUInteger>(rows), 1, 1),
                 MTLSizeMake(256, 1, 1), p, bx, bw, br);
@@ -2642,7 +2670,7 @@ int32_t metal_muse_logit_scale_softcap_f32(
   if (!inout_logits_f32 || rows <= 0 || vocab_size <= 0) return -1;
   BufferBinding bl{};
   MetalStream* s = prep_stream(stream, inout_logits_f32, bl);
-  if (!s) return -1;
+  if (!s || (bl.offset & 3u) != 0u) return -1;
   const int64_t total = static_cast<int64_t>(rows) * static_cast<int64_t>(vocab_size);
   MuseLogitSoftcapParams p{total, output_multiplier, softcap};
   return run_1d(s->ensure_compute_encoder(), "muse_logit_scale_softcap_f32_k",
@@ -2667,8 +2695,10 @@ int32_t metal_muse_rmsnorm_plus1_add_prenorm_bf16(
   BufferBinding bx{}, bpw{}, br{}, bnw{}, bo{};
   MetalStream* s = prep_stream(stream, x_bf16, bx, post_weight_bf16, bpw,
                                inout_res_bf16, br, pre_weight_bf16, bnw, out_prenorm_bf16, bo);
-  if (!s) return -1;
-  MuseRmsNormAddPrenormParams p{rows, dim, post_eps, pre_eps};
+  if (!s || ((bx.offset | bpw.offset | br.offset | bnw.offset | bo.offset) & 1u) != 0u) return -1;
+  const int32_t use_vec4 =
+      (((dim & 3) == 0) && (((bx.offset | bpw.offset | br.offset | bnw.offset | bo.offset) & 7u) == 0u)) ? 1 : 0;
+  MuseRmsNormAddPrenormParams p{rows, dim, use_vec4, post_eps, pre_eps};
   return run_tg(s->ensure_compute_encoder(), "muse_rmsnorm_plus1_add_prenorm_bf16_k",
                 MTLSizeMake(static_cast<NSUInteger>(rows), 1, 1),
                 MTLSizeMake(256, 1, 1), p, bx, bpw, br, bnw, bo);
@@ -2701,7 +2731,15 @@ int32_t metal_muse_gqa_attn_d128_splitk_bf16(void* stream, const LoomMuseGqaAttn
   const void* ws_bind = (sk > 1) ? static_cast<const void*>(d->split_workspace_f32) : d->out_bf16;
   MetalStream* s = prep_stream(stream, d->q_bf16, bq, d->k_cache_bf16, bk, d->v_cache_bf16, bv,
                                d->q_positions_dev, bpos, ws_bind, bws, d->out_bf16, bo);
-  id<MTLComputeCommandEncoder> enc = s ? s->ensure_compute_encoder() : nil;
+  if (!s) return -1;
+  if (((bq.offset | bo.offset) & 7u) != 0u || ((bk.offset | bv.offset) & 1u) != 0u ||
+      (bpos.offset & 3u) != 0u || (sk > 1 && (bws.offset & 3u) != 0u)) {
+    return loom_dev_gqa_attn_dflash_ring_ex_bf16(
+        stream, d->q_bf16, d->k_cache_bf16, d->v_cache_bf16, d->q_positions_dev,
+        d->num_q_tokens, d->kv_len, d->kv_ring_cap, d->swa_window, d->is_causal,
+        d->num_q_heads, d->num_kv_heads, d->head_dim, d->attn_scale, d->out_bf16);
+  }
+  id<MTLComputeCommandEncoder> enc = s->ensure_compute_encoder();
   if (!enc) return -1;
   MuseAttnParams p{d->num_q_tokens, d->kv_len, d->kv_ring_cap, d->swa_window, d->is_causal,
                    d->num_q_heads, d->num_kv_heads, sk, d->attn_scale};
@@ -2747,7 +2785,8 @@ int32_t metal_muse_nvfp4_w4a16_linear_sk(
   const void* ws_bind = (sk > 1) ? static_cast<const void*>(split_ws_f32) : out_ptr;
   MetalStream* s = prep_stream(stream, a_bf16, ba, b_nvfp4, bw, b_sf_linear, bs, ws_bind, bws, out_ptr, bo);
   if (!s) return -1;
-  if ((bw.offset & 15u) != 0u || (bs.offset & 1u) != 0u) {
+  if ((ba.offset & 1u) != 0u || (bw.offset & 15u) != 0u || (bs.offset & 1u) != 0u ||
+      (sk > 1 && (bws.offset & 3u) != 0u) || ((bo.offset & (f32_out ? 3u : 1u)) != 0u)) {
     return dispatch_nvfp4_linear_impl(stream, a_bf16, b_nvfp4, b_sf_linear, b_scale2, m, n, k, f32_out != 0, out_ptr);
   }
   id<MTLComputeCommandEncoder> enc = s->ensure_compute_encoder();

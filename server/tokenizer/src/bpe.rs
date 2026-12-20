@@ -1464,10 +1464,6 @@ impl Tokenizer {
         self.dialect_kind == DialectKind::DeepSeekV41
     }
 
-    pub fn is_muse_glimmer(&self) -> bool {
-        self.dialect_kind == DialectKind::MuseGlimmer
-    }
-
     /// Standard stop token IDs for generation (EOS + EOT + <|endoftext|> if present).
     pub fn stop_token_ids(&self) -> Vec<i32> {
         let mut stops = Vec::new();

@@ -31,6 +31,18 @@ __device__ __forceinline__ float2 unpack_fp4x2_e2m1_f32(uint8_t byte) {
   return __half22float2(h2);
 }
 
+/* Branchless 0-ULP exact E2M1 nibble -> BF16 (low 16 bits) + packed pair -> uint32_t bf16x2. */
+__device__ __forceinline__ uint32_t e2m1_nib_to_bf16_u32(uint32_t nib) {
+  const uint32_t mag = nib & 7u;
+  const uint32_t sign = (nib & 8u) << 12;
+  const uint32_t body = (mag <= 1u) ? (mag * 0x3F00u) : (0x3F00u + (mag << 6));
+  return sign | body;
+}
+
+__device__ __forceinline__ uint32_t e2m1x2_to_bf16x2_fast(uint32_t byte) {
+  return e2m1_nib_to_bf16_u32(byte & 0xFu) | (e2m1_nib_to_bf16_u32((byte >> 4) & 0xFu) << 16);
+}
+
 __device__ __forceinline__ float decode_e4m3_dev(uint8_t raw) {
   const uint16_t raw2 = static_cast<uint16_t>(raw);
   return unpack_fp8x2_e4m3_f32(raw2).x;
