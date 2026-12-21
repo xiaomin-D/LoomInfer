@@ -9,7 +9,7 @@ use loom_server::protocol::responses::ResponseStore;
 use loom_server::protocol::unix_timestamp_secs;
 use loom_server::routes::build_router;
 use loom_server::telemetry::{HardwareProbe, RuntimeStats, ServerRuntimeMeta};
-use loom_server::worker::{spawn_engine_worker_with_idle_timeout, WorkerHandle};
+use loom_server::worker::{spawn_engine_worker, WorkerHandle};
 use std::process;
 use std::sync::Arc;
 use std::time::Duration;
@@ -118,7 +118,7 @@ async fn main() {
 
     let model_id = cli.resolve_served_model_id();
     let init_cfg = cli.to_engine_init_config();
-    let (worker, worker_join) = match spawn_engine_worker_with_idle_timeout(
+    let (worker, worker_join) = match spawn_engine_worker(
         init_cfg,
         tokenizer,
         cli.draft_k,
@@ -195,6 +195,7 @@ async fn main() {
         }
     }
 
+    // Joining waits for any synchronous cold reload already in progress.
     // Shut down the GPU engine worker before the background hardware probe so a
     // slow probe subprocess cannot delay or block clean GPU teardown.
     worker.shutdown();

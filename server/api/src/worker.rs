@@ -40,6 +40,7 @@ pub enum WorkerError {
     ClosedBeforeAccept,
     NotRunning,
     ReloadFailed,
+    RestartRequired,
     InvalidRequest(String),
 }
 
@@ -52,6 +53,9 @@ impl fmt::Display for WorkerError {
             }
             Self::NotRunning => f.write_str("engine worker thread is not running"),
             Self::ReloadFailed => f.write_str("model reload failed; retry or check the server log"),
+            Self::RestartRequired => {
+                f.write_str("model capabilities or effective settings changed; restart the server")
+            }
             Self::InvalidRequest(msg) => f.write_str(msg),
         }
     }
@@ -109,7 +113,6 @@ pub struct SubmitReply {
 
 pub(crate) enum EngineCmd {
     Submit {
-        enqueued_at: Instant,
         params: RequestParams,
         skip_special_tokens: bool,
         preserve_chat_markup: bool,
@@ -185,6 +188,11 @@ impl WorkerHandle {
         (handle, rx)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_residency_for_test(&self, residency: ModelResidency) {
+        self.cached_metrics.write().unwrap().residency = residency;
+    }
+
     pub async fn submit(
         &self,
         params: RequestParams,
@@ -215,7 +223,6 @@ impl WorkerHandle {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(EngineCmd::Submit {
-                enqueued_at: Instant::now(),
                 params,
                 skip_special_tokens,
                 preserve_chat_markup,
@@ -249,14 +256,14 @@ impl WorkerHandle {
     }
 
     pub(crate) fn snapshot(&self) -> WorkerSnapshot {
-        self.cached_metrics.read().map(|g| *g).unwrap_or_default()
+        *self
+            .cached_metrics
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn residency(&self) -> ModelResidency {
-        self.cached_metrics
-            .read()
-            .map(|g| g.residency)
-            .unwrap_or_default()
+        self.snapshot().residency
     }
 
     pub fn shutdown(&self) {
@@ -849,17 +856,8 @@ fn process_postproc_emit(
 
 /// Spawn the dedicated engine worker thread plus its async output post-processor thread.
 /// `LoomEngine::init` runs inside `loom-engine-worker` so GPU context affinity lives on one thread.
-pub fn spawn_engine_worker(
-    init_cfg: EngineInitConfig,
-    tokenizer: Arc<Tokenizer>,
-    cli_draft_k: Option<u32>,
-    prefill_chunk_size: usize,
-) -> Result<(WorkerHandle, JoinHandle<()>), LoomError> {
-    spawn_engine_worker_with_idle_timeout(init_cfg, tokenizer, cli_draft_k, prefill_chunk_size, 0)
-}
-
 /// A zero timeout keeps the engine loaded for the entire process lifetime.
-pub fn spawn_engine_worker_with_idle_timeout(
+pub fn spawn_engine_worker(
     init_cfg: EngineInitConfig,
     tokenizer: Arc<Tokenizer>,
     cli_draft_k: Option<u32>,
@@ -945,7 +943,8 @@ pub fn spawn_engine_worker_with_idle_timeout(
             );
             refresh_cached_metrics(&mut engine, &scheduler, &cached_metrics_worker);
 
-            if let Ok(mut snapshot) = cached_metrics_worker.write() {
+            {
+                let mut snapshot = cached_metrics_worker.write().unwrap_or_else(|e| e.into_inner());
                 snapshot.residency.idle_timeout_secs = idle_timeout_secs;
                 snapshot.loaded(started);
             }
@@ -955,6 +954,8 @@ pub fn spawn_engine_worker_with_idle_timeout(
                 caps,
                 effective: effective_cfg,
                 timeout: Duration::from_secs(idle_timeout_secs),
+                restart_required: false,
+                pending: VecDeque::new(),
             };
             alive_worker.store(true, Ordering::Release);
             let _ = init_tx.send(Ok((caps, effective_cfg, effective_max_k)));
@@ -1017,21 +1018,10 @@ fn refresh_cached_metrics(
     scheduler: &Scheduler,
     cached_metrics: &Arc<RwLock<WorkerSnapshot>>,
 ) {
-    let stats = scheduler.stats();
-    match engine.telemetry() {
-        Ok(telem) => {
-            if let Ok(mut g) = cached_metrics.write() {
-                g.telem = telem;
-                g.stats = stats;
-            }
-        }
-        Err(err) => {
-            tracing::warn!(error = %err, "engine.telemetry() failed; retaining previous telemetry snapshot");
-            if let Ok(mut g) = cached_metrics.write() {
-                g.stats = stats;
-            }
-        }
-    }
+    let telemetry = engine.telemetry();
+    let mut snapshot = cached_metrics.write().unwrap_or_else(|e| e.into_inner());
+    snapshot.update_telemetry(telemetry);
+    snapshot.stats = scheduler.stats();
 }
 
 fn advance_constrained_tokens(
@@ -1075,7 +1065,6 @@ fn handle_cmd(
 ) -> bool {
     match cmd {
         EngineCmd::Submit {
-            enqueued_at: _,
             mut params,
             skip_special_tokens,
             preserve_chat_markup,
@@ -1204,7 +1193,7 @@ fn run_worker_loop(
         let Some(engine) = slot.live.as_mut() else {
             return;
         };
-        while let Ok(cmd) = cmd_rx.try_recv() {
+        while let Some(cmd) = slot.pending.pop_front().or_else(|| cmd_rx.try_recv().ok()) {
             if handle_cmd(
                 cmd,
                 scheduler,
@@ -2070,14 +2059,8 @@ mod tests {
             config_toml_path: Some(path.to_string_lossy().into_owned()),
             ..EngineInitConfig::dummy(2)
         };
-        let (worker, join) = spawn_engine_worker_with_idle_timeout(
-            init,
-            Arc::new(Tokenizer::dummy()),
-            Some(0),
-            64,
-            1,
-        )
-        .unwrap();
+        let (worker, join) =
+            spawn_engine_worker(init, Arc::new(Tokenizer::dummy()), Some(0), 64, 1).unwrap();
         let wait_for_sleep = || {
             let started = Instant::now();
             while worker.residency().model_state != ModelState::Unloaded {
@@ -2130,8 +2113,8 @@ mod tests {
             max_layers_override: Some(2),
             ..EngineInitConfig::default()
         };
-        let (handle, join) =
-            spawn_engine_worker(init, Arc::clone(&tok), Some(0), 64).expect("spawn dummy worker");
+        let (handle, join) = spawn_engine_worker(init, Arc::clone(&tok), Some(0), 64, 0)
+            .expect("spawn dummy worker");
 
         let schema_json: serde_json::Value = serde_json::from_str(
             r#"{

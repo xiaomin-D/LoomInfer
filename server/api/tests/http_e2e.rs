@@ -60,7 +60,8 @@ impl TestServer {
         max_connections: usize,
     ) -> Self {
         let tok = Arc::new(Tokenizer::dummy());
-        let (worker, join) = spawn_engine_worker(init, tok, Some(0), 2048).expect("spawn worker");
+        let (worker, join) =
+            spawn_engine_worker(init, tok, Some(0), 2048, 0).expect("spawn worker");
         let hardware = HardwareProbe::new(0, "");
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let eff = worker.effective_config();

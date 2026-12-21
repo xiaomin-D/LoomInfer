@@ -32,7 +32,7 @@ loom-server [MODEL_DIR] [OPTIONS]
 | `--chunk-size <N>` / `--prefill-chunk-size <N>` | `16384` | Max pure-prefill chunk size in tokens |
 | `--max-connections <N>` | `256` | Max concurrent open TCP / in-flight HTTP connections (excess sockets shed with `503`) |
 | `--host <ADDR>` / `--port <PORT>` | `127.0.0.1:8080` | HTTP bind host and port |
-| `--api-key <KEY>` | `LOOM_API_KEY` | Optional constant-time Bearer / `x-api-key` authentication on `/v1/*`, `/metrics`, `/system`, and `/hardware` (checked before `100 Continue` and before reading body; `/` and `/health` remain open for liveness probes) |
+| `--api-key <KEY>` | `LOOM_API_KEY` | Optional constant-time Bearer / `x-api-key` authentication on `/v1/*`, `/metrics`, `/system`, and `/hardware` (checked before `100 Continue` and before reading body; `/` and `/health` remain open for probes) |
 | `--cors-allow-origin <ORIGINS>` | *(off by default)* (`LOOM_CORS_ALLOW_ORIGIN`) | Explicit comma-separated (or repeatable) browser CORS `Origin` allowlist (e.g. `http://localhost:5173`). Disabled by default so arbitrary web pages cannot call a local server. |
 | `--allowed-hosts <HOSTS>` | loopback + `--host` (`LOOM_ALLOWED_HOSTS`) | Extra comma-separated hostnames allowed in the HTTP `Host` header (anti-DNS-rebinding; unexpected `Host` returns `403 Forbidden`) |
 | `--log-format <text\|json>` | `text` | Structured log output format via `tracing-subscriber` |
@@ -49,9 +49,23 @@ loom-server ~/models/Qwen4-35B-A3B-NVFP4 --idle-timeout-secs 300
 
 The server loads the checkpoint once at startup. The timer starts when the scheduler has no active or queued work and has released all sequences. Generation can run longer than the timeout. When the timer expires, the engine releases model weights, in-memory KV caches and scratch buffers. It keeps no extra copy of the weights on disk. The HTTP listener, tokenizer and stored Responses objects retain their normal lifetime. Driver contexts, OS file caches and some process memory can remain allocated.
 
-The first inference request waits for the model to reload from the original checkpoint. Concurrent arrivals share the same load. Set client and reverse proxy timeouts high enough for a cold start, including the wait for the first SSE headers. Keep the checkpoint, tokenizer and configuration unchanged while serving. A failed reload returns HTTP 503 to waiting clients. A subsequent request can retry after the problem is fixed.
+The first inference request waits for the model to reload from the original checkpoint. Concurrent arrivals share the same load. Set client and reverse proxy timeouts high enough for a cold start, including the wait for the first SSE headers. Keep the checkpoint, tokenizer and configuration unchanged while serving. A failed reload returns HTTP 503 to waiting clients, including requests queued during the failed load. For transient errors such as missing checkpoint files, a subsequent inference request can retry after the problem is fixed. If model capabilities or effective settings differ from startup, the failure is terminal: `restart_required` becomes `true` and all subsequent inference requests fail immediately with a restart-required error, without attempting another load. Restart the server to accept the changed model or configuration.
 
-Read `GET /health` or the `framework` object in `GET /system` to inspect `model_state` (`ready`, `unloading`, `unloaded`, `loading`, `load_failed`), `idle_timeout_secs`, `load_count` (successful loads including startup) and `last_load_ms`. Health reports worker liveness even while unloaded. Polling, listing models and counting tokens do not wake the model. Engine-specific counters reset across unloads. Scheduler totals span the process lifetime.
+Read `GET /health` or the `framework` object in `GET /system` to inspect `model_state` (`ready`, `unloading`, `unloaded`, `loading`, `load_failed`), `idle_timeout_secs`, `load_count` (successful loads including startup) and `last_load_ms`, plus `restart_required` (normally `false`). These residency fields are flattened at the top level of `/health` and within `/system.framework`. Polling, listing models and counting tokens do not wake the model. Engine-specific counters reset across unloads. Scheduler totals span the process lifetime.
+
+`/health` is a public readiness endpoint with these exact semantics:
+
+| Worker / model condition | HTTP status | JSON `status` |
+| :--- | :--- | :--- |
+| Live worker, `ready`, `unloading`, `unloaded`, or `loading` | 200 | `ok` |
+| Live worker, `load_failed` (transient or terminal) | 503 | `degraded` |
+| Worker thread exited | 503 | `unhealthy` (with an `error` message) |
+
+An unloaded or loading model remains ready to accept requests that wait for a cold load. A failed reload stays degraded until a later inference request successfully reloads it; health polling never retries a load. Operators using readiness-based routing must explicitly send a retry request after repairing a transient failure, or restart the instance. `/system` remains HTTP 200 while the worker is alive, including `load_failed`, so diagnostics remain available.
+
+Graceful shutdown waits for any in-flight cold reload to finish before exiting; the HTTP drain timeout does not bound that wait. A queued shutdown is checked before starting a reload and again after it completes, before admitting inference requests. Pending requests are rejected or closed during shutdown.
+
+The standalone live regression test requires an isolated server with a short idle timeout (for example, `loom-server --dummy-weights --idle-timeout-secs 2`). Run `python3 tests/test_idle_unload.py --url http://127.0.0.1:8080` to check unloading, diagnostic snapshots and concurrent JSON/SSE reloads. The script does not start or stop the server. An unloaded `vram_used_bytes == 0` describes the server's residency snapshot, not a measurement of all driver or process allocations.
 
 ### Environment Variables
 
@@ -75,7 +89,7 @@ For the full stable configuration reference, see [Tuning & Configuration](TUNING
 - **Anti-DNS-Rebinding `Host` Validation**: HTTP/1.1 requests must include a `Host` header matching `localhost`, `127.0.0.1`, `[::1]`, `--host`, or `--allowed-hosts` (`403 Forbidden` otherwise).
 - **Anti-CSRF `Content-Type` Enforcement**: `POST` JSON API routes (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, `/v1/messages/count_tokens`) require `Content-Type: application/json` (`415 Unsupported Media Type` otherwise).
 - **Unenumerable Response IDs**: `/v1/responses` generates 128-bit cryptographic random hex IDs (`resp_<32hex>`).
-- **Pre-Body Auth & Resource Bounds**: When `--api-key` is set, authentication runs before `100 Continue` and before reading request bodies on `/v1/*`, `/metrics`, `/system`, and `/hardware` (`/` and `/health` remain open for liveness probes). `/health` reports `503 Service Unavailable` if the engine worker is down; stop sequences are capped at `<= 16` items (`<= 128` bytes each); omitted `max_tokens` clamps to remaining context capacity (`finish_reason: "length"`).
+- **Pre-Body Auth & Resource Bounds**: When `--api-key` is set, authentication runs before `100 Continue` and before reading request bodies on `/v1/*`, `/metrics`, `/system`, and `/hardware` (`/` and `/health` remain open for probes). `/health` reports `503 Service Unavailable` if the engine worker is down or the model is in `load_failed`; stop sequences are capped at `<= 16` items (`<= 128` bytes each); omitted `max_tokens` clamps to remaining context capacity (`finish_reason: "length"`).
 
 ---
 
@@ -123,7 +137,7 @@ lowbit_kv = true
 | Endpoint | Method(s) | Auth (`--api-key`) | Purpose |
 | :--- | :---: | :---: | :--- |
 | `/` | `GET`, `HEAD` | Public | Service info JSON (`{"name":"LoomInfer","version":...,"status":"ok","endpoints":[...]}`) |
-| `/health` | `GET` | Public | Liveness probe & active model capabilities |
+| `/health` | `GET` | Public | Readiness probe & model capabilities (see residency semantics above) |
 | `/v1/models`, `/v1/models/{id}` | `GET` | Required | OpenAI-compatible model listing & ID lookup (`404` on unknown ID) |
 | `/v1/chat/completions` | `POST` | Required | OpenAI-compatible Chat Completions (SSE, `developer` role, reasoning, parallel tools, `allowed_tools`, `logprobs`, `response_format` JSON Schema) |
 | `/v1/completions` | `POST` | Required | OpenAI-compatible Legacy Completions (SSE + `logprobs`) |

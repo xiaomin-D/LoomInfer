@@ -5,6 +5,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source-path=SCRIPTDIR
 # shellcheck source=_env.sh
 source "${SCRIPT_DIR}/_env.sh"
 
@@ -84,13 +85,7 @@ while [ $# -gt 0 ]; do
       shift 2
       ;;
     --idle-timeout-secs)
-      case "${2:-}" in
-        ''|*[!0-9]*)
-          echo "[loominfer] --idle-timeout-secs requires an integer from 0 to 31536000" >&2
-          exit 2
-          ;;
-      esac
-      EXTRA_ARGS+=(--idle-timeout-secs "$2")
+      EXTRA_ARGS+=(--idle-timeout-secs "${2:?missing value for --idle-timeout-secs}")
       shift 2
       ;;
     --quant)

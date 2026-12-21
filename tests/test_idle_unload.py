@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manual smoke test for an isolated server with a short idle timeout (1–5 s).
+"""Standalone live regression test for an isolated server with a short idle timeout (1–5 s).
 
     python3 tests/test_idle_unload.py --url http://127.0.0.1:8080
 
@@ -70,8 +70,15 @@ def main():
             check(response.code == expect, f"{path} expected {expect}, got {response.code}")
             return read_stream(response) if body and body.get("stream") else json.load(response)
 
+    def check_residency(info):
+        check("residency" not in info, "residency fields must be flattened")
+        for key in ("idle_timeout_secs", "load_count", "last_load_ms"):
+            check(type(info.get(key)) is int and info[key] >= 0, info)
+        check(info.get("restart_required") is False, info)
+
     def health():
         info = request("/health")
+        check_residency(info)
         check(info["status"] == "ok" and info["load_count"] >= 1, info)
         return info
 
@@ -114,8 +121,10 @@ def main():
     print(f"unloaded after {time.monotonic() - start:.2f}s, load_count={count}", flush=True)
     for _ in range(3):
         framework = request("/system")["framework"]
+        check_residency(framework)
         check(framework["model_state"] == "unloaded" and framework["load_count"] == count, framework)
         shuttle = framework["shuttle"]
+        # These zeros describe the unloaded residency snapshot, not all driver/process memory.
         check(shuttle["vram_used_bytes"] == 0 and shuttle["host_pinned_bytes"] == 0, shuttle)
         request("/metrics")
         request("/v1/models")
