@@ -1,13 +1,14 @@
 //! Core model-agnostic chat dialect types, tool definitions, and registry.
 
 use crate::dialects::{
-    DeepSeekV41ChatTemplate, Hy4ChatTemplate, Qwen4ChatTemplate, DSV41_THINK_END_TOKEN,
-    THINK_END_TOKEN, THOUGHT_END_TOKEN,
+    DeepSeekV41ChatTemplate, Hy4ChatTemplate, MuseGlimmerChatTemplate, Qwen4ChatTemplate,
+    DSV41_THINK_END_TOKEN, THINK_END_TOKEN, THOUGHT_END_TOKEN,
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-/// Canonical closing thinking tags across all supported model dialects.
+/// Canonical closing thinking tags across standard XML/token reasoning dialects
+/// (Hy4, Qwen4, DeepSeek-V4.1). Muse Glimmer uses its own dialect-specific close marker.
 pub const ALL_THINK_CLOSE_TAGS: &[&str] =
     &[DSV41_THINK_END_TOKEN, THINK_END_TOKEN, THOUGHT_END_TOKEN];
 
@@ -20,6 +21,8 @@ pub enum DialectKind {
     Qwen4,
     /// DeepSeek-V4.1 DSML and continuous reasoning budget dialect.
     DeepSeekV41,
+    /// Meta Muse Glimmer 1.5 multi-recipient & `<atem:function_calls>` dialect.
+    MuseGlimmer,
 }
 
 /// Conversation message role.
@@ -172,7 +175,7 @@ impl ToolDefinition {
         )
     }
 
-    /// Return `true` if `target_name` matches either the bare name or the qualified name.
+    /// Return `true` if `target_name` matches the bare name or canonical `ns::name`.
     pub fn matches_name(&self, target_name: &str) -> bool {
         self.name == target_name || self.qualified_name() == target_name
     }
@@ -393,6 +396,22 @@ impl ReasoningEffort {
             Self::Budget(b) => Some(b.clamp(1, 100)),
         }
     }
+
+    /// Muse Glimmer 1.5 discrete `Reasoning strength` level (`8`, `32`, `256`, or `512`).
+    pub fn muse_strength(self) -> u16 {
+        match self {
+            Self::NoThink | Self::Low => 8,
+            Self::Medium => 32,
+            Self::High => 256,
+            Self::XHigh | Self::Max => 512,
+            Self::Budget(b) => match b {
+                0..=20 => 8,
+                21..=50 => 32,
+                51..=85 => 256,
+                _ => 512,
+            },
+        }
+    }
 }
 
 /// Template rendering controls passed to [`ChatDialect::format_with_tools`].
@@ -435,6 +454,16 @@ pub trait ChatDialect: Sync {
     fn name(&self) -> &'static str;
     /// Return `(open_tag, close_tag)` for this dialect's reasoning delimiters.
     fn think_tags(&self) -> (&'static str, &'static str);
+    /// Return closing thinking tags recognized for this dialect during streaming
+    /// and structured-output decoding.
+    fn think_close_tags(&self) -> &'static [&'static str] {
+        ALL_THINK_CLOSE_TAGS
+    }
+    /// Return `true` if this dialect always emits a pre-JSON recipient/thinking header
+    /// whenever tools are declared (even under `ReasoningEffort::NoThink`).
+    fn requires_thinking_prefix_for_structured_tools(&self) -> bool {
+        false
+    }
     /// Return special markup tokens preserved verbatim by streaming decoding.
     fn preserved_markup_tokens(&self) -> &'static [&'static str];
 
@@ -455,6 +484,7 @@ pub trait ChatDialect: Sync {
 static HY4_DIALECT: Hy4ChatTemplate = Hy4ChatTemplate;
 static QWEN4_DIALECT: Qwen4ChatTemplate = Qwen4ChatTemplate;
 static DSV41_DIALECT: DeepSeekV41ChatTemplate = DeepSeekV41ChatTemplate;
+static MUSE_GLIMMER_DIALECT: MuseGlimmerChatTemplate = MuseGlimmerChatTemplate;
 
 /// Resolve a [`ChatDialect`] handler from a [`DialectKind`].
 pub fn dialect_for_kind(kind: DialectKind) -> &'static dyn ChatDialect {
@@ -462,6 +492,7 @@ pub fn dialect_for_kind(kind: DialectKind) -> &'static dyn ChatDialect {
         DialectKind::Hy4 => &HY4_DIALECT,
         DialectKind::Qwen4 => &QWEN4_DIALECT,
         DialectKind::DeepSeekV41 => &DSV41_DIALECT,
+        DialectKind::MuseGlimmer => &MUSE_GLIMMER_DIALECT,
     }
 }
 
@@ -470,6 +501,8 @@ pub fn dialect_for_model(model_hint: &str) -> &'static dyn ChatDialect {
     let lower = model_hint.to_ascii_lowercase();
     if lower.contains("deepseek") || lower.contains("dsv4") {
         &DSV41_DIALECT
+    } else if lower.contains("muse") || lower.contains("glimmer") {
+        &MUSE_GLIMMER_DIALECT
     } else if lower.contains("qwen") {
         &QWEN4_DIALECT
     } else {

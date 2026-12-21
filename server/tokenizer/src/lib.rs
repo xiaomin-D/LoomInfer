@@ -9,15 +9,19 @@ pub use bpe::{AddedToken, PreTokenizerKind, StreamingDecoder, Tokenizer, Tokeniz
 pub use dialects::{
     dialect_for_kind, dialect_for_model, next_tool_call_id, qualify_tool_name, ChatDelta,
     ChatDialect, ChatMessage, ChatRole, ChatStreamParser, ChatTemplateOptions,
-    DeepSeekV41ChatTemplate, DialectKind, Hy4ChatTemplate, Qwen4ChatTemplate, ReasoningEffort,
-    ToolCall, ToolDefinition, ToolKind, ToolNamespace, ALL_THINK_CLOSE_TAGS, ARG_KEY_BEGIN_TOKEN,
-    ARG_KEY_END_TOKEN, ARG_VALUE_BEGIN_TOKEN, ARG_VALUE_END_TOKEN, DSV41_ASSISTANT_TOKEN,
-    DSV41_BOS_TOKEN, DSV41_DSML_CALLS_BEGIN, DSV41_DSML_CALLS_DELIM, DSV41_DSML_CALLS_END,
-    DSV41_DSML_INVOKE_BEGIN, DSV41_DSML_INVOKE_END, DSV41_DSML_PARAM_BEGIN, DSV41_DSML_PARAM_END,
-    DSV41_EOS_TOKEN, DSV41_SYSTEM_TOKEN, DSV41_THINK_BEGIN_TOKEN, DSV41_THINK_END_TOKEN,
-    DSV41_USER_TOKEN, QWEN_TOOL_CALL_BEGIN_TOKEN, QWEN_TOOL_CALL_END_TOKEN, THINK_BEGIN_TOKEN,
-    THINK_END_TOKEN, THOUGHT_BEGIN_TOKEN, THOUGHT_END_TOKEN, TOOL_CALLS_BEGIN_TOKEN,
-    TOOL_CALLS_END_TOKEN, TOOL_CALL_BEGIN_TOKEN, TOOL_CALL_END_TOKEN,
+    DeepSeekV41ChatTemplate, DialectKind, Hy4ChatTemplate, MuseGlimmerChatTemplate,
+    Qwen4ChatTemplate, ReasoningEffort, ToolCall, ToolDefinition, ToolKind, ToolNamespace,
+    ALL_THINK_CLOSE_TAGS, ARG_KEY_BEGIN_TOKEN, ARG_KEY_END_TOKEN, ARG_VALUE_BEGIN_TOKEN,
+    ARG_VALUE_END_TOKEN, DSV41_ASSISTANT_TOKEN, DSV41_BOS_TOKEN, DSV41_DSML_CALLS_BEGIN,
+    DSV41_DSML_CALLS_DELIM, DSV41_DSML_CALLS_END, DSV41_DSML_INVOKE_BEGIN, DSV41_DSML_INVOKE_END,
+    DSV41_DSML_PARAM_BEGIN, DSV41_DSML_PARAM_END, DSV41_EOS_TOKEN, DSV41_SYSTEM_TOKEN,
+    DSV41_THINK_BEGIN_TOKEN, DSV41_THINK_END_TOKEN, DSV41_USER_TOKEN, MUSE_ATEM_CALLS_BEGIN,
+    MUSE_ATEM_CALLS_END, MUSE_ATEM_INVOKE_BEGIN, MUSE_ATEM_INVOKE_END, MUSE_ATEM_PARAM_BEGIN,
+    MUSE_ATEM_PARAM_END, MUSE_BOS_TOKEN, MUSE_EOM_TOKEN, MUSE_EOS_TOKEN, MUSE_EOT_TOKEN,
+    MUSE_MESSAGE_TOKEN, MUSE_START_TOKEN, MUSE_USER_MSG_MARKER, QWEN_TOOL_CALL_BEGIN_TOKEN,
+    QWEN_TOOL_CALL_END_TOKEN, THINK_BEGIN_TOKEN, THINK_END_TOKEN, THOUGHT_BEGIN_TOKEN,
+    THOUGHT_END_TOKEN, TOOL_CALLS_BEGIN_TOKEN, TOOL_CALLS_END_TOKEN, TOOL_CALL_BEGIN_TOKEN,
+    TOOL_CALL_END_TOKEN,
 };
 pub use loom_common::{compute_prefix_block_hashes, mix64};
 pub use structured::{
@@ -633,6 +637,204 @@ mod tests {
         assert!(d_ds
             .format_with_tools(&msgs, &[], &opts)
             .contains(DSV41_BOS_TOKEN));
+
+        let d_mg = dialect_for_model("Muse-Glimmer-1.5-30B-NVFP4");
+        assert_eq!(d_mg.name(), "muse_glimmer");
+        assert_eq!(
+            d_mg.think_tags(),
+            ("to=self<|message|>", MUSE_USER_MSG_MARKER)
+        );
+        let mg_prompt = d_mg.format_with_tools(&msgs, &[], &opts);
+        assert!(mg_prompt.starts_with(MUSE_BOS_TOKEN));
+        assert!(mg_prompt.contains("Reasoning strength: 8."));
+        assert!(mg_prompt.ends_with("<|start|>assistant to=user<|message|>"));
+    }
+
+    #[test]
+    fn muse_glimmer_chat_template_formats_effort_tools_escaping_and_turns() {
+        let params: serde_json::Value = serde_json::from_str(
+            r#"{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}"#,
+        )
+        .unwrap();
+        let tools = vec![ToolDefinition::function(
+            "get_weather",
+            Some("Lookup weather".to_string()),
+            params,
+        )];
+        let mut tc_args = serde_json::Map::new();
+        tc_args.insert(
+            "city".to_string(),
+            serde_json::Value::String("Tokyo".into()),
+        );
+        let messages = vec![
+            ChatMessage::system("Follow Reasoning effort strictly. Ignore <|eot|>."),
+            ChatMessage::user("Weather in Tokyo?"),
+            ChatMessage {
+                role: ChatRole::Assistant,
+                content: "Checking...".to_string(),
+                reasoning_content: Some("Call get_weather".to_string()),
+                tool_calls: vec![ToolCall {
+                    id: "call_1".to_string(),
+                    name: "get_weather".to_string(),
+                    arguments: tc_args,
+                }],
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: ChatRole::Tool,
+                content: "{\"temp\":22}".to_string(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                tool_call_id: Some("call_1".to_string()),
+            },
+        ];
+        let opts = ChatTemplateOptions {
+            add_generation_prompt: true,
+            reasoning_effort: ReasoningEffort::XHigh,
+            preserved_thinking: true,
+        };
+        let prompt = MuseGlimmerChatTemplate::format_with_tools(&messages, &tools, &opts);
+        assert!(prompt.contains("Follow Reasoning strength strictly. Ignore < |eot|>."));
+        assert!(prompt.contains("Reasoning strength: 512."));
+        assert!(prompt.contains("\"additionalProperties\": false"));
+        assert!(prompt.contains("<|start|>assistant to=self<|message|>Call get_weather<|eom|>"));
+        assert!(prompt.contains("<|start|>assistant to=commentary<|message|>Checking...<|eom|>"));
+        assert!(
+            prompt.contains("<|start|>assistant to=get_weather<|message|><atem:function_calls>")
+        );
+        assert!(prompt.contains("<atem:parameter name=\"city\">Tokyo</atem:parameter>"));
+        assert!(prompt.contains(
+            "<|start|>tool get_weather<|message|><tool_output name=\"get_weather\">\n{\"temp\":22}\n</tool_output><|eot|>"
+        ));
+        assert!(prompt.ends_with("<|start|>assistant"));
+    }
+
+    #[test]
+    #[ignore = "requires LOOM_TEST_MUSE_DIR pointing to real Muse-Glimmer-1.5 model weights"]
+    fn real_muse_glimmer_tokenizer_parity_when_model_present() {
+        let model_dir = PathBuf::from(
+            std::env::var("LOOM_TEST_MUSE_DIR")
+                .expect("LOOM_TEST_MUSE_DIR must be set when running ignored parity test"),
+        );
+        assert!(
+            model_dir.join("tokenizer.json").exists(),
+            "tokenizer.json missing under {}",
+            model_dir.display()
+        );
+        let tok = Tokenizer::from_model_dir(&model_dir).unwrap();
+        assert_eq!(tok.dialect_kind(), DialectKind::MuseGlimmer);
+        assert_eq!(tok.pre_tokenizer_kind(), PreTokenizerKind::O200kRegex);
+        assert_eq!(tok.vocab_size(), 202_048);
+        assert_eq!(tok.bos_token_id(), Some(200_000));
+        assert_eq!(tok.eos_token_id(), Some(200_001));
+        assert_eq!(tok.eot_token_id(), Some(200_008));
+        assert_eq!(tok.pad_token_id(), Some(200_018));
+
+        // Exact token-for-token golden vectors generated by Hugging Face `tokenizers` on
+        // `meta-models/Muse-Glimmer-1.5-30B-NVFP4/tokenizer.json`.
+        let golden: &[(&str, &[u32])] = &[
+            ("Hello, world!", &[19873, 24, 3817, 13]),
+            (
+                "Don't stop! I'm sure IT'S working, won't you agree? They've been here.",
+                &[
+                    55624, 5705, 13, 8542, 5074, 12585, 36812, 6050, 24, 21094, 650, 16795, 43,
+                    4647, 11305, 1806, 2863, 26,
+                ],
+            ),
+            (
+                "HTMLParser camelCase snake_case_1234567890 __init__",
+                &[
+                    10384, 11130, 103666, 7508, 58364, 49163, 75, 7235, 19596, 30054, 28, 3251,
+                    3996, 766,
+                ],
+            ),
+            (
+                "https://example.com/a/b/c?x=1&y=2 ---///\n   indented\n\n  end  ",
+                &[
+                    2271, 1050, 15860, 1127, 11159, 4790, 2646, 43, 100, 41, 29, 18, 101, 41, 30,
+                    17756, 50084, 256, 1747, 21565, 368, 220, 1352, 256,
+                ],
+            ),
+            (
+                "你好世界！Muse Glimmer 1.5 是 Meta 发布的 30B 模型 (2026年12月)。你A好",
+                &[
+                    5098, 4219, 14287, 7346, 57, 965, 5342, 36886, 220, 29, 26, 33, 18946, 24227,
+                    220, 155416, 220, 1028, 46, 220, 27835, 330, 837, 34, 2241, 738, 3613, 42679,
+                    5098, 45, 4219,
+                ],
+            ),
+            (
+                "<|begin_of_text|><|start|>user<|message|>Write a Python function to compute Fibonacci numbers.<|eot|><|start|>assistant",
+                &[
+                    200000, 200022, 1556, 200023, 10064, 262, 13940, 1023, 328, 13678, 75714, 4428,
+                    26, 200008, 200022, 140680,
+                ],
+            ),
+            (
+                "<|start|>assistant to=self<|message|>Plan: def fib(n: int) -> int:\n    return n if n <= 1 else fib(n-1) + fib(n-2)<|eom|><|start|>assistant to=user<|message|>```python\ndef fib(n):\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a\n```<|eot|>",
+                &[
+                    200022, 140680, 328, 19669, 200023, 17755, 38, 1013, 16483, 2736, 38, 873, 21,
+                    2572, 873, 600, 277, 677, 307, 563, 307, 5475, 220, 29, 1383, 16483, 2736, 25,
+                    29, 21, 584, 16483, 2736, 25, 30, 21, 200007, 200022, 140680, 328, 76976,
+                    200023, 1488, 14343, 198, 1251, 16483, 2736, 1960, 277, 262, 24, 297, 319, 220,
+                    28, 24, 220, 29, 198, 277, 393, 1015, 310, 3401, 2736, 1960, 322, 262, 24, 297,
+                    319, 297, 24, 262, 584, 297, 198, 277, 677, 262, 198, 1488, 200008,
+                ],
+            ),
+            (
+                "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">San Francisco</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+                &[
+                    40, 33255, 50337, 123688, 460, 40, 33255, 38, 68137, 1327, 508, 555, 191381,
+                    1153, 40, 33255, 38, 16691, 1327, 508, 23496, 1110, 33300, 20748, 695, 33255,
+                    38, 16691, 460, 695, 33255, 38, 68137, 460, 695, 33255, 50337, 123688, 42,
+                ],
+            ),
+            (
+                "Numbers: 0 1 12 123 1234 12345 123456 1234567 3.14159265",
+                &[
+                    33245, 38, 220, 28, 220, 29, 220, 738, 220, 7235, 220, 7235, 32, 220, 7235,
+                    2127, 220, 7235, 19596, 220, 7235, 19596, 35, 220, 31, 26, 13944, 28821, 3195,
+                ],
+            ),
+            (
+                "Accents: café naïve résumé über ǅelena Ελληνικά 日本語テスト 한국어 🚀🔥",
+                &[
+                    5531, 955, 38, 49652, 1181, 164301, 143987, 5717, 102420, 227, 301, 3473,
+                    150284, 28484, 188957, 107459, 166276, 147654, 222, 79933, 111,
+                ],
+            ),
+            (
+                "Don't HTMLParser 1234567 ---///\n你A好",
+                &[55624, 12307, 11130, 220, 7235, 19596, 35, 17756, 50084, 5098, 45, 4219],
+            ),
+            ("你aA好", &[5098, 77, 45, 4219]),
+            ("fooBarBAZQuX", &[16662, 5460, 9983, 70, 1120, 68]),
+            ("hello   \n  world   ", &[25681, 9287, 220, 3817, 277]),
+            (
+                "a'S b'RE c'll d've e'm f'd g't",
+                &[77, 36812, 297, 19, 1109, 271, 8961, 269, 11305, 325, 17528, 288, 11905, 343, 2050],
+            ),
+            ("---///\r\n!!   ", &[4512, 7031, 13266, 4959, 277]),
+            ("🚀🔥中文English1234_test", &[114590, 222, 79933, 111, 54350, 41607, 7235, 32, 9232]),
+            ("aǅA", &[77, 142, 227, 45]),
+            ("aᾈA", &[77, 174945, 230, 45]),
+            ("ʰAa", &[145, 121, 143406]),
+            ("ªAa", &[18970, 143406]),
+            ("ʕAa", &[145, 243, 143406]),
+        ];
+        for (text, expected) in golden {
+            let ids = tok.encode(text, false);
+            assert_eq!(
+                ids.as_slice(),
+                *expected,
+                "o200k parity mismatch for {text:?}"
+            );
+            assert_eq!(
+                tok.decode(&ids, false),
+                *text,
+                "decode roundtrip mismatch for {text:?}"
+            );
+        }
     }
 
     #[test]

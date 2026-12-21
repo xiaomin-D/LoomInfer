@@ -1082,14 +1082,9 @@ LoomStatus Qwen4FlashModel::init_ple_layer(uint32_t layer_idx, std::unique_ptr<Q
     if (prefault && !ple->owned_l2_mmaps.empty()) {
       std::vector<std::thread> ths;
       ths.reserve(ple->owned_l2_mmaps.size());
-      std::atomic<uint64_t> sink{0};
       for (const auto& reg : ple->owned_l2_mmaps) {
-        ths.emplace_back([reg, &sink]() {
+        ths.emplace_back([reg]() {
           pal::advise_willneed(reg.ptr, reg.size);
-          const auto* p = static_cast<const uint8_t*>(reg.ptr);
-          uint64_t acc = 0;
-          for (size_t off = 0; off < reg.size; off += 4096) acc += p[off];
-          sink.fetch_add(acc, std::memory_order_relaxed);
         });
       }
       for (auto& th : ths) th.join();

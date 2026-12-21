@@ -30,6 +30,12 @@ void ModelRegistry::register_builtins_locked() {
   factories_["HYV4FlashForCausalLM"] = hy4;
   factories_["hy_v4_flash"] = hy4;
 
+  auto muse = []() { return create_muse_glimmer_model(); };
+  factories_["MuseGlimmerForConditionalGeneration"] = muse;
+  factories_["MuseGlimmerForCausalLM"] = muse;
+  factories_["muse_glimmer"] = muse;
+  factories_["muse_glimmer_text"] = muse;
+
   /* Synthetic test-only aliases strictly for --dummy-weights mode (never real HF architectures). */
   auto mock = []() { return create_mock_model(); };
   factories_["mock"] = mock;

@@ -361,6 +361,10 @@ bool MetalRuntime::ensure_initialized() {
           "hc_up_mix_prefill_bf16_k", "hc_up_mix_prefill_fp8_k",
           "gemm_bf16_small_m_k", "gemm_bf16_f32out_small_m_k",
           "nvfp4_moe_grouped_gate_up_swiglu_k", "nvfp4_moe_grouped_down_park_k",
+          "muse_nvfp4_embed_lookup_bf16_k", "muse_qkvg_prep_d128_bf16_k",
+          "muse_rmsnorm_plus1_add_bf16_k", "muse_rmsnorm_plus1_add_prenorm_bf16_k",
+          "muse_logit_scale_softcap_f32_k", "muse_gqa_d128_splitk_reduce_k",
+          "muse_sk_reduce_bf16_k", "muse_sk_reduce_f32_k",
       };
       if (has_mpp_) {
         const char* mpp_names[] = {
@@ -374,6 +378,8 @@ bool MetalRuntime::ensure_initialized() {
             "gqa_attn_d256_prefill_mpp_bf16_k", "gqa_attn_d256_prefill_mpp_fp8_k",
             "gqa_attn_d256_sparse_prefill_mpp_bf16_k", "gqa_attn_d256_sparse_prefill_mpp_fp8_k",
             "nvfp4_moe_grouped_gate_up_mpp_k", "nvfp4_moe_grouped_down_mpp_k",
+            "muse_nvfp4_mpp_16x16x128_sk_bf16_k", "muse_nvfp4_mpp_16x16x128_sk_f32_k",
+            "muse_gqa_d128_gqa16_direct_mpp_k", "muse_gqa_d128_gqa4_direct_mpp_k",
         };
         for (const char* n : mpp_names) warm_names.push_back(n);
       }

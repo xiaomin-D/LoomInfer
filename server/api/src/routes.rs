@@ -1047,6 +1047,20 @@ async fn handle_completions(State(ctx): State<ServerContext>, body: Body) -> Res
     }
 }
 
+fn effective_allow_thinking_prefix(
+    tok: &Tokenizer,
+    parsed_allow: bool,
+    has_schema: bool,
+    has_tools: bool,
+) -> bool {
+    parsed_allow
+        || (has_schema
+            && has_tools
+            && tok
+                .dialect()
+                .requires_thinking_prefix_for_structured_tools())
+}
+
 async fn handle_chat_completions(State(ctx): State<ServerContext>, body: Body) -> Response {
     let t_start = Instant::now();
     let path = "/v1/chat/completions";
@@ -1085,9 +1099,17 @@ async fn handle_chat_completions(State(ctx): State<ServerContext>, body: Body) -
         parsed.stop,
     );
 
+    let dialect_kind = tok.dialect_kind();
+    let has_schema = compiled_schema.is_some();
+    let allow_thinking_prefix = effective_allow_thinking_prefix(
+        tok,
+        parsed.allow_thinking_prefix,
+        has_schema,
+        !parsed.tools.is_empty(),
+    );
     let reply = match ctx
         .worker
-        .submit_chat_structured(params, compiled_schema, parsed.allow_thinking_prefix)
+        .submit_chat_structured(params, compiled_schema, allow_thinking_prefix)
         .await
     {
         Ok(r) => r,
@@ -1115,7 +1137,9 @@ async fn handle_chat_completions(State(ctx): State<ServerContext>, body: Body) -
                 return;
             }
             let mut st = StreamRunStats::new(prompt_n_init);
-            let mut parser = ChatStreamParser::new(parsed.reasoning_effort, &parsed.tools);
+            let mut parser =
+                ChatStreamParser::for_dialect(dialect_kind, parsed.reasoning_effort, &parsed.tools)
+                    .with_structured_output(has_schema);
             let mut pending_lps: Vec<TokenLogprobInfo> = Vec::new();
             let mut reasoning_accum = String::new();
             let mut hb = tokio::time::interval(SSE_HEARTBEAT_INTERVAL);
@@ -1305,7 +1329,9 @@ async fn handle_chat_completions(State(ctx): State<ServerContext>, body: Body) -
         });
         sse_stream_response(sse_rx)
     } else {
-        let mut parser = ChatStreamParser::new(parsed.reasoning_effort, &parsed.tools);
+        let mut parser =
+            ChatStreamParser::for_dialect(dialect_kind, parsed.reasoning_effort, &parsed.tools)
+                .with_structured_output(has_schema);
         let mut out = CollectedChatOutput::new();
         let mut all_logprobs: Vec<TokenLogprobInfo> = Vec::new();
         let st = match collect_non_stream_events(
@@ -1466,9 +1492,17 @@ async fn handle_responses(State(ctx): State<ServerContext>, body: Body) -> Respo
         parsed.stop.clone(),
     );
 
+    let dialect_kind = tok.dialect_kind();
+    let has_schema = compiled_schema.is_some();
+    let allow_thinking_prefix = effective_allow_thinking_prefix(
+        tok,
+        parsed.allow_thinking_prefix,
+        has_schema,
+        !parsed.tools.is_empty(),
+    );
     let reply = match ctx
         .worker
-        .submit_chat_structured(params, compiled_schema, parsed.allow_thinking_prefix)
+        .submit_chat_structured(params, compiled_schema, allow_thinking_prefix)
         .await
     {
         Ok(r) => r,
@@ -1491,7 +1525,9 @@ async fn handle_responses(State(ctx): State<ServerContext>, body: Body) -> Respo
                 }
             }
             let mut st = StreamRunStats::new(prompt_n_init);
-            let mut parser = ChatStreamParser::new(parsed.reasoning_effort, &parsed.tools);
+            let mut parser =
+                ChatStreamParser::for_dialect(dialect_kind, parsed.reasoning_effort, &parsed.tools)
+                    .with_structured_output(has_schema);
             let mut hb = tokio::time::interval(SSE_HEARTBEAT_INTERVAL);
             hb.tick().await;
 
@@ -1622,7 +1658,9 @@ async fn handle_responses(State(ctx): State<ServerContext>, body: Body) -> Respo
         });
         sse_stream_response(sse_rx)
     } else {
-        let mut parser = ChatStreamParser::new(parsed.reasoning_effort, &parsed.tools);
+        let mut parser =
+            ChatStreamParser::for_dialect(dialect_kind, parsed.reasoning_effort, &parsed.tools)
+                .with_structured_output(has_schema);
         let mut out = CollectedChatOutput::new();
         let st = match collect_non_stream_events(
             reply.events,
@@ -1759,9 +1797,17 @@ async fn handle_anthropic_messages(State(ctx): State<ServerContext>, body: Body)
         parsed.stop_sequences,
     );
 
+    let dialect_kind = tok.dialect_kind();
+    let has_schema = compiled_schema.is_some();
+    let allow_thinking_prefix = effective_allow_thinking_prefix(
+        tok,
+        parsed.allow_thinking_prefix,
+        has_schema,
+        !parsed.tools.is_empty(),
+    );
     let reply = match ctx
         .worker
-        .submit_chat_structured(params, compiled_schema, parsed.allow_thinking_prefix)
+        .submit_chat_structured(params, compiled_schema, allow_thinking_prefix)
         .await
     {
         Ok(r) => r,
@@ -1777,7 +1823,9 @@ async fn handle_anthropic_messages(State(ctx): State<ServerContext>, body: Body)
         let mut shutdown = ctx.shutdown_rx.clone();
         tokio::spawn(async move {
             let mut emitter = AnthropicSseEmitter::new(msg_id.clone(), parsed.model.clone());
-            let mut parser = ChatStreamParser::new(parsed.reasoning_effort, &parsed.tools);
+            let mut parser =
+                ChatStreamParser::for_dialect(dialect_kind, parsed.reasoning_effort, &parsed.tools)
+                    .with_structured_output(has_schema);
             let mut st = StreamRunStats::new(prompt_n_init);
             let mut hb = tokio::time::interval(SSE_HEARTBEAT_INTERVAL);
             hb.tick().await;
@@ -1942,7 +1990,9 @@ async fn handle_anthropic_messages(State(ctx): State<ServerContext>, body: Body)
         });
         sse_stream_response(sse_rx)
     } else {
-        let mut parser = ChatStreamParser::new(parsed.reasoning_effort, &parsed.tools);
+        let mut parser =
+            ChatStreamParser::for_dialect(dialect_kind, parsed.reasoning_effort, &parsed.tools)
+                .with_structured_output(has_schema);
         let mut out = CollectedChatOutput::new();
         let st = match collect_non_stream_events(
             reply.events,

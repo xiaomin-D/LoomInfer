@@ -31,7 +31,7 @@
 
 **LoomInfer** is a Rust and C++20 inference engine (with zero Python runtime dependency) built to run large mixture-of-experts (MoE) models locally—even when checkpoints far exceed GPU memory.
 
-- **Up to 748B MoE on One Consumer GPU (+ RAM & NVMe)** — Runs **DeepSeek-V4.1-Flash (748B, with 48–128 GB RAM + NVMe)**, **Hy4-Flash (220B)**, and **Qwen4-35B** directly from unmodified safetensors (zero conversion), with built-in speculative decoding.
+- **Up to 748B MoE & 30B Dense on Consumer Hardware** — Runs **DeepSeek-V4.1-Flash (748B, with 48–128 GB RAM + NVMe)**, **Hy4-Flash (220B)**, **Qwen4-35B**, and **Muse Glimmer 1.5 (30B dense)** directly from unmodified safetensors (zero conversion), with built-in speculative decoding.
 - **3-Tier Memory Paging (`ShuttlePaging`)** — Streams MoE experts, KV cache, and large lookup tables across VRAM, RAM, and NVMe (or Apple UMA + NVMe).
 - **Long Context (Qwen4 up to 1M Tokens)** — Tested to **1,048,576 tokens** on Qwen4 (525K on Hy4, 64K on DeepSeek); Direct I/O (`O_DIRECT` / `F_NOCACHE`) avoids OS page-cache bloat while streaming weights.
 - **Custom CUDA SM120 & Metal 4 Kernels** — Hand-tuned Blackwell Tensor Core kernels (with CUDA Graphs) and zero-copy Metal 4 shaders behind a pure-C11 ABI.
@@ -69,12 +69,14 @@ Relocatable tarballs (`bin/loom-server` + bundled shared libraries) are also pub
 | **`Qwen4-35B-A3B-NVFP4`** | ~44 GB* | RTX 5090 (32 GB; 8–16 GB sim.) · M5 Pro (48 GB; 10 GiB cap ≈ 16 GB Mac) | Community NVFP4 (`RadixArk`, Apache-2.0) | [HF](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) · [ModelScope](https://modelscope.cn/models/RadixArk/Qwen4-35B-A3B-NVFP4) |
 | **`Qwen4-35B-A3B-Dflash2`** *(opt.)* | ~0.75 GB | +0.3–0.6 GB GPU (auto-detected sibling dir) | Community drafter (`RadixArk`, Apache-2.0) | [HF](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) · [ModelScope](https://modelscope.cn/models/RadixArk/Qwen4-35B-A3B-Dflash2) |
 | **`Qwen4-35B-A3B-FP8`** | ~57 GB* | RTX 5090 (32 GB) + 64 GB RAM | Official (`Qwen`, Apache-2.0) | [HF](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) · [ModelScope](https://modelscope.cn/models/Qwen/Qwen4-35B-A3B-FP8) |
+| **`Muse-Glimmer-1.5-30B-NVFP4`** *(30B dense)* | ~16.2 GB* | RTX 5090 (32 GB) · M5 Pro (48 GB) | Official (`meta-models`, Apache-2.0) | [HF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) |
+| **`Muse-Glimmer-1.5-30B-NVFP4-assistant`** *(opt.)* | ~1.7 GB | +1.6 GiB GPU (auto-detected sibling dir) | Official drafter (`meta-models`, Apache-2.0) | [HF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) |
 | **`Hy4-Flash-NVFP4`** *(220B)* | ~145 GB | RTX 5090 (32 GB; 8–16 GB sim.) + 32–128 GB RAM | Community ModelOpt (`atakans`, Tencent Hy 1.0) | [HF](https://huggingface.co/atakans/Hy4-flash-NVFP4) |
 | **`DeepSeek-V4.1-Flash`** *(748B)* | ~510 GB | RTX 5090 (32 GB; 14.5 GB sim.) + 48–128 GB RAM + NVMe | Official (`deepseek-ai`, MIT) | [HF](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) · [ModelScope](https://modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214) |
 
-\* Qwen4 checkpoints include BF16 dense layers, FP8 per-layer embeddings (~19.5 GiB), and unmodified vision-tower weights (skipped in text-only mode). Weights are distributed separately under their own licenses.
+\* Qwen4 and Muse Glimmer 1.5 checkpoints include unmodified vision-tower weights (skipped in text-only mode); Qwen4 additionally includes BF16 dense layers and FP8 per-layer embeddings (~19.5 GiB). Weights are distributed separately under their own licenses.
 
-`8–16 GB` GPU and `10 GiB cap (≈ 16 GB Mac)` tiers are **budget-simulated on RTX 5090 (32 GB) / M5 Pro (48 GB)** via memory caps; native lower-bandwidth hardware will see different throughput. On Apple Silicon, **macOS 26+** uses **Metal 4** automatically at runtime while **macOS 14 / 15** uses the **MSL 3.1** compatibility path (not separately benchmarked; Qwen4 NVFP4 + optional DFlash2, falling back to built-in MTP). Hy4 and DeepSeek require Linux / WSL2 with CUDA 12.8+; their CPU-assisted MoE fast path requires **AVX-512-BF16** (AMD Zen 4/5, Intel Xeon Sapphire Rapids+), while CPUs without AVX-512-BF16 (e.g. Intel desktop Raptor Lake / Arrow Lake) fall back to scalar CPU compute with lower beyond-VRAM throughput.
+`8–16 GB` GPU and `10 GiB cap (≈ 16 GB Mac)` tiers are **budget-simulated on RTX 5090 (32 GB) / M5 Pro (48 GB)** via memory caps; native lower-bandwidth hardware will see different throughput. On Apple Silicon, **macOS 26+** uses **Metal 4** automatically at runtime while **macOS 14 / 15** uses the **MSL 3.1** compatibility path (not separately benchmarked; supports Qwen4 NVFP4 and Muse Glimmer 1.5 NVFP4 + optional DFlash2). Hy4 and DeepSeek require Linux / WSL2 with CUDA 12.8+; their CPU-assisted MoE fast path requires **AVX-512-BF16** (AMD Zen 4/5, Intel Xeon Sapphire Rapids+), while CPUs without AVX-512-BF16 (e.g. Intel desktop Raptor Lake / Arrow Lake) fall back to scalar CPU compute with lower beyond-VRAM throughput.
 
 ---
 
@@ -88,9 +90,9 @@ Relocatable tarballs (`bin/loom-server` + bundled shared libraries) are also pub
 </picture>
 </div>
 
-Bars show out-of-the-box `POST /v1/chat/completions` streaming decode averages using the published `v0.1.0` binaries across **4 full coding agent tasks × 2,048 tokens** (`8,192` output tokens per model, direct code output, `temperature = 0`: pelican-on-bicycle SVG, Python LRU+TTL cache & tests, single-file Web telemetry UI, and Rust SPSC ring buffer & tests).
+Bars show out-of-the-box `POST /v1/chat/completions` streaming decode averages across **4 full coding agent tasks × 2,048 tokens** (`8,192` output tokens per model, direct code output, `temperature = 0`: pelican-on-bicycle SVG, Python LRU+TTL cache & tests, single-file Web telemetry UI, and Rust SPSC ring buffer & tests).
 
-- **Per-task streaming range**: RTX 5090 `463.4–713.5 tok/s` (Qwen4 NVFP4), `276.8–413.4` (Qwen4 FP8), `56.5–67.5` (Hy4 220B), `9.4–17.6 tok/s` (DeepSeek 748B); Apple M5 Pro `86.8–144.6 tok/s` (Qwen4 NVFP4).
+- **Per-task streaming range**: RTX 5090 `463.4–713.5 tok/s` (Qwen4 NVFP4), `276.8–413.4` (Qwen4 FP8), `220.6–472.1` (Muse Glimmer 1.5 30B), `56.5–67.5` (Hy4 220B), `9.4–17.6 tok/s` (DeepSeek 748B); Apple M5 Pro `86.8–144.6 tok/s` (Qwen4 NVFP4), `25.3–61.2 tok/s` (Muse Glimmer 1.5 30B).
 - Full per-task breakdown, long-context runs, and budget-simulated tables live in [Benchmarks](docs/BENCHMARKS.md) and [Precision](docs/PRECISION.md).
 
 ---

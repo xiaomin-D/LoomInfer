@@ -262,6 +262,7 @@ std::unique_ptr<ILoomModel> create_mock_model();
 std::unique_ptr<ILoomModel> create_hy4_flash_model();
 std::unique_ptr<ILoomModel> create_qwen4_moe_model();
 std::unique_ptr<ILoomModel> create_dsv41_flash_model();
+std::unique_ptr<ILoomModel> create_muse_glimmer_model();
 std::unique_ptr<ILoomModel> create_model_by_arch(const std::string& hf_arch);
 
 }  // namespace loom

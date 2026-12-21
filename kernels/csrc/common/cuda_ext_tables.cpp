@@ -626,6 +626,21 @@ const LoomExtQwen4Ops kCudaQwen4Ops = {
     .hc_up_mix_fp8_splitk16_prequant_mxfp8_bf16 = wrap_hc_up_mix_fp8_splitk16_prequant_mxfp8_bf16,
 };
 
+const LoomExtMuseOps kCudaMuseOps = {
+    .struct_size = sizeof(LoomExtMuseOps),
+    .abi_version = LOOM_KERNEL_ABI_VERSION,
+    .nvfp4_embed_lookup_bf16 = loom_dev_muse_nvfp4_embed_lookup_bf16,
+    .muse_qkvg_prep_bf16 = loom_dev_muse_qkvg_prep_bf16,
+    .rmsnorm_plus1_add_bf16 = loom_dev_muse_rmsnorm_plus1_add_bf16,
+    .logit_scale_softcap_f32 = loom_dev_muse_logit_scale_softcap_f32,
+    .rmsnorm_plus1_add_prenorm_bf16 = loom_dev_muse_rmsnorm_plus1_add_prenorm_bf16,
+    .gqa_attn_d128_splitk_bf16 = loom_dev_muse_gqa_attn_d128_splitk_bf16,
+    .nvfp4_w4a16_linear_sk = loom_dev_muse_nvfp4_w4a16_linear_sk,
+    .nvfp4_w4a4_linear_sk_bf16 = loom_dev_muse_nvfp4_w4a4_linear_sk_bf16,
+    .swiglu_split_quant_nvfp4_bf16 = loom_dev_muse_swiglu_split_quant_nvfp4_bf16,
+    .bf16_gemm_m16_sk_bf16 = loom_dev_muse_bf16_gemm_m16_sk_bf16,
+};
+
 }  // namespace
 
 extern "C" {
@@ -633,5 +648,6 @@ extern "C" {
 const LoomExtHy4Ops* loom_dev_get_ext_hy4(void) { return &kCudaHy4Ops; }
 const LoomExtDsv41Ops* loom_dev_get_ext_dsv41(void) { return &kCudaDsv41Ops; }
 const LoomExtQwen4Ops* loom_dev_get_ext_qwen4(void) { return &kCudaQwen4Ops; }
+const LoomExtMuseOps* loom_dev_get_ext_muse(void) { return &kCudaMuseOps; }
 
 }  // extern "C"

@@ -2,6 +2,7 @@
 #include "loom_ext_hy4.h"
 #include "loom_ext_dsv41.h"
 #include "loom_ext_qwen4.h"
+#include "loom_ext_muse.h"
 
 #include <algorithm>
 #include <cmath>
@@ -98,6 +99,13 @@ struct QsaIndexerPagedParams { int32_t T, max_pages, page_size, keys_stride, H, 
 struct SpecAcceptParams { int32_t draft_k, start_pos; };
 struct HcInjectRmsNormParams { int32_t num_tokens, hc_count, hidden_dim, inj_stride; float eps; };
 struct HcPartialInjectRmsNormParams { int32_t num_tokens, hc_count, hidden_dim, inj_stride, top_k; float eps; };
+struct MuseEmbedParams { int32_t num_tokens, vocab_size, hidden_dim, apply_rmsnorm, has_raw_out; float scale2, eps; };
+struct MuseQkvgPrepParams { int32_t num_tokens, num_q_heads, num_kv_heads, head_dim, ring_cap; float rope_theta, qk_scale_factor, eps; };
+struct MuseRmsNormAddParams { int32_t rows, dim, use_vec4; float eps; };
+struct MuseRmsNormAddPrenormParams { int32_t rows, dim, use_vec4; float post_eps, pre_eps; };
+struct MuseLogitSoftcapParams { int64_t total_elems; float output_multiplier, softcap; };
+struct MuseAttnParams { int32_t T, kv_len, kv_ring_cap, swa_window, is_causal, Hq, Hkv, split_k; float scale; };
+struct MuseNvfp4SkParams { int32_t M, N, K, split_k; float scale2; };
 alignas(64) static const uint8_t kMetalMoePartialSentinel = 0;
 struct SplitGdnConv1dK4Params { int32_t T, CD, VD, Hv, apply_silu, has_save; };
 struct QsaQkvPrepParams {
@@ -555,8 +563,8 @@ template <typename... Args>
 int32_t try_mpp_splitk_reduce(MetalRuntime& rt, MetalStream* s, id<MTLComputeCommandEncoder> enc, const char* sk_kn,
                               int32_t m, int32_t n, int32_t k, float alpha, float beta, int32_t has_bias,
                               bool f32_out, const BufferBinding& bbias, const BufferBinding& bd,
-                              int32_t tile_m, int32_t tile_n, const Args&... mat_bufs) {
-  const int32_t sk = (k >= 4096) ? 8 : 4;
+                              int32_t tile_m, int32_t tile_n, int32_t sk_override, const Args&... mat_bufs) {
+  const int32_t sk = (sk_override > 0) ? sk_override : ((k >= 4096) ? 8 : 4);
   id<MTLBuffer> pbuf = nil;
   { auto& ms = moe_scratch(); std::lock_guard<std::mutex> lk(ms.mu); pbuf = ms.ensure_partial_out(static_cast<size_t>(sk) * m * n * sizeof(float)); }
   const char* red_kn = f32_out ? "gemm_splitk_reduce_f32_k" : "gemm_splitk_reduce_bf16_k";
@@ -613,8 +621,9 @@ int32_t dispatch_gemm_bf16_impl(void* stream, const void* a_bf16, const void* b_
     return emit(f32_out ? "gemm_bf16_f32out_small_m_k" : "gemm_bf16_small_m_k", sz3((n + 3) / 4), sz3(128));
   }
   if (rt.has_mpp()) {
-    if (n <= 1025 && k >= 2048) {
-      const int32_t rc = try_mpp_splitk_reduce(rt, s, enc, "gemm_bf16_mpp_sk_k", m, n, k, alpha, beta, has_bias ? 1 : 0, f32_out, bbias, bd, 32, 64, ba, bb);
+    if ((n <= 1025 && k >= 2048) || (m <= 32 && n <= 2048 && k >= 4096)) {
+      const int32_t sk_ov = (n > 1025) ? 4 : 0;
+      const int32_t rc = try_mpp_splitk_reduce(rt, s, enc, "gemm_bf16_mpp_sk_k", m, n, k, alpha, beta, has_bias ? 1 : 0, f32_out, bbias, bd, 32, 64, sk_ov, ba, bb);
       if (rc <= 0) return rc;
     }
     const bool big = (m >= 64 && n >= 256);
@@ -658,7 +667,7 @@ int32_t dispatch_fp8_g32_linear_impl(void* stream, const void* a_bf16, const voi
   }
   if (rt.has_mpp()) {
     if (n <= 1025 && k >= 2048) {
-      const int32_t rc = try_mpp_splitk_reduce(rt, s, enc, "fp8_g32_mpp_sk_k", m, n, k, 1.0f, beta, 0, f32_out, bo, bo, 32, 64, ba, bw, bs);
+      const int32_t rc = try_mpp_splitk_reduce(rt, s, enc, "fp8_g32_mpp_sk_k", m, n, k, 1.0f, beta, 0, f32_out, bo, bo, 32, 64, 0, ba, bw, bs);
       if (rc <= 0) return rc;
     }
     const bool use64 = (m > 32);
@@ -677,29 +686,36 @@ int32_t dispatch_nvfp4_linear_impl(void* stream, const void* a_bf16, const void*
   if (!enc) return -1;
   auto& rt = MetalRuntime::instance();
   Nvfp4LinearParams p{m, n, k, b_scale2};
+  const bool aligned_mpp = ((bw.offset & 15u) == 0u) && ((bs.offset & 1u) == 0u);
+  const bool aligned_1row =
+      ((ba.offset & 7u) == 0u) && ((bs.offset & 1u) == 0u) &&
+      (((k & 31) == 0) ? ((bw.offset & 15u) == 0u) : ((bw.offset & 7u) == 0u));
+  static constexpr const char* kSnBf16[8] = {
+      "nvfp4_small_n_m1_bf16_k", "nvfp4_small_n_m2_bf16_k", "nvfp4_small_n_m3_bf16_k", "nvfp4_small_n_m4_bf16_k",
+      "nvfp4_small_n_m5_bf16_k", "nvfp4_small_n_m6_bf16_k", "nvfp4_small_n_m7_bf16_k", "nvfp4_small_n_m8_bf16_k"};
+  static constexpr const char* kSnF32[8] = {
+      "nvfp4_small_n_m1_f32out_k", "nvfp4_small_n_m2_f32out_k", "nvfp4_small_n_m3_f32out_k", "nvfp4_small_n_m4_f32out_k",
+      "nvfp4_small_n_m5_f32out_k", "nvfp4_small_n_m6_f32out_k", "nvfp4_small_n_m7_f32out_k", "nvfp4_small_n_m8_f32out_k"};
+  static constexpr const char* kBf16[8] = {
+      "nvfp4_m1_bf16_k", "nvfp4_m2_bf16_k", "nvfp4_m3_bf16_k", "nvfp4_m4_bf16_k",
+      "nvfp4_m5_bf16_k", "nvfp4_m6_bf16_k", "nvfp4_m7_bf16_k", "nvfp4_m8_bf16_k"};
+  static constexpr const char* kF32[8] = {
+      "nvfp4_m1_f32out_k", "nvfp4_m2_f32out_k", "nvfp4_m3_f32out_k", "nvfp4_m4_f32out_k",
+      "nvfp4_m5_f32out_k", "nvfp4_m6_f32out_k", "nvfp4_m7_f32out_k", "nvfp4_m8_f32out_k"};
   if (m <= 8) {
+    if (rt.has_mpp() && n >= 4096 && k >= 4096 && (k & 127) == 0 && aligned_mpp) {
+      const char* kn = f32_out ? "nvfp4_mpp_h_8x16x128_f32out_k" : "nvfp4_mpp_h_8x16x128_bf16_k";
+      if (rt.pipeline(kn)) {
+        return run_tg(enc, kn, sz3((n + 15) / 16), sz3(64), p, ba, bw, bs, bo);
+      }
+    }
     if (f32_out && m >= 3 && rt.has_mpp() && n >= 8192 && (k & 127) == 0 &&
         rt.pipeline("nvfp4_mpp_h_8x16x128_f32out_k")) {
       return run_tg(enc, "nvfp4_mpp_h_8x16x128_f32out_k", sz3((n + 15) / 16), sz3(64), p, ba, bw, bs, bo);
     }
     if (n <= 1025 && k >= 1024) {
-      static constexpr const char* kSnBf16[8] = {
-          "nvfp4_small_n_m1_bf16_k", "nvfp4_small_n_m2_bf16_k", "nvfp4_small_n_m3_bf16_k", "nvfp4_small_n_m4_bf16_k",
-          "nvfp4_small_n_m5_bf16_k", "nvfp4_small_n_m6_bf16_k", "nvfp4_small_n_m7_bf16_k", "nvfp4_small_n_m8_bf16_k"};
-      static constexpr const char* kSnF32[8] = {
-          "nvfp4_small_n_m1_f32out_k", "nvfp4_small_n_m2_f32out_k", "nvfp4_small_n_m3_f32out_k", "nvfp4_small_n_m4_f32out_k",
-          "nvfp4_small_n_m5_f32out_k", "nvfp4_small_n_m6_f32out_k", "nvfp4_small_n_m7_f32out_k", "nvfp4_small_n_m8_f32out_k"};
       return run_tg(enc, (f32_out ? kSnF32 : kSnBf16)[m - 1], sz3(n), sz3(256), p, ba, bw, bs, bo);
     }
-    static constexpr const char* kBf16[8] = {
-        "nvfp4_m1_bf16_k", "nvfp4_m2_bf16_k", "nvfp4_m3_bf16_k", "nvfp4_m4_bf16_k",
-        "nvfp4_m5_bf16_k", "nvfp4_m6_bf16_k", "nvfp4_m7_bf16_k", "nvfp4_m8_bf16_k"};
-    static constexpr const char* kF32[8] = {
-        "nvfp4_m1_f32out_k", "nvfp4_m2_f32out_k", "nvfp4_m3_f32out_k", "nvfp4_m4_f32out_k",
-        "nvfp4_m5_f32out_k", "nvfp4_m6_f32out_k", "nvfp4_m7_f32out_k", "nvfp4_m8_f32out_k"};
-    const bool aligned_1row =
-        ((ba.offset & 7u) == 0u) && ((bs.offset & 1u) == 0u) &&
-        (((k & 31) == 0) ? ((bw.offset & 15u) == 0u) : ((bw.offset & 7u) == 0u));
     if (aligned_1row) {
       return run_tg(enc, (f32_out ? kF32 : kBf16)[m - 1], sz3((n + 3) / 4), sz3(128), p, ba, bw, bs, bo);
     }
@@ -707,7 +723,63 @@ int32_t dispatch_nvfp4_linear_impl(void* stream, const void* a_bf16, const void*
                   sz3((n + 31) / 32, (m + 31) / 32), sz3(128), p, ba, bw, bs, bo);
   }
   if (rt.has_mpp() && (k & 31) == 0) {
+    if (m <= 16 && !(n >= 4096 && k >= 4096) && !(f32_out && n >= 8192)) {
+      /* Preserve strict 0-ULP M<=8 vs M=9..16 invariance on shapes where m<=8 uses the SIMD path. */
+      const bool use_small_n = (n <= 1025 && k >= 1024);
+      if (use_small_n || aligned_1row) {
+        const size_t out_elem_bytes = f32_out ? sizeof(float) : sizeof(uint16_t);
+        for (int32_t m0 = 0; m0 < m; m0 += 8) {
+          const int32_t cm = std::min<int32_t>(8, m - m0);
+          const size_t a_off = static_cast<size_t>(m0) * static_cast<size_t>(k) * sizeof(uint16_t);
+          const size_t o_off = static_cast<size_t>(m0) * static_cast<size_t>(n) * out_elem_bytes;
+          BufferBinding ba_c{ba.buffer, ba.offset + a_off, (ba.remaining > a_off) ? (ba.remaining - a_off) : 0u};
+          BufferBinding bo_c{bo.buffer, bo.offset + o_off, (bo.remaining > o_off) ? (bo.remaining - o_off) : 0u};
+          Nvfp4LinearParams pc{cm, n, k, b_scale2};
+          const int32_t rc = use_small_n
+                                 ? run_tg(enc, (f32_out ? kSnF32 : kSnBf16)[cm - 1], sz3(n), sz3(256), pc, ba_c, bw, bs, bo_c)
+                                 : run_tg(enc, (f32_out ? kF32 : kBf16)[cm - 1], sz3((n + 3) / 4), sz3(128), pc, ba_c, bw, bs, bo_c);
+          if (rc != 0) return rc;
+        }
+        return 0;
+      }
+    }
+    if (m <= 16 && (k & 127) == 0 && aligned_mpp) {
+      if (n <= 2048 && rt.pipeline(f32_out ? "nvfp4_mpp_h_16x16x128_f32out_k" : "nvfp4_mpp_h_16x16x128_bf16_k")) {
+        return run_tg(enc, f32_out ? "nvfp4_mpp_h_16x16x128_f32out_k" : "nvfp4_mpp_h_16x16x128_bf16_k",
+                      sz3((n + 15) / 16, 1), sz3(64), p, ba, bw, bs, bo);
+      }
+      if (rt.pipeline(f32_out ? "nvfp4_mpp_h_16x32x128_f32out_k" : "nvfp4_mpp_h_16x32x128_bf16_k")) {
+        return run_tg(enc, f32_out ? "nvfp4_mpp_h_16x32x128_f32out_k" : "nvfp4_mpp_h_16x32x128_bf16_k",
+                      sz3((n + 31) / 32, 1), sz3(128), p, ba, bw, bs, bo);
+      }
+    }
+    if ((k & 63) == 0 && aligned_mpp &&
+        rt.pipeline(f32_out ? "nvfp4_mpp_h_32x64x64_f32out_k" : "nvfp4_mpp_h_32x64x64_bf16_k")) {
+      return run_tg(enc, f32_out ? "nvfp4_mpp_h_32x64x64_f32out_k" : "nvfp4_mpp_h_32x64x64_bf16_k",
+                    sz3((n + 63) / 64, (m + 31) / 32), sz3(128), p, ba, bw, bs, bo);
+    }
     return run_tg(enc, f32_out ? "nvfp4_mpp_64x64_f32out_k" : "nvfp4_mpp_64x64_bf16_k", sz3((n + 63) / 64, (m + 63) / 64), sz3(64), p, ba, bw, bs, bo);
+  }
+  /* On MSL 3.1 (macOS 14/15 & Paravirtual GPU without Metal 4 MPP), chunk m=9..16 into <=8-row
+   * slices with the exact same 32-lane SIMD K-reduction kernel as m=1..8 for 0-ULP M-invariance. */
+  if (!rt.has_mpp() && m <= 16) {
+    const bool use_small_n = (n <= 1025 && k >= 1024);
+    if (use_small_n || aligned_1row) {
+      const size_t out_elem_bytes = f32_out ? sizeof(float) : sizeof(uint16_t);
+      for (int32_t m0 = 0; m0 < m; m0 += 8) {
+        const int32_t cm = std::min<int32_t>(8, m - m0);
+        const size_t a_off = static_cast<size_t>(m0) * static_cast<size_t>(k) * sizeof(uint16_t);
+        const size_t o_off = static_cast<size_t>(m0) * static_cast<size_t>(n) * out_elem_bytes;
+        BufferBinding ba_c{ba.buffer, ba.offset + a_off, (ba.remaining > a_off) ? (ba.remaining - a_off) : 0u};
+        BufferBinding bo_c{bo.buffer, bo.offset + o_off, (bo.remaining > o_off) ? (bo.remaining - o_off) : 0u};
+        Nvfp4LinearParams pc{cm, n, k, b_scale2};
+        const int32_t rc = use_small_n
+            ? run_tg(enc, (f32_out ? kSnF32 : kSnBf16)[cm - 1], sz3(n), sz3(256), pc, ba_c, bw, bs, bo_c)
+            : run_tg(enc, (f32_out ? kF32 : kBf16)[cm - 1], sz3((n + 3) / 4), sz3(128), pc, ba_c, bw, bs, bo_c);
+        if (rc != 0) return -1;
+      }
+      return 0;
+    }
   }
   return run_tg(enc, f32_out ? "nvfp4_tiled_f32out_k" : "nvfp4_tiled_bf16_k", sz3((n + 31) / 32, (m + 31) / 32), sz3(128), p, ba, bw, bs, bo);
 }
@@ -2513,6 +2585,240 @@ const LoomExtQwen4Ops kMetalQwen4Ops = {
     .hc_up_mix_fp8_splitk16_prequant_mxfp8_bf16 = nullptr,
 };
 
+int32_t metal_muse_nvfp4_embed_lookup_bf16(
+    void* stream,
+    const void* embed_nvfp4,
+    const void* embed_sf_linear,
+    float embed_scale2,
+    const int32_t* token_ids_dev,
+    int32_t num_tokens,
+    int32_t vocab_size,
+    int32_t hidden_dim,
+    int32_t apply_rmsnorm,
+    float eps,
+    void* out_bf16,
+    void* out_raw_bf16_opt) {
+  if (!embed_nvfp4 || !embed_sf_linear || !token_ids_dev || !out_bf16 ||
+      num_tokens <= 0 || vocab_size <= 0 || hidden_dim <= 0 || (hidden_dim & 15) != 0) {
+    return -1;
+  }
+  BufferBinding bw{}, bsf{}, btok{}, bout{}, braw{};
+  const void* raw_bind = out_raw_bf16_opt ? out_raw_bf16_opt : out_bf16;
+  MetalStream* s = prep_stream(stream, embed_nvfp4, bw, embed_sf_linear, bsf,
+                               token_ids_dev, btok, out_bf16, bout, raw_bind, braw);
+  if (!s) return -1;
+  if (((bw.offset | bout.offset | braw.offset) & 7u) != 0u || (btok.offset & 3u) != 0u) {
+    return -1;
+  }
+  MuseEmbedParams p{num_tokens, vocab_size, hidden_dim, apply_rmsnorm ? 1 : 0,
+                    out_raw_bf16_opt ? 1 : 0, embed_scale2, eps};
+  return run_tg(s->ensure_compute_encoder(), "muse_nvfp4_embed_lookup_bf16_k",
+                MTLSizeMake(static_cast<NSUInteger>(num_tokens), 1, 1),
+                MTLSizeMake(256, 1, 1), p, bw, bsf, btok, bout, braw);
+}
+
+int32_t metal_muse_qkvg_prep_bf16(void* stream, const LoomMuseQkvgPrepDesc* d) {
+  if (!d || !d->fused_qkvg_bf16 || !d->pos_dev || !d->q_out_bf16 ||
+      !d->gate_out_bf16 || !d->k_cache_bf16 || !d->v_cache_bf16 ||
+      d->num_tokens <= 0 || d->num_q_heads <= 0 || d->num_kv_heads <= 0 ||
+      d->head_dim != 128 || d->ring_cap < 0) {
+    return -1;
+  }
+  BufferBinding bf{}, bpos{}, bq{}, bg{}, bk{}, bv{};
+  MetalStream* s = prep_stream(stream, d->fused_qkvg_bf16, bf, d->pos_dev, bpos,
+                               d->q_out_bf16, bq, d->gate_out_bf16, bg,
+                               d->k_cache_bf16, bk, d->v_cache_bf16, bv);
+  if (!s) return -1;
+  if (((bf.offset | bq.offset | bg.offset | bk.offset | bv.offset) & 7u) != 0u ||
+      (bpos.offset & 3u) != 0u) {
+    return -1;
+  }
+  const int32_t total_units = 2 * d->num_q_heads + 2 * d->num_kv_heads;
+  MuseQkvgPrepParams p{d->num_tokens, d->num_q_heads, d->num_kv_heads, d->head_dim,
+                       d->ring_cap, d->rope_theta, d->qk_scale_factor, d->eps};
+  return run_tg(s->ensure_compute_encoder(), "muse_qkvg_prep_d128_bf16_k",
+                MTLSizeMake(static_cast<NSUInteger>((total_units + 3) / 4),
+                            static_cast<NSUInteger>(d->num_tokens), 1),
+                MTLSizeMake(128, 1, 1), p, bf, bpos, bq, bg, bk, bv);
+}
+
+int32_t metal_muse_rmsnorm_plus1_add_bf16(
+    void* stream,
+    const void* x_bf16,
+    const void* weight_bf16,
+    int32_t rows,
+    int32_t dim,
+    float eps,
+    void* inout_res_bf16) {
+  if (!x_bf16 || !weight_bf16 || !inout_res_bf16 || rows <= 0 || dim <= 0) return -1;
+  BufferBinding bx{}, bw{}, br{};
+  MetalStream* s = prep_stream(stream, x_bf16, bx, weight_bf16, bw, inout_res_bf16, br);
+  if (!s || ((bx.offset | bw.offset | br.offset) & 1u) != 0u) return -1;
+  const int32_t use_vec4 = (((dim & 3) == 0) && (((bx.offset | bw.offset | br.offset) & 7u) == 0u)) ? 1 : 0;
+  MuseRmsNormAddParams p{rows, dim, use_vec4, eps};
+  return run_tg(s->ensure_compute_encoder(), "muse_rmsnorm_plus1_add_bf16_k",
+                MTLSizeMake(static_cast<NSUInteger>(rows), 1, 1),
+                MTLSizeMake(256, 1, 1), p, bx, bw, br);
+}
+
+int32_t metal_muse_logit_scale_softcap_f32(
+    void* stream,
+    float* inout_logits_f32,
+    int32_t rows,
+    int32_t vocab_size,
+    float output_multiplier,
+    float softcap) {
+  if (!inout_logits_f32 || rows <= 0 || vocab_size <= 0) return -1;
+  BufferBinding bl{};
+  MetalStream* s = prep_stream(stream, inout_logits_f32, bl);
+  if (!s || (bl.offset & 3u) != 0u) return -1;
+  const int64_t total = static_cast<int64_t>(rows) * static_cast<int64_t>(vocab_size);
+  MuseLogitSoftcapParams p{total, output_multiplier, softcap};
+  return run_1d(s->ensure_compute_encoder(), "muse_logit_scale_softcap_f32_k",
+                total, 256u, p, bl);
+}
+
+int32_t metal_muse_rmsnorm_plus1_add_prenorm_bf16(
+    void* stream,
+    const void* x_bf16,
+    const void* post_weight_bf16,
+    float post_eps,
+    void* inout_res_bf16,
+    const void* pre_weight_bf16,
+    float pre_eps,
+    int32_t rows,
+    int32_t dim,
+    void* out_prenorm_bf16) {
+  if (!x_bf16 || !post_weight_bf16 || !inout_res_bf16 || !pre_weight_bf16 || !out_prenorm_bf16 ||
+      rows <= 0 || dim <= 0) {
+    return -1;
+  }
+  BufferBinding bx{}, bpw{}, br{}, bnw{}, bo{};
+  MetalStream* s = prep_stream(stream, x_bf16, bx, post_weight_bf16, bpw,
+                               inout_res_bf16, br, pre_weight_bf16, bnw, out_prenorm_bf16, bo);
+  if (!s || ((bx.offset | bpw.offset | br.offset | bnw.offset | bo.offset) & 1u) != 0u) return -1;
+  const int32_t use_vec4 =
+      (((dim & 3) == 0) && (((bx.offset | bpw.offset | br.offset | bnw.offset | bo.offset) & 7u) == 0u)) ? 1 : 0;
+  MuseRmsNormAddPrenormParams p{rows, dim, use_vec4, post_eps, pre_eps};
+  return run_tg(s->ensure_compute_encoder(), "muse_rmsnorm_plus1_add_prenorm_bf16_k",
+                MTLSizeMake(static_cast<NSUInteger>(rows), 1, 1),
+                MTLSizeMake(256, 1, 1), p, bx, bpw, br, bnw, bo);
+}
+
+int32_t metal_muse_gqa_attn_d128_splitk_bf16(void* stream, const LoomMuseGqaAttnDesc* d) {
+  if (!d || !d->q_bf16 || !d->k_cache_bf16 || !d->v_cache_bf16 ||
+      !d->q_positions_dev || !d->out_bf16 ||
+      d->num_q_tokens <= 0 || d->kv_ring_cap < 0 ||
+      d->num_q_heads <= 0 || d->num_kv_heads <= 0 || d->head_dim <= 0) {
+    return -1;
+  }
+  auto& rt = MetalRuntime::instance();
+  const bool div_gqa = (d->num_q_heads % d->num_kv_heads) == 0;
+  const int32_t gqa = div_gqa ? (d->num_q_heads / d->num_kv_heads) : 0;
+  int32_t sk = (d->split_k > 1 && d->split_workspace_f32 != nullptr) ? d->split_k : 1;
+  const bool sk_pow2 = (sk >= 1) && ((sk & (sk - 1)) == 0);
+  const bool ring_ok = (d->kv_ring_cap == 0) || ((d->kv_ring_cap & 31) == 0);
+  const char* kn = (gqa == 16) ? "muse_gqa_d128_gqa16_direct_mpp_k" : "muse_gqa_d128_gqa4_direct_mpp_k";
+  const bool mpp_ok = rt.has_mpp() && (d->head_dim == 128) && sk_pow2 && ring_ok &&
+                      ((gqa == 16) || (gqa == 4 && d->is_causal == 0)) &&
+                      (rt.pipeline(kn) != nil);
+  if (!mpp_ok) {
+    return loom_dev_gqa_attn_dflash_ring_ex_bf16(
+        stream, d->q_bf16, d->k_cache_bf16, d->v_cache_bf16, d->q_positions_dev,
+        d->num_q_tokens, d->kv_len, d->kv_ring_cap, d->swa_window, d->is_causal,
+        d->num_q_heads, d->num_kv_heads, d->head_dim, d->attn_scale, d->out_bf16);
+  }
+  BufferBinding bq{}, bk{}, bv{}, bpos{}, bws{}, bo{};
+  const void* ws_bind = (sk > 1) ? static_cast<const void*>(d->split_workspace_f32) : d->out_bf16;
+  MetalStream* s = prep_stream(stream, d->q_bf16, bq, d->k_cache_bf16, bk, d->v_cache_bf16, bv,
+                               d->q_positions_dev, bpos, ws_bind, bws, d->out_bf16, bo);
+  if (!s) return -1;
+  if (((bq.offset | bo.offset) & 7u) != 0u || ((bk.offset | bv.offset) & 1u) != 0u ||
+      (bpos.offset & 3u) != 0u || (sk > 1 && (bws.offset & 3u) != 0u)) {
+    return loom_dev_gqa_attn_dflash_ring_ex_bf16(
+        stream, d->q_bf16, d->k_cache_bf16, d->v_cache_bf16, d->q_positions_dev,
+        d->num_q_tokens, d->kv_len, d->kv_ring_cap, d->swa_window, d->is_causal,
+        d->num_q_heads, d->num_kv_heads, d->head_dim, d->attn_scale, d->out_bf16);
+  }
+  id<MTLComputeCommandEncoder> enc = s->ensure_compute_encoder();
+  if (!enc) return -1;
+  MuseAttnParams p{d->num_q_tokens, d->kv_len, d->kv_ring_cap, d->swa_window, d->is_causal,
+                   d->num_q_heads, d->num_kv_heads, sk, d->attn_scale};
+  const int32_t t_blks = (gqa == 16) ? d->num_q_tokens : ((d->num_q_tokens + 3) / 4);
+  if (run_tg(enc, kn, sz3(d->num_kv_heads, t_blks, sk), sz3(128), p, bq, bk, bv, bpos, bws, bo) != 0) {
+    return -1;
+  }
+  if (sk > 1) {
+    if (run_tg(enc, "muse_gqa_d128_splitk_reduce_k", sz3(d->num_q_heads, d->num_q_tokens), sz3(128), p, bws, bo) != 0) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
+int32_t metal_muse_nvfp4_w4a16_linear_sk(
+    void* stream,
+    const void* a_bf16,
+    const void* b_nvfp4,
+    const void* b_sf_linear,
+    float b_scale2,
+    int32_t m,
+    int32_t n,
+    int32_t k,
+    int32_t split_k,
+    int32_t f32_out,
+    float* split_ws_f32,
+    void* out_ptr) {
+  if (!a_bf16 || !b_nvfp4 || !b_sf_linear || !out_ptr || m <= 0 || n <= 0 || k <= 0 || (k & 15) != 0) {
+    return -1;
+  }
+  auto& rt = MetalRuntime::instance();
+  const char* kn = f32_out ? "muse_nvfp4_mpp_16x16x128_sk_f32_k" : "muse_nvfp4_mpp_16x16x128_sk_bf16_k";
+  if (!rt.has_mpp() || m > 16 || k < 128 || (k & 127) != 0 || rt.pipeline(kn) == nil) {
+    return dispatch_nvfp4_linear_impl(stream, a_bf16, b_nvfp4, b_sf_linear, b_scale2, m, n, k, f32_out != 0, out_ptr);
+  }
+  const int32_t num_tiles = k >> 7;
+  int32_t sk = (split_k > 1 && split_ws_f32 != nullptr) ? split_k : 1;
+  if (sk > num_tiles) sk = num_tiles;
+  if (sk < 1) sk = 1;
+
+  BufferBinding ba{}, bw{}, bs{}, bws{}, bo{};
+  const void* ws_bind = (sk > 1) ? static_cast<const void*>(split_ws_f32) : out_ptr;
+  MetalStream* s = prep_stream(stream, a_bf16, ba, b_nvfp4, bw, b_sf_linear, bs, ws_bind, bws, out_ptr, bo);
+  if (!s) return -1;
+  if ((ba.offset & 1u) != 0u || (bw.offset & 15u) != 0u || (bs.offset & 1u) != 0u ||
+      (sk > 1 && (bws.offset & 3u) != 0u) || ((bo.offset & (f32_out ? 3u : 1u)) != 0u)) {
+    return dispatch_nvfp4_linear_impl(stream, a_bf16, b_nvfp4, b_sf_linear, b_scale2, m, n, k, f32_out != 0, out_ptr);
+  }
+  id<MTLComputeCommandEncoder> enc = s->ensure_compute_encoder();
+  if (!enc) return -1;
+  MuseNvfp4SkParams p{m, n, k, sk, b_scale2};
+  if (run_tg(enc, kn, sz3((n + 15) / 16, sk), sz3(64), p, ba, bw, bs, bws, bo) != 0) {
+    return -1;
+  }
+  if (sk > 1) {
+    const int64_t total = static_cast<int64_t>(m) * static_cast<int64_t>(n);
+    const char* rkn = f32_out ? "muse_sk_reduce_f32_k" : "muse_sk_reduce_bf16_k";
+    if (run_1d(enc, rkn, total, 256u, p, bws, bo) != 0) return -1;
+  }
+  return 0;
+}
+
+const LoomExtMuseOps kMetalMuseOps = {
+    .struct_size = sizeof(LoomExtMuseOps),
+    .abi_version = LOOM_KERNEL_ABI_VERSION,
+    .nvfp4_embed_lookup_bf16 = metal_muse_nvfp4_embed_lookup_bf16,
+    .muse_qkvg_prep_bf16 = metal_muse_qkvg_prep_bf16,
+    .rmsnorm_plus1_add_bf16 = metal_muse_rmsnorm_plus1_add_bf16,
+    .logit_scale_softcap_f32 = metal_muse_logit_scale_softcap_f32,
+    .rmsnorm_plus1_add_prenorm_bf16 = metal_muse_rmsnorm_plus1_add_prenorm_bf16,
+    .gqa_attn_d128_splitk_bf16 = metal_muse_gqa_attn_d128_splitk_bf16,
+    .nvfp4_w4a16_linear_sk = metal_muse_nvfp4_w4a16_linear_sk,
+    .nvfp4_w4a4_linear_sk_bf16 = nullptr,
+    .swiglu_split_quant_nvfp4_bf16 = nullptr,
+    .bf16_gemm_m16_sk_bf16 = nullptr,
+};
+
 }  // namespace
 
 extern "C" {
@@ -2520,5 +2826,6 @@ extern "C" {
 const LoomExtHy4Ops* loom_dev_get_ext_hy4(void) { return nullptr; }
 const LoomExtDsv41Ops* loom_dev_get_ext_dsv41(void) { return nullptr; }
 const LoomExtQwen4Ops* loom_dev_get_ext_qwen4(void) { return &kMetalQwen4Ops; }
+const LoomExtMuseOps* loom_dev_get_ext_muse(void) { return &kMetalMuseOps; }
 
 }  // extern "C"
