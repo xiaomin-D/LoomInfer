@@ -21,15 +21,65 @@ pub enum ModelState {
     Unloading,
     Unloaded,
     LoadFailed,
+    #[serde(rename = "load_failed")]
+    RestartRequired,
 }
 
-#[derive(Debug, Copy, Clone, Default, Serialize)]
+#[derive(Debug, Copy, Clone, Default)]
 pub struct ModelResidency {
     pub model_state: ModelState,
     pub idle_timeout_secs: u64,
     pub load_count: u64,
     pub last_load_ms: u64,
-    pub restart_required: bool,
+}
+
+impl ModelResidency {
+    pub fn restart_required(&self) -> bool {
+        self.model_state == ModelState::RestartRequired
+    }
+}
+
+impl Serialize for ModelResidency {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut fields = serializer.serialize_struct("ModelResidency", 5)?;
+        fields.serialize_field("model_state", &self.model_state)?;
+        fields.serialize_field("idle_timeout_secs", &self.idle_timeout_secs)?;
+        fields.serialize_field("load_count", &self.load_count)?;
+        fields.serialize_field("last_load_ms", &self.last_load_ms)?;
+        fields.serialize_field("restart_required", &self.restart_required())?;
+        fields.end()
+    }
+}
+
+// Exhaustive destructuring forces every future ABI field to be classified.
+fn core_capabilities(caps: LoomModelCapabilities) -> [u32; 10] {
+    let LoomModelCapabilities {
+        num_layers,
+        hidden_size,
+        vocab_size,
+        max_context_len,
+        max_active_seqs,
+        kv_bytes_per_token_host,
+        has_engram,
+        num_engram_layers,
+        engram_n_hashes,
+        supports_stream_mem_ops,
+        drafter_kind: _,
+        max_draft_k: _,
+    } = caps;
+    [
+        num_layers,
+        hidden_size,
+        vocab_size,
+        max_context_len,
+        max_active_seqs,
+        kv_bytes_per_token_host,
+        u32::from(has_engram),
+        num_engram_layers,
+        engram_n_hashes,
+        u32::from(supports_stream_mem_ops),
+    ]
 }
 
 #[derive(Clone, Copy, Default)]
@@ -65,7 +115,6 @@ pub(super) struct ModelSlot {
     pub caps: LoomModelCapabilities,
     pub effective: LoomEffectiveConfig,
     pub timeout: Duration,
-    pub restart_required: bool,
     // Submits collected while looking for shutdown must retain FIFO order.
     pub pending: VecDeque<EngineCmd>,
 }
@@ -87,25 +136,57 @@ fn cancel(postproc: &SyncSender<PostProcMsg>, seq_id: u64) -> bool {
 impl ModelSlot {
     fn reload(
         &mut self,
+        cache: &RwLock<WorkerSnapshot>,
         init: &mut impl FnMut(EngineInitConfig) -> Result<LoomEngine, LoomError>,
     ) -> Result<LoomEngine, WorkerError> {
-        if self.restart_required {
+        if cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .residency
+            .restart_required()
+        {
             return Err(WorkerError::RestartRequired);
         }
         let mut check_contract = || {
             let engine = init(self.config.clone())?;
-            let matches =
-                engine.capabilities() == self.caps && engine.effective_config()? == self.effective;
-            Ok::<_, LoomError>((engine, matches))
+            let effective = match engine.effective_config() {
+                Ok(effective) => effective,
+                Err(err) => {
+                    engine.shutdown();
+                    return Err(err);
+                }
+            };
+            Ok::<_, LoomError>((engine, effective))
         };
         match check_contract() {
-            Ok((engine, true)) => Ok(engine),
-            Ok((_engine, false)) => {
-                self.restart_required = true;
-                tracing::error!(
-                    "model capabilities or effective settings changed; restart the server"
-                );
-                Err(WorkerError::RestartRequired)
+            Ok((engine, effective)) => {
+                let caps = engine.capabilities();
+                if core_capabilities(caps) != core_capabilities(self.caps)
+                    || effective != self.effective
+                {
+                    engine.shutdown();
+                    cache
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .residency
+                        .model_state = ModelState::RestartRequired;
+                    tracing::error!(error = %WorkerError::RestartRequired);
+                    Err(WorkerError::RestartRequired)
+                } else if caps.drafter_kind != self.caps.drafter_kind
+                    || caps.max_draft_k != self.caps.max_draft_k
+                {
+                    tracing::error!(
+                        expected_kind = self.caps.drafter_kind,
+                        actual_kind = caps.drafter_kind,
+                        expected_max_draft_k = self.caps.max_draft_k,
+                        actual_max_draft_k = caps.max_draft_k,
+                        "drafter capabilities changed during reload; a later inference request may retry"
+                    );
+                    engine.shutdown();
+                    Err(WorkerError::ReloadFailed)
+                } else {
+                    Ok(engine)
+                }
             }
             Err(err) => {
                 tracing::error!(error = %err, "model reload failed");
@@ -210,7 +291,12 @@ impl ModelSlot {
                         reject(cmd, WorkerError::ShutDown);
                         return None;
                     }
-                    if !self.restart_required {
+                    if !cache
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .residency
+                        .restart_required()
+                    {
                         cache
                             .write()
                             .unwrap_or_else(|e| e.into_inner())
@@ -219,7 +305,7 @@ impl ModelSlot {
                         tracing::info!("reloading idle model");
                     }
                     let started = Instant::now();
-                    match self.reload(init) {
+                    match self.reload(cache, init) {
                         Ok(mut engine) => {
                             let telemetry = engine.telemetry();
                             self.live = Some(engine);
@@ -243,8 +329,12 @@ impl ModelSlot {
                         Err(err) => {
                             {
                                 let mut snapshot = cache.write().unwrap_or_else(|e| e.into_inner());
-                                snapshot.residency.model_state = ModelState::LoadFailed;
-                                snapshot.residency.restart_required = self.restart_required;
+                                snapshot.residency.model_state =
+                                    if err == WorkerError::RestartRequired {
+                                        ModelState::RestartRequired
+                                    } else {
+                                        ModelState::LoadFailed
+                                    };
                             }
                             // Drain before replying so a client's subsequent retry is not
                             // mistaken for a request already queued during this failed load.
@@ -300,7 +390,6 @@ mod tests {
             caps,
             effective,
             timeout: Duration::from_secs(1),
-            restart_required: false,
             pending: VecDeque::new(),
         }
     }
@@ -317,12 +406,20 @@ mod tests {
         let _guard = test_engine_mutex()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        for mismatch_caps in [true, false] {
+        for mismatch in 0..11 {
             let mut slot = unloaded_slot();
-            if mismatch_caps {
-                slot.caps.num_layers += 1;
-            } else {
-                slot.effective.max_layers_override += 1;
+            match mismatch {
+                0 => slot.caps.num_layers += 1,
+                1 => slot.caps.hidden_size += 1,
+                2 => slot.caps.vocab_size += 1,
+                3 => slot.caps.max_context_len += 1,
+                4 => slot.caps.max_active_seqs += 1,
+                5 => slot.caps.kv_bytes_per_token_host += 1,
+                6 => slot.caps.has_engram = !slot.caps.has_engram,
+                7 => slot.caps.num_engram_layers += 1,
+                8 => slot.caps.engram_n_hashes += 1,
+                9 => slot.caps.supports_stream_mem_ops = !slot.caps.supports_stream_mem_ops,
+                _ => slot.effective.max_layers_override += 1,
             }
             let cache = RwLock::new(WorkerSnapshot::default());
             let (tx, commands) = mpsc::channel();
@@ -345,11 +442,53 @@ mod tests {
                     .is_none());
             });
             assert_eq!(attempts, 1);
-            assert!(slot.restart_required);
             let snapshot = cache.read().unwrap();
-            assert_eq!(snapshot.residency.model_state, ModelState::LoadFailed);
-            assert!(snapshot.residency.restart_required);
+            assert_eq!(snapshot.residency.model_state, ModelState::RestartRequired);
+            assert!(snapshot.residency.restart_required());
             assert_eq!(snapshot.residency.load_count, 0);
+        }
+    }
+
+    #[test]
+    fn drafter_mismatches_allow_a_subsequent_retry() {
+        let _guard = test_engine_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for mismatch_kind in [true, false] {
+            let mut slot = unloaded_slot();
+            let original_caps = slot.caps;
+            if mismatch_kind {
+                slot.caps.drafter_kind += 1;
+            } else {
+                slot.caps.max_draft_k += 1;
+            }
+            let cache = RwLock::new(WorkerSnapshot::default());
+            let (tx, commands) = mpsc::channel();
+            let (postproc, _output) = mpsc::sync_channel(8);
+            let (cmd, reply) = submit();
+            tx.send(cmd).unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    assert_error(reply, WorkerError::ReloadFailed);
+                    let residency = cache.read().unwrap().residency;
+                    assert_eq!(residency.model_state, ModelState::LoadFailed);
+                    assert!(!residency.restart_required());
+                    tx.send(EngineCmd::Shutdown).unwrap();
+                });
+                assert!(slot.wait_for_submit(&commands, &postproc, &cache).is_none());
+            });
+            // Simulate the next load restoring the startup drafter contract.
+            slot.caps = original_caps;
+            let (cmd, reply) = submit();
+            tx.send(cmd).unwrap();
+            let admitted = slot.wait_for_submit(&commands, &postproc, &cache).unwrap();
+            reject(admitted, WorkerError::ShutDown);
+            assert_error(reply, WorkerError::ShutDown);
+            let residency = cache.read().unwrap().residency;
+            assert_eq!(residency.model_state, ModelState::Ready);
+            assert!(!residency.restart_required());
+            assert_eq!(residency.load_count, 1);
+            slot.live.take().unwrap().shutdown();
         }
     }
 
@@ -454,7 +593,7 @@ mod tests {
             output.try_recv(),
             Ok(PostProcMsg::Cancel { seq_id: 44 })
         ));
-        assert!(!slot.restart_required);
+        assert!(!cache.read().unwrap().residency.restart_required());
         assert_eq!(
             cache.read().unwrap().residency.model_state,
             ModelState::Ready

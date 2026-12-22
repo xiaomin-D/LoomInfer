@@ -512,11 +512,48 @@ pub(crate) struct OpenAiUsageCounts {
     pub reasoning_tokens: Option<usize>,
 }
 
+/// Readiness and its wire label are determined together.
+#[derive(Debug, Copy, Clone, Serialize)]
+pub(crate) enum HealthStatus {
+    #[serde(rename = "ok")]
+    Ok,
+    #[serde(rename = "degraded")]
+    RetryableFailure,
+    #[serde(rename = "degraded")]
+    RestartRequired,
+    #[serde(rename = "unhealthy")]
+    Unhealthy,
+}
+
+impl HealthStatus {
+    pub fn from_worker(alive: bool, residency: crate::worker::ModelResidency) -> Self {
+        use crate::worker::ModelState;
+        if !alive {
+            return Self::Unhealthy;
+        }
+        match residency.model_state {
+            ModelState::RestartRequired => Self::RestartRequired,
+            ModelState::LoadFailed => Self::RetryableFailure,
+            ModelState::Ready
+            | ModelState::Unloaded
+            | ModelState::Loading
+            | ModelState::Unloading => Self::Ok,
+        }
+    }
+
+    pub fn http_status(self) -> axum::http::StatusCode {
+        match self {
+            Self::Ok | Self::RetryableFailure => axum::http::StatusCode::OK,
+            Self::RestartRequired | Self::Unhealthy => axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct HealthResponse<'a> {
     #[serde(flatten)]
     pub residency: crate::worker::ModelResidency,
-    pub status: &'static str,
+    pub status: HealthStatus,
     pub model: &'a str,
     pub layers: u32,
     pub hidden_size: u32,

@@ -195,10 +195,10 @@ async fn main() {
         }
     }
 
-    // Joining waits for any synchronous cold reload already in progress.
     // Shut down the GPU engine worker before the background hardware probe so a
     // slow probe subprocess cannot delay or block clean GPU teardown.
     worker.shutdown();
+    // Joining waits for any synchronous cold reload already in progress.
     if worker_join.join().is_err() {
         tracing::error!("engine worker thread panicked during shutdown");
     }

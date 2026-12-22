@@ -72,6 +72,8 @@ def main():
 
     def check_residency(info):
         check("residency" not in info, "residency fields must be flattened")
+        check(info.get("model_state") in
+              ("ready", "loading", "unloading", "unloaded", "load_failed"), info)
         for key in ("idle_timeout_secs", "load_count", "last_load_ms"):
             check(type(info.get(key)) is int and info[key] >= 0, info)
         check(info.get("restart_required") is False, info)

@@ -193,6 +193,11 @@ impl WorkerHandle {
         self.cached_metrics.write().unwrap().residency = residency;
     }
 
+    #[cfg(test)]
+    pub(crate) fn mark_exited_for_test(&self) {
+        self.alive.store(false, Ordering::Release);
+    }
+
     pub async fn submit(
         &self,
         params: RequestParams,
@@ -856,7 +861,7 @@ fn process_postproc_emit(
 
 /// Spawn the dedicated engine worker thread plus its async output post-processor thread.
 /// `LoomEngine::init` runs inside `loom-engine-worker` so GPU context affinity lives on one thread.
-/// A zero timeout keeps the engine loaded for the entire process lifetime.
+/// A zero `idle_timeout_secs` keeps the engine loaded for the entire process lifetime.
 pub fn spawn_engine_worker(
     init_cfg: EngineInitConfig,
     tokenizer: Arc<Tokenizer>,
@@ -954,7 +959,6 @@ pub fn spawn_engine_worker(
                 caps,
                 effective: effective_cfg,
                 timeout: Duration::from_secs(idle_timeout_secs),
-                restart_required: false,
                 pending: VecDeque::new(),
             };
             alive_worker.store(true, Ordering::Release);

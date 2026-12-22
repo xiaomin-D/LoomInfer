@@ -15,8 +15,8 @@ use crate::protocol::openai::{
     format_chat_sse_role_chunk, format_chat_sse_tool_call_delta_chunk, format_chat_sse_usage_chunk,
     format_completion_response_with_logprobs, format_completion_sse_chunk_with_logprobs,
     format_completion_sse_usage_chunk, parse_chat_completion_request, parse_completion_request,
-    ChatReplyContent, CompletionPrompt, HealthResponse, ModelInfoResponse, ModelsListResponse,
-    OpenAiReplyMeta, OpenAiUsageCounts,
+    ChatReplyContent, CompletionPrompt, HealthResponse, HealthStatus, ModelInfoResponse,
+    ModelsListResponse, OpenAiReplyMeta, OpenAiUsageCounts,
 };
 use crate::protocol::responses::{
     build_responses_payload, parse_responses_request, ResponsesReplyContent, ResponsesSseEmitter,
@@ -659,7 +659,7 @@ struct RootInfoResponse {
 
 #[derive(Serialize)]
 struct UnhealthyResponse {
-    status: &'static str,
+    status: HealthStatus,
     error: &'static str,
 }
 
@@ -701,19 +701,19 @@ async fn handle_root() -> Response {
 }
 
 async fn handle_health(State(ctx): State<ServerContext>) -> Response {
-    if !ctx.worker.is_alive() {
+    let residency = ctx.worker.residency();
+    let status = HealthStatus::from_worker(ctx.worker.is_alive(), residency);
+    if matches!(status, HealthStatus::Unhealthy) {
         let dto = UnhealthyResponse {
-            status: "unhealthy",
+            status,
             error: "engine worker thread is not running",
         };
-        return serialize_json_response("/health", StatusCode::SERVICE_UNAVAILABLE, &dto);
+        return serialize_json_response("/health", status.http_status(), &dto);
     }
     let caps = ctx.worker.capabilities();
-    let residency = ctx.worker.residency();
-    let failed = residency.model_state == crate::worker::ModelState::LoadFailed;
     let dto = HealthResponse {
         residency,
-        status: if failed { "degraded" } else { "ok" },
+        status,
         model: &ctx.model_id,
         layers: caps.num_layers,
         hidden_size: caps.hidden_size,
@@ -722,15 +722,7 @@ async fn handle_health(State(ctx): State<ServerContext>) -> Response {
         max_draft_k: caps.max_draft_k,
         dummy_weights: ctx.worker.is_dummy_weights(),
     };
-    serialize_json_response(
-        "/health",
-        if failed {
-            StatusCode::SERVICE_UNAVAILABLE
-        } else {
-            StatusCode::OK
-        },
-        &dto,
-    )
+    serialize_json_response("/health", status.http_status(), &dto)
 }
 
 async fn handle_models(State(ctx): State<ServerContext>) -> Response {
@@ -2060,14 +2052,13 @@ mod tests {
             (ModelState::Loading, false),
             (ModelState::Unloading, false),
             (ModelState::LoadFailed, false),
-            (ModelState::LoadFailed, true),
+            (ModelState::RestartRequired, true),
         ] {
             let residency = ModelResidency {
                 model_state: state,
                 idle_timeout_secs: 2,
                 load_count: 3,
                 last_load_ms: 17,
-                restart_required,
             };
             ctx.worker.set_residency_for_test(residency);
             for path in ["/health", "/system"] {
@@ -2082,10 +2073,11 @@ mod tests {
                     )
                     .await
                     .unwrap();
-                let failed_health = path == "/health" && state == ModelState::LoadFailed;
+                let failed_health = path == "/health"
+                    && matches!(state, ModelState::LoadFailed | ModelState::RestartRequired);
                 assert_eq!(
                     response.status(),
-                    if failed_health {
+                    if path == "/health" && restart_required {
                         StatusCode::SERVICE_UNAVAILABLE
                     } else {
                         StatusCode::OK
@@ -2103,6 +2095,10 @@ mod tests {
                     &json["framework"]
                 };
                 assert!(fields.get("residency").is_none());
+                assert_eq!(fields["restart_required"], restart_required);
+                if matches!(state, ModelState::LoadFailed | ModelState::RestartRequired) {
+                    assert_eq!(fields["model_state"], "load_failed");
+                }
                 for (key, value) in serde_json::to_value(residency)
                     .unwrap()
                     .as_object()
@@ -2112,6 +2108,22 @@ mod tests {
                 }
             }
         }
+        ctx.worker.mark_exited_for_test();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .header(header::HOST, "127.0.0.1:8080")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["status"], "unhealthy");
+        assert_eq!(json["error"], "engine worker thread is not running");
         ctx.hardware.shutdown();
     }
 
