@@ -237,18 +237,17 @@ struct SwizzleSlot {
   }
 };
 
-__global__ void swizzle_e4m3_scales_inplace_batch_kernel(
-    uint32_t* const* __restrict__ ptrs,
-    int32_t num_ptrs,
-    int32_t m_tiles,
-    int32_t k_tiles) {
-  const int32_t p_idx = static_cast<int32_t>(blockIdx.y);
-  const int32_t m_tile = static_cast<int32_t>(blockIdx.x);
-  if (p_idx >= num_ptrs || m_tile >= m_tiles) return;
+constexpr int32_t kInlineSwizzlePtrs = 64 * 3;  /* Gate, up and down for up to 64 experts per launch. */
+struct InlineSwizzlePtrs {
+  uint32_t* ptrs[kInlineSwizzlePtrs];
+};
+static_assert(sizeof(InlineSwizzlePtrs) <= 4096,
+              "InlineSwizzlePtrs must fit within the 4 KiB CUDA kernel parameter limit");
 
+__device__ __forceinline__ void swizzle_e4m3_scales_inplace_band(uint32_t* scales, int32_t k_tiles) {
   extern __shared__ uint32_t s_band[]; /* [128 * k_tiles] uint32s (12 KiB for k_dim=1536) */
   const uint32_t band_words = static_cast<uint32_t>(k_tiles) << 7;
-  uint32_t* band = ptrs[p_idx] + static_cast<size_t>(m_tile) * static_cast<size_t>(band_words);
+  uint32_t* band = scales + static_cast<size_t>(blockIdx.x) * static_cast<size_t>(band_words);
 
   for (uint32_t i = threadIdx.x; i < band_words; i += blockDim.x) {
     s_band[i] = band[i];
@@ -263,6 +262,18 @@ __global__ void swizzle_e4m3_scales_inplace_batch_kernel(
     const uint32_t local_row = (r1 << 5) | r0;
     band[lw] = s_band[local_row * static_cast<uint32_t>(k_tiles) + k_tile];
   }
+}
+
+__global__ void swizzle_e4m3_scales_inplace_batch_kernel(
+    uint32_t* const* __restrict__ ptrs,
+    int32_t k_tiles) {
+  swizzle_e4m3_scales_inplace_band(ptrs[blockIdx.y], k_tiles);
+}
+
+__global__ void swizzle_e4m3_scales_inplace_batch_inline_kernel(
+    const __grid_constant__ InlineSwizzlePtrs meta,
+    int32_t k_tiles) {
+  swizzle_e4m3_scales_inplace_band(meta.ptrs[blockIdx.y], k_tiles);
 }
 
 struct BatchSwizzlePtrSlot {
@@ -1429,6 +1440,7 @@ int32_t loom_cuda_swizzle_e4m3_scales_inplace_batch(
   if (num_ptrs == 0) return 0;
   if (!ptrs) return -1;
   if ((rows % 128) != 0 || (k_dim % 64) != 0) return -2;
+  if (num_ptrs > 65535) return -2; /* Match CUDA maxGridSize.y limit before allocating/copying. */
 
   const int32_t m_tiles = rows / 128;
   const int32_t k_tiles = k_dim / 64;
@@ -1439,6 +1451,20 @@ int32_t loom_cuda_swizzle_e4m3_scales_inplace_batch(
     if (!ptrs[i] || ((reinterpret_cast<uintptr_t>(ptrs[i]) & 3ULL) != 0)) return -2;
   }
 
+  cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
+  const dim3 grid(static_cast<uint32_t>(m_tiles), static_cast<uint32_t>(num_ptrs), 1);
+  if (num_ptrs <= kInlineSwizzlePtrs) {
+    /* Pass small pointer batches by value via __grid_constant__ so compute_stream never
+     * serializes behind the H2D copy queue carrying concurrent expert weight transfers. */
+    InlineSwizzlePtrs meta{};
+    for (int32_t i = 0; i < num_ptrs; ++i) {
+      meta.ptrs[i] = static_cast<uint32_t*>(ptrs[i]);
+    }
+    swizzle_e4m3_scales_inplace_batch_inline_kernel<<<grid, 256, smem_bytes, cu_stream>>>(meta, k_tiles);
+    const cudaError_t err = cudaGetLastError();
+    return (err == cudaSuccess) ? 0 : -static_cast<int32_t>(err);
+  }
+
   BatchSwizzlePtrRing::Lease lease = batch_swizzle_ptr_ring().acquire();
   BatchSwizzlePtrSlot& slot = *lease.slot;
   if (!slot.ensure(static_cast<size_t>(num_ptrs))) return -11;
@@ -1447,7 +1473,6 @@ int32_t loom_cuda_swizzle_e4m3_scales_inplace_batch(
     slot.host_buf[i] = static_cast<uint32_t*>(ptrs[i]);
   }
 
-  cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
   cudaError_t err = cudaMemcpyAsync(slot.dev_buf, slot.host_buf,
                                     static_cast<size_t>(num_ptrs) * sizeof(uint32_t*),
                                     cudaMemcpyHostToDevice, cu_stream);
@@ -1456,9 +1481,8 @@ int32_t loom_cuda_swizzle_e4m3_scales_inplace_batch(
     return -static_cast<int32_t>(err);
   }
 
-  dim3 grid(static_cast<uint32_t>(m_tiles), static_cast<uint32_t>(num_ptrs), 1);
   swizzle_e4m3_scales_inplace_batch_kernel<<<grid, 256, smem_bytes, cu_stream>>>(
-      slot.dev_buf, num_ptrs, m_tiles, k_tiles);
+      slot.dev_buf, k_tiles);
   err = cudaGetLastError();
   if (cudaEventRecord(slot.done_event, cu_stream) == cudaSuccess) {
     slot.event_recorded = true;
