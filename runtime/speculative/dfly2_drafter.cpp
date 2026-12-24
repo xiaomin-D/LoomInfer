@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 
 namespace loom::blocks {
 
@@ -71,27 +72,37 @@ LoomStatus DFly2Drafter::load(const SafetensorsLoader& loader,
   reset();
   hy4_ops_ = loom_dev_get_ext_hy4();
   if (!hy4_ops_ || hy4_ops_->abi_version != LOOM_KERNEL_ABI_VERSION ||
-      hy4_ops_->struct_size < sizeof(LoomExtHy4Ops)) {
+      hy4_ops_->struct_size < LOOM_EXT_HY4_V2_LEGACY_SIZE) {
     return LOOM_ERR_UNSUPPORTED_MODEL;
   }
   cfg_ = cfg_in;
   vram_tracker_ = vram_tracker;
 
   if (cfg_.num_layers <= 0 || cfg_.num_speculative_tokens <= 0 ||
+      cfg_.num_speculative_tokens > (INT32_MAX - 3) / 2 || cfg_.vocab_size <= 0 ||
+      cfg_.hidden_size <= 0 || cfg_.hidden_size > INT32_MAX / 2 ||
+      (cfg_.block_size > 0 && query_width_for_k(cfg_.num_speculative_tokens) > cfg_.block_size) ||
+      (cfg_.enable_logit_correction && cfg_.logit_correction_num_slots > 0 &&
+       cfg_.num_speculative_tokens > cfg_.logit_correction_num_slots) ||
       static_cast<int32_t>(cfg_.target_kv_layers.size()) != cfg_.num_layers ||
       static_cast<int32_t>(cfg_.target_index_layers.size()) != cfg_.num_layers) {
     return LOOM_ERR_INVALID_ARG;
   }
 
-  /* Auto-detect FFN intermediate size and hidden_correction intermediate size from checkpoint shapes. */
+  /* Older checkpoints only describe the FFN and correction widths in their weights. */
   const auto* gate0 = loader.find_tensor("model.dfly_layers.0.mlp.gate_proj.weight");
   const auto* hc_gate = loader.find_tensor("model.dfly_layers.hidden_correction.gate_proj.weight");
-  if (!gate0 || gate0->shape.size() != 2 || !hc_gate || hc_gate->shape.size() != 2) {
-    std::fprintf(stderr, "[Loom][DFly2] Checkpoint missing model.dfly_layers.* tensors; drafter disabled\n");
+  if (!hc_gate && loader.find_tensor("model.dfly_layers.logit_correction.gate_proj.weight_packed")) {
+    cfg_.enable_logit_correction = true;
+  }
+  if (!gate0 || gate0->shape.size() != 2 || gate0->shape[0] <= 0 || gate0->shape[0] > INT32_MAX ||
+      (cfg_.dfly_intermediate_size && cfg_.dfly_intermediate_size != gate0->shape[0]) ||
+      (!cfg_.enable_logit_correction && (!hc_gate || hc_gate->shape.size() != 2))) {
+    std::fprintf(stderr, "[Loom][DFly2] Missing or invalid DFly layer dimensions; drafter disabled\n");
     return LOOM_ERR_IO;
   }
   cfg_.intermediate_size = static_cast<int32_t>(gate0->shape[0]);
-  cfg_.hc_intermediate_size = static_cast<int32_t>(hc_gate->shape[0]);
+  if (!cfg_.enable_logit_correction) cfg_.hc_intermediate_size = static_cast<int32_t>(hc_gate->shape[0]);
 
   const auto active_tc = runtime::try_active_tuning_config();
   bound_to_engine_ = static_cast<bool>(active_tc);
@@ -112,8 +123,29 @@ LoomStatus DFly2Drafter::load(const SafetensorsLoader& loader,
     return st;
   }
 
-  /* 2. Hidden Correction weights */
-  if ((st = upload_tensor(loader, "model.dfly_layers.hidden_correction.hidden_norm.weight", hc_hidden_norm_)) !=
+  if (loader.find_tensor("model.dfly_layers.mtp_fusion.gate1")) cfg_.use_mtp_fuse012 = true;
+  if (cfg_.use_mtp_fuse012) {
+    for (const auto& [name, dst] : {std::pair{"model.dfly_layers.mtp_fusion.gate1", &mtp_gate1_},
+                                    std::pair{"model.dfly_layers.mtp_fusion.gate2", &mtp_gate2_}}) {
+      const auto* gate = loader.find_tensor(name);
+      if (!gate || gate->dtype != SafetensorDType::kBF16 || gate->shape != std::vector<int64_t>{cfg_.hidden_size}) {
+        reset();
+        return LOOM_ERR_IO;
+      }
+      if ((st = upload_tensor(loader, name, *dst)) != LOOM_OK) {
+        reset();
+        return st;
+      }
+    }
+  }
+
+  /* 2. Correction weights and output heads */
+  if (cfg_.enable_logit_correction) {
+    if ((st = load_logit_correction(loader)) != LOOM_OK) {
+      reset();
+      return st;
+    }
+  } else if ((st = upload_tensor(loader, "model.dfly_layers.hidden_correction.hidden_norm.weight", hc_hidden_norm_)) !=
           LOOM_OK ||
       (st = upload_tensor(loader, "model.dfly_layers.hidden_correction.embed_norm.weight", hc_embed_norm_)) !=
           LOOM_OK ||
@@ -123,6 +155,11 @@ LoomStatus DFly2Drafter::load(const SafetensorsLoader& loader,
                                  staging, use_fp8_)) != LOOM_OK ||
       (st = upload_linear_weight(loader, "model.dfly_layers.hidden_correction.down_proj.weight", hc_down_proj_,
                                  staging, use_fp8_)) != LOOM_OK) {
+    reset();
+    return st;
+  }
+
+  if ((st = load_heads(loader, staging)) != LOOM_OK) {
     reset();
     return st;
   }
@@ -170,8 +207,8 @@ LoomStatus DFly2Drafter::load(const SafetensorsLoader& loader,
   }
   staging.release();
 
-  /* 5. Allocate compact persistent scratch buffers for Q = max_draft_k + 1 (<= ~4 MiB total). */
-  const int32_t max_q = cfg_.num_speculative_tokens + 1;
+  /* 5. Size persistent query scratch for the widest supported draft. */
+  const int32_t max_q = max_query_width();
   const int32_t D = cfg_.hidden_size;
   const int32_t H = cfg_.num_heads;
   const int32_t QK = cfg_.qk_nope_dim + cfg_.qk_rope_dim;
@@ -179,13 +216,15 @@ LoomStatus DFly2Drafter::load(const SafetensorsLoader& loader,
   const int32_t KV_RANK = cfg_.kv_lora_rank;
   const int32_t ROPE = cfg_.qk_rope_dim;
   const int32_t INTER = cfg_.intermediate_size;
-  const int32_t HC_INTER = cfg_.hc_intermediate_size;
+  const int32_t correction_width = cfg_.enable_logit_correction
+      ? std::max(cfg_.hc_intermediate_size, cfg_.logit_correction_intermediate_size)
+      : cfg_.hc_intermediate_size;
 
   const size_t ctrl_bytes = static_cast<size_t>(2 * max_q + 1) * sizeof(int32_t);
   const size_t tb = static_cast<size_t>(DFly2TreeCandidates::kMaxBatch);
   const size_t tree_io_bytes =
       static_cast<size_t>(DFly2TreeCandidates::kMaxCands) * (sizeof(int32_t) + sizeof(float));
-  const int32_t max_mxfp8_k = std::max({D, H * VDIM, INTER, HC_INTER, 2 * D});
+  const int32_t max_mxfp8_k = std::max({D, H * VDIM, INTER, correction_width, 2 * D});
 
   if (!alloc_buf(d_ctrl_, ctrl_bytes) ||
       !alloc_buf(d_h_, static_cast<size_t>(max_q) * D * 2) ||
@@ -212,12 +251,13 @@ LoomStatus DFly2Drafter::load(const SafetensorsLoader& loader,
       !alloc_buf(d_prev_emb_, tb * static_cast<size_t>(D) * 2) ||
       !alloc_buf(d_prev_emb_norm_, tb * static_cast<size_t>(D) * 2) ||
       !alloc_buf(d_hc_hnorm_, static_cast<size_t>(D) * 2) ||
-      !alloc_buf(d_hc_g_, tb * static_cast<size_t>(HC_INTER) * 2) ||
-      !alloc_buf(d_hc_u_, tb * static_cast<size_t>(HC_INTER) * 2) ||
-      !alloc_buf(d_hc_mid_, tb * static_cast<size_t>(HC_INTER) * 2) ||
+      !alloc_buf(d_hc_g_, tb * static_cast<size_t>(correction_width) * 2) ||
+      !alloc_buf(d_hc_u_, tb * static_cast<size_t>(correction_width) * 2) ||
+      !alloc_buf(d_hc_mid_, tb * static_cast<size_t>(correction_width) * 2) ||
       !alloc_buf(d_hc_delta_, tb * static_cast<size_t>(D) * 2) ||
       !alloc_buf(d_corrected_, tb * static_cast<size_t>(D) * 2) ||
-      !alloc_buf(d_logits_, tb * static_cast<size_t>(cfg_.vocab_size) * sizeof(float)) ||
+      (cfg_.enable_logit_correction && !alloc_buf(d_lc_low_, static_cast<size_t>(cfg_.logit_correction_rank) * 2)) ||
+      !alloc_buf(d_logits_, std::max<size_t>(tb, cfg_.num_speculative_tokens) * cfg_.vocab_size * sizeof(float)) ||
       !alloc_buf(d_draft_tokens_, static_cast<size_t>(cfg_.num_speculative_tokens) * (sizeof(int32_t) + sizeof(float))) ||
       !alloc_buf(d_tree_step_prev_, tb * sizeof(int32_t)) ||
       !alloc_buf(d_tree_out_, tree_io_bytes) ||
@@ -228,6 +268,27 @@ LoomStatus DFly2Drafter::load(const SafetensorsLoader& loader,
       !alloc_buf(d_mxfp8_tmp_ue_, 8ULL * static_cast<size_t>((max_mxfp8_k + 31) / 32))) {
     reset();
     return LOOM_ERR_OOM_VRAM;
+  }
+
+  // Prime the backend's lazy W4A8 activation scratch before any graph capture.
+  if (cfg_.enable_logit_correction) {
+    const Int4Weight* widest = &lc_gate_proj_;
+    void* input = d_cat_.ptr;
+    if (lc_down_proj_.k > widest->k) {
+      widest = &lc_down_proj_;
+      input = d_hc_mid_.ptr;
+    }
+    if (lc_out_proj_.k > widest->k) {
+      widest = &lc_out_proj_;
+      input = d_lc_low_.ptr;
+    }
+    if (loom_cuda_memset(nullptr, input, 0, static_cast<size_t>(widest->k) * 2) != 0 ||
+        hy4_ops_->int4_g128_gemm_bf16(nullptr, input, widest->packed.ptr, widest->scales.ptr,
+                                      1, 1, widest->k, true, 1.0f, 0.0f, d_hc_g_.ptr, nullptr) != 0 ||
+        loom_cuda_stream_sync(nullptr) != 0) {
+      reset();
+      return LOOM_ERR_CUDA;
+    }
   }
 
   /* Pinned host tiny I/O buffers for single-DMA H2D and in-graph D2H ([toks | probs]). */
@@ -251,10 +312,13 @@ LoomStatus DFly2Drafter::load(const SafetensorsLoader& loader,
 void DFly2Drafter::reset() {
   destroy_graphs();
   clear_layers();
-  for (LinearWeight* w : {&mtp_eh_proj_, &hc_gate_proj_, &hc_up_proj_, &hc_down_proj_}) {
+  for (LinearWeight* w : {&mtp_eh_proj_, &hc_gate_proj_, &hc_up_proj_, &hc_down_proj_, &own_lm_head_}) {
     free_linear_weight(*w);
   }
-  for (Buf* b : {&mtp_enorm_, &mtp_hnorm_, &mtp_gate_, &hc_hidden_norm_, &hc_embed_norm_, &final_norm_,
+  for (Int4Weight* w : {&lc_gate_proj_, &lc_up_proj_, &lc_down_proj_, &lc_out_proj_}) free_int4_weight(*w);
+  lc_slot_scales_.clear();
+  for (Buf* b : {&mtp_gate1_, &mtp_gate2_, &conf_proj_w_, &conf_proj_b_, &d_lc_low_,
+                 &mtp_enorm_, &mtp_hnorm_, &mtp_gate_, &hc_hidden_norm_, &hc_embed_norm_, &final_norm_,
                  &d_ctrl_, &d_h_, &d_h_final_, &d_normed_, &d_cat_, &d_fused_, &d_q_a_, &d_q_c_, &d_q_,
                  &d_kv_a_, &d_draft_kv_c_, &d_draft_k_pe_, &d_draft_kv_mxfp8_, &d_q_abs_, &d_out_lat_,
                  &d_attn_out_, &d_attn_gate_, &d_o_out_, &d_mlp_g_, &d_mlp_u_, &d_mlp_mid_, &d_mlp_out_,
@@ -278,7 +342,7 @@ void DFly2Drafter::reset() {
 }
 
 bool DFly2Drafter::init_nvfp4_lm_head_from_bf16(const void* d_lm_head_bf16) {
-  if (!loaded_ || !d_lm_head_bf16 || (cfg_.hidden_size & 63) != 0) return false;
+  if (!loaded_ || has_own_lm_head() || !d_lm_head_bf16 || (cfg_.hidden_size & 63) != 0) return false;
   if (!runtime::current_tuning_config().dfly2_lm_head_nvfp4) {
     return false;
   }
@@ -317,8 +381,8 @@ LoomStatus DFly2Drafter::run_draft_pipeline(void* stream,
                                             const std::vector<const int32_t*>& sparse_hist_topk_dev,
                                             int32_t K,
                                             bool tree_mode) {
-  const int32_t max_q = cfg_.num_speculative_tokens + 1;
-  const int32_t Q = K + 1;
+  const int32_t max_q = max_query_width();
+  const int32_t Q = query_width_for_k(K);
 
   /* 1. Build contiguous control packet: [q_tokens(max_q), q_positions(max_q), hist_len(1)]. */
   auto* h_ctrl = h_ctrl_.as<int32_t>();
@@ -433,7 +497,7 @@ LoomStatus DFly2Drafter::run_draft_pipeline(void* stream,
     *h_hlen = uniform_sparse_topk;
   }
 
-  /* 4. Single tiny async H2D (<= 52 bytes) of tokens + positions + hist_len. */
+  /* 4. Single async H2D of tokens + positions + hist_len. */
   if (loom_cuda_memcpy_h2d(stream, d_ctrl_.ptr, h_ctrl,
                            static_cast<size_t>(2 * max_q + 1) * sizeof(int32_t)) != 0) {
     return LOOM_ERR_CUDA;
@@ -447,6 +511,7 @@ LoomStatus DFly2Drafter::run_draft_pipeline(void* stream,
     GraphSlot& slot = graph_vec[static_cast<size_t>(K)];
     const bool cache_hit =
         (slot.exec != nullptr) &&
+        (slot.stream == stream) &&
         (slot.lowbit_mxfp8 == use_mxfp8_kv) &&
         (slot.target_hidden == d_target_hidden_bf16) &&
         (slot.embed_tokens == d_embed_tokens_bf16) &&
@@ -464,6 +529,11 @@ LoomStatus DFly2Drafter::run_draft_pipeline(void* stream,
         loom_cuda_graph_destroy(slot.exec);
         slot.exec = nullptr;
       }
+      if (cfg_.enable_logit_correction && hy4_ops_->struct_size >= sizeof(LoomExtHy4Ops) &&
+          hy4_ops_->int4_g128_gemm_bf16) {
+        (void)hy4_ops_->int4_g128_gemm_bf16(stream, nullptr, nullptr, nullptr, 0, 128, 128,
+                                            /*emulate_w4a8=*/true, 1.0f, 0.0f, nullptr, nullptr);
+      }
       void* new_exec = nullptr;
       const bool captured = runtime::capture_graph_guarded(
           stream,
@@ -478,6 +548,7 @@ LoomStatus DFly2Drafter::run_draft_pipeline(void* stream,
           new_exec);
       if (captured) {
         slot.exec = new_exec;
+        slot.stream = stream;
         slot.lowbit_mxfp8 = use_mxfp8_kv;
         slot.target_hidden = d_target_hidden_bf16;
         slot.embed_tokens = d_embed_tokens_bf16;
@@ -532,7 +603,7 @@ LoomStatus DFly2Drafter::draft_tokens(void* stream,
                                       float* out_draft_probs) {
   const bool has_lm_fp8 = (lm_head_fp8_u8 != nullptr && lm_head_fp8_scales != nullptr);
   if (!loaded_ || !d_target_hidden_bf16 || !d_embed_tokens_bf16 ||
-      (!d_lm_head_f32 && !d_lm_head_bf16 && !has_lm_fp8) || !out_draft_tokens) {
+      (!d_lm_head_f32 && !d_lm_head_bf16 && !has_lm_fp8 && !has_own_lm_head()) || !out_draft_tokens) {
     return LOOM_ERR_INVALID_ARG;
   }
   const int32_t K = std::clamp<int32_t>(k_draft, 1, cfg_.num_speculative_tokens);
@@ -564,9 +635,10 @@ LoomStatus DFly2Drafter::draft_tree(void* stream,
                                     const void* d_lm_head_bf16,
                                     const void* lm_head_fp8_u8,
                                     const float* lm_head_fp8_scales) {
+  if (uses_logit_correction()) return LOOM_ERR_UNSUPPORTED_MODEL;
   const bool has_lm_fp8 = (lm_head_fp8_u8 != nullptr && lm_head_fp8_scales != nullptr);
   if (!loaded_ || !d_target_hidden_bf16 || !d_embed_tokens_bf16 ||
-      (!d_lm_head_f32 && !d_lm_head_bf16 && !has_lm_fp8)) {
+      (!d_lm_head_f32 && !d_lm_head_bf16 && !has_lm_fp8 && !has_own_lm_head())) {
     return LOOM_ERR_INVALID_ARG;
   }
   const int32_t K = std::clamp<int32_t>(k_depth, 1, std::min<int32_t>(cfg_.num_speculative_tokens, 5));
@@ -592,6 +664,11 @@ int32_t DFly2Drafter::gemm_linear(void* stream,
                                   int32_t k,
                                   void* d_bf16,
                                   float beta) const {
+  if (w.is_fp8_block128) {
+    if (n != w.fp8.n || k != w.fp8.k) return -1;
+    return hy4_ops_->gemm_fp8_block128_bf16(stream, a_bf16, w.fp8.data.ptr, w.fp8.scales.ptr,
+                                             nullptr, m, n, k, 1.0f, beta, d_bf16, nullptr);
+  }
   if (w.is_fp8) {
     return hy4_ops_->gemm_fp8_w8a16_bf16(stream, a_bf16, w.fp8.data.ptr, static_cast<const float*>(w.fp8.scales.ptr), nullptr, m, n, k, 1.0f, beta, d_bf16, nullptr);
   }
@@ -637,6 +714,17 @@ int32_t DFly2Drafter::run_lm_head(void* stream,
                                   const void* lm_head_fp8_u8,
                                   const float* lm_head_fp8_scales) const {
   const int32_t D = cfg_.hidden_size;
+  if (own_lm_head_.is_fp8_block128) {
+    const auto& w = own_lm_head_.fp8;
+    return hy4_ops_->gemm_fp8_block128_f32out(stream, d_hidden_bf16, w.data.ptr, w.scales.ptr,
+                                               m_batch, cfg_.vocab_size, D, 1.0f, 0.0f,
+                                               static_cast<float*>(d_logits_.ptr), nullptr);
+  }
+  if (own_lm_head_.bf16.ptr) {
+    return loom_cuda_gemm_bf16_f32out(stream, d_hidden_bf16, own_lm_head_.bf16.ptr,
+                                      m_batch, cfg_.vocab_size, D, 1.0f, 0.0f,
+                                      static_cast<float*>(d_logits_.ptr));
+  }
   if (lm_head_nvfp4_.ptr && lm_head_nvfp4_sf_.ptr) {
     return hy4_ops_->nvfp4_gemv_f32out(stream, d_hidden_bf16, lm_head_nvfp4_.ptr, lm_head_nvfp4_sf_.ptr, lm_head_nvfp4_scale2_, m_batch, cfg_.vocab_size, D, static_cast<float*>(d_logits_.ptr), d_lm_act_scratch_.ptr);
   }
@@ -649,6 +737,25 @@ int32_t DFly2Drafter::run_lm_head(void* stream,
                                       static_cast<float*>(d_logits_.ptr));
   }
   return hy4_ops_->gemm_bf16_f32w_f32out(stream, d_hidden_bf16, d_lm_head_f32, m_batch, cfg_.vocab_size, D, static_cast<float*>(d_logits_.ptr));
+}
+
+LoomStatus DFly2Drafter::correct_logits(void* stream, int32_t step, float* logits) const {
+  const auto project = [&](const Int4Weight& w, const void* input, float alpha, void* out) {
+    return hy4_ops_->int4_g128_gemm_bf16(stream, input, w.packed.ptr, w.scales.ptr,
+                                         1, w.n, w.k, /*emulate_w4a8=*/true, alpha, 0.0f, out, nullptr);
+  };
+  const float scale = static_cast<size_t>(step) < lc_slot_scales_.size() ? lc_slot_scales_[step] : 1.0f;
+  const auto& out = lc_out_proj_;
+  if (project(lc_gate_proj_, d_cat_.ptr, 1.0f, d_hc_g_.ptr) != 0 ||
+      project(lc_up_proj_, d_cat_.ptr, 1.0f, d_hc_u_.ptr) != 0 ||
+      loom_cuda_swiglu_bf16(stream, d_hc_g_.ptr, d_hc_u_.ptr, cfg_.logit_correction_intermediate_size,
+                            0.0f, d_hc_mid_.ptr) != 0 ||
+      project(lc_down_proj_, d_hc_mid_.ptr, scale, d_lc_low_.ptr) != 0 ||
+      hy4_ops_->int4_g128_gemm_f32out(stream, d_lc_low_.ptr, out.packed.ptr, out.scales.ptr,
+                                      1, out.n, out.k, true, 1.0f, /*beta=*/1.0f, logits, nullptr) != 0) {
+    return LOOM_ERR_CUDA;
+  }
+  return LOOM_OK;
 }
 
 LoomStatus DFly2Drafter::enqueue_drafter_body(
@@ -670,7 +777,7 @@ LoomStatus DFly2Drafter::enqueue_drafter_body(
     const std::vector<const int32_t*>* graph_hist_slots,
     const std::vector<int32_t>* dense_hist_cap,
     bool tree_mode) {
-  const int32_t Q = K + 1;
+  const int32_t Q = query_width_for_k(K);
   const int32_t D = cfg_.hidden_size;
   const int32_t H = cfg_.num_heads;
   const int32_t NOPE = cfg_.qk_nope_dim;
@@ -689,7 +796,7 @@ LoomStatus DFly2Drafter::enqueue_drafter_body(
     return LOOM_ERR_CUDA;
   }
 
-  /* 3. Slot-0 MTP Fusion: h[0] = h[0] + gate * eh_proj(cat(enorm(h[0]), hnorm(target_hidden))). */
+  /* 3. MTP Fusion: h[0] = h[0] + gate * eh_proj(cat(enorm(h[0]), hnorm(target_hidden))). */
   if (loom_cuda_rmsnorm_bf16(stream, d_h_.ptr, mtp_enorm_.ptr, 1, D, eps, d_cat_.ptr) != 0 ||
       loom_cuda_rmsnorm_bf16(stream, d_target_hidden_bf16, mtp_hnorm_.ptr, 1, D, eps,
                              static_cast<uint8_t*>(d_cat_.ptr) + static_cast<size_t>(D) * 2) != 0 ||
@@ -697,6 +804,13 @@ LoomStatus DFly2Drafter::enqueue_drafter_body(
       hy4_ops_->gated_residual_add_bf16(stream, d_h_.ptr, mtp_gate_.ptr, d_fused_.ptr, 1, D, d_h_.ptr) != 0) {
     return LOOM_ERR_CUDA;
   }
+
+  const auto fuse_slot = [&](int32_t slot, const Buf& gate) {
+    if (!gate.ptr || slot >= Q) return 0;
+    auto* h = static_cast<uint16_t*>(d_h_.ptr) + static_cast<size_t>(slot) * D;
+    return hy4_ops_->gated_residual_add_bf16(stream, h, gate.ptr, d_fused_.ptr, 1, D, h);
+  };
+  if (fuse_slot(1, mtp_gate1_) != 0 || fuse_slot(2, mtp_gate2_) != 0) return LOOM_ERR_CUDA;
 
   const void* q_pe_ptr = static_cast<const uint8_t*>(d_q_.ptr) + static_cast<size_t>(NOPE) * 2;
 
@@ -815,10 +929,17 @@ LoomStatus DFly2Drafter::enqueue_drafter_body(
     return LOOM_ERR_CUDA;
   }
 
-  /* 6. Hidden Correction + shared Target lm_head + Argmax (linear) OR Batched-M Top-K Tree Expansion */
-  auto run_hc_step = [&](int32_t step_idx, int32_t m_batch, const int32_t* d_prev_ids,
-                         int32_t topk, int32_t* d_out_ids, float* d_out_probs) -> LoomStatus {
-    const void* h_step = static_cast<const uint8_t*>(d_h_final_.ptr) + static_cast<size_t>(step_idx + 1) * D * 2;
+  /* 6. Only logit correction can project all slots before the first token is sampled. */
+  const int32_t slot_offset = cfg_.sample_from_anchor ? 0 : 1;
+  const auto* h_base = static_cast<const uint16_t*>(d_h_final_.ptr) + static_cast<size_t>(slot_offset) * D;
+  if (cfg_.enable_logit_correction &&
+      run_lm_head(stream, h_base, K, d_lm_head_f32, d_lm_head_bf16, lm_head_fp8_u8, lm_head_fp8_scales) != 0) {
+    return LOOM_ERR_CUDA;
+  }
+
+  auto run_step = [&](int32_t step_idx, int32_t m_batch, const int32_t* d_prev_ids,
+                      int32_t topk, int32_t* d_out_ids, float* d_out_probs) -> LoomStatus {
+    const auto* h_step = h_base + static_cast<size_t>(step_idx) * D;
     if (loom_cuda_embed_lookup_ihc(stream, d_embed_tokens_bf16, d_prev_ids,
                                    m_batch, cfg_.vocab_size, D, /*hc_mult=*/1, d_prev_emb_.ptr) != 0) {
       return LOOM_ERR_CUDA;
@@ -845,44 +966,59 @@ LoomStatus DFly2Drafter::enqueue_drafter_body(
         }
       }
     }
-    if (gemm_dual_linear(stream, d_cat_.ptr, hc_gate_proj_, HC_INTER, d_hc_g_.ptr,
-                         hc_up_proj_, HC_INTER, d_hc_u_.ptr, m_batch, 2 * D) != 0 ||
-        loom_cuda_swiglu_bf16(stream, d_hc_g_.ptr, d_hc_u_.ptr,
-                              static_cast<int64_t>(m_batch) * HC_INTER, /*limit=*/0.0f, d_hc_mid_.ptr) != 0 ||
-        gemm_linear(stream, d_hc_mid_.ptr, hc_down_proj_, m_batch, D, HC_INTER, d_hc_delta_.ptr) != 0) {
-      return LOOM_ERR_CUDA;
+    auto* logits = static_cast<float*>(d_logits_.ptr);
+    if (cfg_.enable_logit_correction) {
+      logits += static_cast<size_t>(step_idx) * cfg_.vocab_size;
+      if (correct_logits(stream, step_idx, logits) != LOOM_OK) return LOOM_ERR_CUDA;
+    } else {
+      if (gemm_dual_linear(stream, d_cat_.ptr, hc_gate_proj_, HC_INTER, d_hc_g_.ptr,
+                           hc_up_proj_, HC_INTER, d_hc_u_.ptr, m_batch, 2 * D) != 0 ||
+          loom_cuda_swiglu_bf16(stream, d_hc_g_.ptr, d_hc_u_.ptr,
+                                static_cast<int64_t>(m_batch) * HC_INTER, /*limit=*/0.0f, d_hc_mid_.ptr) != 0 ||
+          gemm_linear(stream, d_hc_mid_.ptr, hc_down_proj_, m_batch, D, HC_INTER, d_hc_delta_.ptr) != 0) {
+        return LOOM_ERR_CUDA;
+      }
+      for (int32_t r = 0; r < m_batch; ++r) {
+        const uint8_t* d_row = static_cast<const uint8_t*>(d_hc_delta_.ptr) + static_cast<size_t>(r) * D * 2;
+        uint8_t* c_row = static_cast<uint8_t*>(d_corrected_.ptr) + static_cast<size_t>(r) * D * 2;
+        if (loom_cuda_add_bf16(stream, h_step, d_row, D, c_row) != 0) return LOOM_ERR_CUDA;
+      }
+      if (run_lm_head(stream, d_corrected_.ptr, m_batch, d_lm_head_f32, d_lm_head_bf16,
+                      lm_head_fp8_u8, lm_head_fp8_scales) != 0) {
+        return LOOM_ERR_CUDA;
+      }
     }
-    for (int32_t r = 0; r < m_batch; ++r) {
-      const uint8_t* d_row = static_cast<const uint8_t*>(d_hc_delta_.ptr) + static_cast<size_t>(r) * D * 2;
-      uint8_t* c_row = static_cast<uint8_t*>(d_corrected_.ptr) + static_cast<size_t>(r) * D * 2;
-      if (loom_cuda_add_bf16(stream, h_step, d_row, D, c_row) != 0) return LOOM_ERR_CUDA;
+    if (topk > 0) {
+      return hy4_ops_->topk_prob_f32(stream, logits, m_batch, cfg_.vocab_size, topk, d_out_ids, d_out_probs) == 0
+                 ? LOOM_OK : LOOM_ERR_CUDA;
     }
-    if (run_lm_head(stream, d_corrected_.ptr, m_batch, d_lm_head_f32, d_lm_head_bf16,
-                    lm_head_fp8_u8, lm_head_fp8_scales) != 0) {
-      return LOOM_ERR_CUDA;
+    if (has_confidence_head()) {
+      const void* hidden = cfg_.enable_logit_correction ? h_step : d_corrected_.ptr;
+      const int32_t rank = cfg_.confidence_head_with_lc ? cfg_.logit_correction_rank : 0;
+      if (hy4_ops_->dfly_confidence_sigmoid_bf16(stream, hidden, rank ? d_lc_low_.ptr : nullptr,
+                                                 conf_proj_w_.ptr, conf_proj_b_.ptr, D, rank, d_out_probs) != 0 ||
+          loom_cuda_argmax_f32(stream, logits, 1, cfg_.vocab_size, d_out_ids) != 0) return LOOM_ERR_CUDA;
+      return LOOM_OK;
     }
-    const int32_t sel_rc = (topk > 0)
-        ? hy4_ops_->topk_prob_f32(stream, static_cast<const float*>(d_logits_.ptr), m_batch, cfg_.vocab_size, topk, d_out_ids, d_out_probs)
-        : loom_cuda_argmax_prob_f32(stream, static_cast<const float*>(d_logits_.ptr),
-                                    1, cfg_.vocab_size, d_out_ids, d_out_probs);
-    return (sel_rc == 0) ? LOOM_OK : LOOM_ERR_CUDA;
+    return loom_cuda_argmax_prob_f32(stream, logits, 1, cfg_.vocab_size, d_out_ids, d_out_probs) == 0
+               ? LOOM_OK : LOOM_ERR_CUDA;
   };
 
   if (tree_mode) {
     int32_t* d_tree_ids = static_cast<int32_t*>(d_tree_out_.ptr);
     float* d_tree_probs = reinterpret_cast<float*>(d_tree_ids + DFly2TreeCandidates::kMaxCands);
-    if (run_hc_step(0, 1, d_q_tokens_ptr(), 3, d_tree_ids + 0, d_tree_probs + 0) != LOOM_OK) return LOOM_ERR_CUDA;
-    if (K >= 2 && run_hc_step(1, 3, d_tree_ids + 0, 2, d_tree_ids + 3, d_tree_probs + 3) != LOOM_OK) return LOOM_ERR_CUDA;
-    if (K >= 3 && run_hc_step(2, 3, d_tree_ids + 3, 2, d_tree_ids + 9, d_tree_probs + 9) != LOOM_OK) return LOOM_ERR_CUDA;
+    if (run_step(0, 1, d_q_tokens_ptr(), 3, d_tree_ids + 0, d_tree_probs + 0) != LOOM_OK) return LOOM_ERR_CUDA;
+    if (K >= 2 && run_step(1, 3, d_tree_ids + 0, 2, d_tree_ids + 3, d_tree_probs + 3) != LOOM_OK) return LOOM_ERR_CUDA;
+    if (K >= 3 && run_step(2, 3, d_tree_ids + 3, 2, d_tree_ids + 9, d_tree_probs + 9) != LOOM_OK) return LOOM_ERR_CUDA;
     if (K >= 4) {
       auto* d_sp = static_cast<int32_t*>(d_tree_step_prev_.ptr);
       if (loom_cuda_memcpy_d2d(stream, d_sp + 0, d_tree_ids + 9, sizeof(int32_t)) != 0 ||
           loom_cuda_memcpy_d2d(stream, d_sp + 1, d_tree_ids + 13, sizeof(int32_t)) != 0 ||
-          run_hc_step(3, 2, d_sp, 2, d_tree_ids + 15, d_tree_probs + 15) != LOOM_OK) {
+          run_step(3, 2, d_sp, 2, d_tree_ids + 15, d_tree_probs + 15) != LOOM_OK) {
         return LOOM_ERR_CUDA;
       }
     }
-    if (K >= 5 && run_hc_step(4, 1, d_tree_ids + 15, 2, d_tree_ids + 19, d_tree_probs + 19) != LOOM_OK) {
+    if (K >= 5 && run_step(4, 1, d_tree_ids + 15, 2, d_tree_ids + 19, d_tree_probs + 19) != LOOM_OK) {
       return LOOM_ERR_CUDA;
     }
     if (loom_cuda_memcpy_d2h(stream, h_tree_out_.as<void>(), d_tree_out_.ptr,
@@ -898,7 +1034,7 @@ LoomStatus DFly2Drafter::enqueue_drafter_body(
     int32_t* d_dst_tok = static_cast<int32_t*>(d_draft_tokens_.ptr) + step;
     float* d_dst_prob = reinterpret_cast<float*>(
         static_cast<int32_t*>(d_draft_tokens_.ptr) + cfg_.num_speculative_tokens) + step;
-    if (run_hc_step(step, 1, d_prev_tok, /*topk=*/0, d_dst_tok, d_dst_prob) != LOOM_OK) return LOOM_ERR_CUDA;
+    if (run_step(step, 1, d_prev_tok, /*topk=*/0, d_dst_tok, d_dst_prob) != LOOM_OK) return LOOM_ERR_CUDA;
     d_prev_tok = d_dst_tok;
   }
   if (loom_cuda_memcpy_d2h(stream, h_draft_tokens_.as<void>(), d_draft_tokens_.ptr,
@@ -975,6 +1111,141 @@ void DFly2Drafter::free_linear_weight(LinearWeight& w) {
   w.fp8.n = 0;
   w.fp8.k = 0;
   w.is_fp8 = false;
+  w.is_fp8_block128 = false;
+}
+
+void DFly2Drafter::free_int4_weight(Int4Weight& w) {
+  free_buf(w.packed);
+  free_buf(w.scales);
+  w.n = w.k = 0;
+}
+
+LoomStatus DFly2Drafter::upload_int4_weight(const SafetensorsLoader& loader,
+                                            const std::string& prefix, Int4Weight& dst) {
+  const auto* packed = loader.find_tensor(prefix + ".weight_packed");
+  const auto* scales = loader.find_tensor(prefix + ".weight_scale");
+  if (!packed || packed->dtype != SafetensorDType::kI32 || packed->shape.size() != 2 ||
+      packed->shape[0] <= 0 || packed->shape[0] > INT32_MAX ||
+      packed->shape[1] <= 0 || packed->shape[1] > INT32_MAX / 8) return LOOM_ERR_IO;
+
+  const int32_t n = static_cast<int32_t>(packed->shape[0]);
+  const int32_t k = static_cast<int32_t>(packed->shape[1]) * 8;
+  if (k % 128 || !scales || scales->dtype != SafetensorDType::kBF16 ||
+      scales->shape != std::vector<int64_t>{n, k / 128}) return LOOM_ERR_IO;
+
+  if (const auto* shape = loader.find_tensor(prefix + ".weight_shape")) {
+    const void* raw = loader.tensor_mmap_ptr(shape->name);
+    if (!raw || shape->shape != std::vector<int64_t>{2}) return LOOM_ERR_IO;
+    if (shape->dtype == SafetensorDType::kI64) {
+      int64_t dims[2];
+      std::memcpy(dims, raw, sizeof(dims));
+      if (dims[0] != n || dims[1] != k) return LOOM_ERR_IO;
+    } else if (shape->dtype == SafetensorDType::kI32) {
+      int32_t dims[2];
+      std::memcpy(dims, raw, sizeof(dims));
+      if (dims[0] != n || dims[1] != k) return LOOM_ERR_IO;
+    } else {
+      return LOOM_ERR_IO;
+    }
+  }
+  LoomStatus st = upload_tensor(loader, packed->name, dst.packed);
+  if (st != LOOM_OK) return st;
+  if ((st = upload_tensor(loader, scales->name, dst.scales)) != LOOM_OK) return st;
+  dst.n = n;
+  dst.k = k;
+  return LOOM_OK;
+}
+
+LoomStatus DFly2Drafter::load_logit_correction(const SafetensorsLoader& loader) {
+  if (hy4_ops_->struct_size < sizeof(LoomExtHy4Ops) ||
+      !hy4_ops_->int4_g128_gemm_bf16 || !hy4_ops_->int4_g128_gemm_f32out) {
+    return LOOM_ERR_UNSUPPORTED_MODEL;
+  }
+  /* Pre-warm fixed small-M W4A8 activation scratch outside any CUDA Graph capture! */
+  if (hy4_ops_->int4_g128_gemm_bf16(nullptr, nullptr, nullptr, nullptr, 0, 128, 128,
+                                    /*emulate_w4a8=*/true, 1.0f, 0.0f, nullptr, nullptr) != 0) {
+    return LOOM_ERR_OOM_VRAM;
+  }
+  const std::string p = "model.dfly_layers.logit_correction.";
+  const int32_t D = cfg_.hidden_size;
+  for (const auto& [suffix, dst] : {std::pair{"hidden_norm.weight", &hc_hidden_norm_},
+                                    std::pair{"embed_norm.weight", &hc_embed_norm_}}) {
+    const auto* norm = loader.find_tensor(p + suffix);
+    if (!norm || norm->dtype != SafetensorDType::kBF16 || norm->shape != std::vector<int64_t>{D}) {
+      return LOOM_ERR_IO;
+    }
+    const LoomStatus st = upload_tensor(loader, norm->name, *dst);
+    if (st != LOOM_OK) return st;
+  }
+  LoomStatus st;
+  if ((st = upload_int4_weight(loader, p + "gate_proj", lc_gate_proj_)) != LOOM_OK ||
+      (st = upload_int4_weight(loader, p + "up_proj", lc_up_proj_)) != LOOM_OK ||
+      (st = upload_int4_weight(loader, p + "down_proj", lc_down_proj_)) != LOOM_OK ||
+      (st = upload_int4_weight(loader, p + "out_proj", lc_out_proj_)) != LOOM_OK) return st;
+
+  auto& inter = cfg_.logit_correction_intermediate_size;
+  auto& rank = cfg_.logit_correction_rank;
+  if (!inter) inter = lc_gate_proj_.n;
+  if (!rank) rank = lc_down_proj_.n;
+  if (lc_gate_proj_.n != inter || lc_gate_proj_.k != 2 * D ||
+      lc_up_proj_.n != inter || lc_up_proj_.k != 2 * D ||
+      lc_down_proj_.n != rank || lc_down_proj_.k != inter ||
+      lc_out_proj_.n != cfg_.vocab_size || lc_out_proj_.k != rank) return LOOM_ERR_IO;
+
+  const int32_t slots = cfg_.logit_correction_num_slots;
+  if (slots > 0 && cfg_.num_speculative_tokens > slots) return LOOM_ERR_INVALID_ARG;
+  const auto* scale = loader.find_tensor(p + "slot_scale");
+  if (!scale) {
+    lc_slot_scales_.assign(slots > 0 ? slots : cfg_.num_speculative_tokens, 1.0f);
+    return LOOM_OK;
+  }
+  const auto* data = static_cast<const uint8_t*>(loader.tensor_mmap_ptr(scale->name));
+  if (!data || scale->shape.size() != 1 || scale->shape[0] <= 0 ||
+      scale->shape[0] < cfg_.num_speculative_tokens ||
+      (scale->dtype != SafetensorDType::kF32 && scale->dtype != SafetensorDType::kBF16) ||
+      (slots > 0 && scale->shape[0] != slots)) return LOOM_ERR_IO;
+  lc_slot_scales_.resize(scale->shape[0]);
+  if (scale->dtype == SafetensorDType::kF32) {
+    std::memcpy(lc_slot_scales_.data(), data, scale->nbytes);
+  } else {
+    for (size_t i = 0; i < lc_slot_scales_.size(); ++i) {
+      uint16_t v;
+      std::memcpy(&v, data + i * sizeof(v), sizeof(v));
+      lc_slot_scales_[i] = runtime::bf16_to_f32_host(v);
+    }
+  }
+  return LOOM_OK;
+}
+
+LoomStatus DFly2Drafter::load_heads(const SafetensorsLoader& loader, StagingGuard& staging) {
+  const auto* lm = loader.find_tensor("model.dfly_layers.lm_head.weight");
+  const int32_t D = cfg_.hidden_size;
+  if (cfg_.has_own_lm_head || lm) {
+    if (!lm || lm->shape != std::vector<int64_t>{cfg_.vocab_size, D} ||
+        (lm->dtype != SafetensorDType::kBF16 && lm->dtype != SafetensorDType::kF8_E4M3)) return LOOM_ERR_IO;
+    const LoomStatus st = upload_linear_weight(loader, lm->name, own_lm_head_, staging, false);
+    if (st != LOOM_OK) return st;
+    cfg_.has_own_lm_head = true;
+  }
+
+  const auto* w = loader.find_tensor("model.dfly_layers.confidence_head.proj.weight");
+  if (!cfg_.enable_confidence_head) return LOOM_OK;
+  if (!w) return LOOM_ERR_IO;
+  if (hy4_ops_->struct_size < sizeof(LoomExtHy4Ops) || !hy4_ops_->dfly_confidence_sigmoid_bf16) {
+    return LOOM_ERR_UNSUPPORTED_MODEL;
+  }
+  if (w->dtype != SafetensorDType::kBF16 || w->shape.size() != 2 || w->shape[0] != 1) return LOOM_ERR_IO;
+  const int32_t rank = cfg_.enable_logit_correction ? cfg_.logit_correction_rank : 0;
+  if (rank > 0 && w->shape[1] == static_cast<int64_t>(D) + rank) cfg_.confidence_head_with_lc = true;
+  if ((cfg_.confidence_head_with_lc && rank == 0) ||
+      w->shape[1] != static_cast<int64_t>(D) + (cfg_.confidence_head_with_lc ? rank : 0)) return LOOM_ERR_IO;
+  const LoomStatus st = upload_tensor(loader, w->name, conf_proj_w_);
+  if (st != LOOM_OK) return st;
+  if (const auto* bias = loader.find_tensor("model.dfly_layers.confidence_head.proj.bias")) {
+    if (bias->dtype != SafetensorDType::kBF16 || bias->shape != std::vector<int64_t>{1}) return LOOM_ERR_IO;
+    return upload_tensor(loader, bias->name, conf_proj_b_);
+  }
+  return LOOM_OK;
 }
 
 LoomStatus DFly2Drafter::upload_linear_weight(const SafetensorsLoader& loader,
@@ -988,6 +1259,43 @@ LoomStatus DFly2Drafter::upload_linear_weight(const SafetensorsLoader& loader,
   if (!meta || !ptr) {
     std::fprintf(stderr, "[Loom][DFly2] Missing required tensor: %s\n", name.c_str());
     return LOOM_ERR_IO;
+  }
+  if (meta->dtype == SafetensorDType::kF8_E4M3) {
+    if (hy4_ops_->struct_size < sizeof(LoomExtHy4Ops) ||
+        !hy4_ops_->gemm_fp8_block128_bf16 || !hy4_ops_->gemm_fp8_block128_f32out) {
+      return LOOM_ERR_UNSUPPORTED_MODEL;
+    }
+    if (meta->shape.size() != 2 || meta->shape[0] <= 0 || meta->shape[0] > INT32_MAX ||
+        meta->shape[1] <= 0 || meta->shape[1] > INT32_MAX) return LOOM_ERR_IO;
+    const int64_t sn = (meta->shape[0] + 127) / 128;
+    const int64_t sk = (meta->shape[1] + 127) / 128;
+    const auto* scale = loader.find_tensor(name + "_scale");
+    if (!scale) scale = loader.find_tensor(name + "_scale_inv");
+    if (!scale || scale->shape != std::vector<int64_t>{sn, sk}) return LOOM_ERR_IO;
+    LoomStatus st = upload_tensor(loader, name, dst.fp8.data);
+    if (st != LOOM_OK) return st;
+    if (scale->dtype == SafetensorDType::kBF16) {
+      if ((st = upload_tensor(loader, scale->name, dst.fp8.scales)) != LOOM_OK) return st;
+    } else if (scale->dtype == SafetensorDType::kF32) {
+      const auto* raw = static_cast<const uint8_t*>(loader.tensor_mmap_ptr(scale->name));
+      if (!raw) return LOOM_ERR_IO;
+      std::vector<uint16_t> converted(sn * sk);
+      for (size_t i = 0; i < converted.size(); ++i) {
+        float v;
+        std::memcpy(&v, raw + i * sizeof(v), sizeof(v));
+        converted[i] = runtime::f32_to_bf16_rn_host(v);
+      }
+      if (!alloc_buf(dst.fp8.scales, converted.size() * 2)) return LOOM_ERR_OOM_VRAM;
+      if (loom_cuda_memcpy_h2d(nullptr, dst.fp8.scales.ptr, converted.data(), dst.fp8.scales.bytes) != 0 ||
+          loom_cuda_stream_sync(nullptr) != 0) return LOOM_ERR_CUDA;
+    } else {
+      return LOOM_ERR_IO;
+    }
+    dst.fp8.n = static_cast<int32_t>(meta->shape[0]);
+    dst.fp8.k = static_cast<int32_t>(meta->shape[1]);
+    dst.is_fp8_block128 = true;
+    dst.is_fp8 = false;
+    return LOOM_OK;
   }
   if (use_fp8 && meta->dtype == SafetensorDType::kBF16 && meta->shape.size() == 2) {
     const int32_t n = static_cast<int32_t>(meta->shape[0]);

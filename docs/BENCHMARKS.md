@@ -14,7 +14,7 @@ All measurements below were collected on real hardware using **unmodified safete
 
 ### Reference Testbeds
 
-- **Desktop GPU Host**: NVIDIA **RTX 5090 32 GB** (`SM 12.0`, PCIe Gen5 x16) + **AMD Ryzen 9 9950X** (16C/32T Zen 5) + **128 GB DDR5-6000** + Gen5 NVMe, running **WSL2 Ubuntu 24.04 on Windows 11** with CUDA 12.9 (`0/716` custom kernel register spills, `0` uninitialized 64-bit uniform-register pairs).
+- **Desktop GPU Host**: NVIDIA **RTX 5090 32 GB** (`SM 12.0`, PCIe Gen5 x16) + **AMD Ryzen 9 9950X** (16C/32T Zen 5) + **128 GB DDR5-6000** + Gen5 NVMe, running **WSL2 Ubuntu 24.04 on Windows 11** with CUDA 12.9 (`0/808` custom kernel register spills, `0` uninitialized 64-bit uniform-register pairs).
   - *OS & CPU ISA note*: All desktop measurements were collected under **WSL2**, not bare-metal Linux; virtualized storage and WDDM paging behavior can differ materially from native Linux for `O_DIRECT` NVMe reads and tight-VRAM runs. The portable binary's fast CPU-assisted MoE path requires **AVX-512-BF16** (e.g., AMD Zen 4/5, Intel Xeon Sapphire Rapids+); CPUs without AVX-512-BF16 (including Intel desktop Raptor Lake / Arrow Lake) fall back to scalar CPU kernels and will see significantly lower throughput on beyond-VRAM checkpoints (`Hy4` / `DeepSeek`).
 - **Apple Silicon Laptop**: **Apple M5 Pro 48 GB UMA** (macOS 26, Metal 4; benchmarked with `MTL_DEBUG_LAYER=0` and separately validated under `MTL_DEBUG_LAYER=1` with `0` warnings; macOS 14/15 runs via the MSL 3.1 compatibility path and was not separately benchmarked).
 
@@ -30,21 +30,22 @@ Measured end-to-end with out-of-the-box `loom-server` release binaries (with run
 | **`Qwen4-35B-A3B-FP8`** *(57 GB)* | RTX 5090 32 GB | `BF16` Dense + `FP8` MoE + `FP8` KV (`DFlash2 K=7`) | **`324.5 tok/s`** (`276.8–413.4`) | `28.40 GiB` VRAM + `33.51 GiB` RAM | `94.9%` / `4.71` |
 | **`Muse-Glimmer-1.5-30B-NVFP4`** *(30B dense)* | RTX 5090 32 GB | `NVFP4` Dense (SM120 W4A4 MLP + HW-CVT W4A16) + `BF16` SWA/NoPE KV (`DFlash2 K=15`) | **`311.7 tok/s`** (`220.6–472.1`) | `17.67 GiB` VRAM | `100%` / `4.84` |
 | **`Qwen4-35B-A3B-NVFP4`** | Apple M5 Pro 48 GB | `BF16` Dense + `NVFP4` MoE + `FP8` KV (`DFlash2 K=7`, Metal 4) | **`111.1 tok/s`** (`86.8–144.6`) | `25.73 GiB` UMA | `100%` / `4.69` |
+| **`Hy4.1-Flash-INT4`** *(official INT4, ~215 GB)* | RTX 5090 32 GB | `INT4-g128` W4A8 MoE + `FP8 B128×128` Dense + `BF16` Engram (`DFly2.1 K=7`) | **`76.0 tok/s`** (`68.4–93.1`) | `27.36 GiB` VRAM + `71.43 GiB` RAM + `118.02 GiB` NVMe | `73.7%` / `4.85` |
 | **`Hy4-Flash-NVFP4`** *(220B)* | RTX 5090 32 GB | `NVFP4` MoE + `MXFP8` SWA/DSA + `MXFP4` Idx (`DFly2 K=5`) | **`61.9 tok/s`** (`56.5–67.5`) | `26.89 GiB` VRAM + `77.89 GiB` RAM | `70.5%` / `3.96` |
 | **`Muse-Glimmer-1.5-30B-NVFP4`** *(30B dense)* | Apple M5 Pro 48 GB | `NVFP4` Dense + `BF16` SWA/NoPE KV (`DFlash2 K=15`, Metal 4 MPP) | **`38.0 tok/s`** (`25.3–61.2`) | `16.18 GiB` UMA | `100%` / `4.72` |
 | **`DeepSeek-V4.1-Flash-1214`** *(748B)* | RTX 5090 32 GB | `MXFP4` MoE + `MXFP8` Engram + `890 B/tok` KV (`DSpark K=5`) | **`12.7 tok/s`** (`9.4–17.6`) | `27.33 GiB` VRAM + `79.11 GiB` RAM + NVMe | `59.9%` / `3.87` |
 
-*Speculative gain & parity*: Compared against `K = 0` on the same 4-task suite (`179.8`, `151.8`, `80.2`, `43.8`, `36.1`, and `9.1 tok/s` respectively), built-in drafters deliver **`3.06×`** (`Qwen4-NVFP4` 5090), **`2.14×`** (`Qwen4-FP8` 5090), **`3.89×`** (`Muse-Glimmer-1.5` 5090), **`2.54×`** (`Qwen4-NVFP4` M5 Pro), **`1.71×`** (`Hy4` 220B), and **`4.18×`** (`Muse-Glimmer-1.5` M5 Pro) speedups — plus **`2.20×`** on DeepSeek 748B `svg_pelican` (`17.6` vs `8.0 tok/s`). All speculative drafters pass `loom-verify --verify-spec-exact --check-logits` (`0-ULP` logprob parity on tested checkpoints; `Muse-Glimmer-1.5` also matches `128/128` tokens cross-platform between RTX 5090 and M5 Pro).
+*Speculative gain & parity*: Compared against `K = 0` on the same 4-task suite (`179.8`, `151.8`, `80.2`, `43.8`, `39.1`, `36.1`, and `9.1 tok/s` respectively), built-in drafters deliver **`3.06×`** (`Qwen4-NVFP4` 5090), **`2.14×`** (`Qwen4-FP8` 5090), **`3.89×`** (`Muse-Glimmer-1.5` 5090), **`2.54×`** (`Qwen4-NVFP4` M5 Pro), **`1.94×`** (`Hy4.1-Flash-INT4` 5090), **`1.71×`** (`Hy4-Flash-NVFP4` 5090), and **`4.18×`** (`Muse-Glimmer-1.5` M5 Pro) speedups — plus **`2.20×`** on DeepSeek 748B `svg_pelican` (`17.6` vs `8.0 tok/s`). All speculative drafters pass `loom-verify --verify-spec-exact --check-logits` (`0-ULP` logprob parity on tested checkpoints; `Muse-Glimmer-1.5` also matches `128/128` tokens cross-platform between RTX 5090 and M5 Pro; `Hy4.1-Flash-INT4` verified `0-ULP` across greedy 256-tok coding/reasoning/Chinese prompts, sampled `temp=0.7/top_p=0.9`, batch-2 decode, and simulated 16 GB VRAM + 48 GB RAM 3-tier L3 paging).
 
 ### Per-Task Breakdown (`tok/s`, out-of-the-box `/v1/chat/completions` SSE)
 
-| Task (`2,048` output tokens each) | 5090 Qwen4 NVFP4 | 5090 Qwen4 FP8 | 5090 Muse 30B | M5 Pro Qwen4 NVFP4 | 5090 Hy4 220B | M5 Pro Muse 30B | 5090 DeepSeek 748B |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| 1. Pelican-on-bicycle SVG (`svg_pelican`) | `713.5` | `413.4` | `472.1` | `144.6` | `67.5` | `61.2` | `17.6` |
-| 2. Python LRU+TTL cache & tests (`python_cache`) | `552.0` | `317.3` | `298.1` | `120.8` | `62.2` | `35.8` | `11.6` |
-| 3. Single-file Web telemetry UI (`web_telemetry`) | `527.3` | `318.2` | `353.6` | `107.9` | `62.6` | `46.8` | `15.1` |
-| 4. Rust SPSC ring buffer & tests (`rust_ringbuf`) | `463.4` | `276.8` | `220.6` | `86.8` | `56.5` | `25.3` | `9.4` |
-| **Weighted Avg (8,192 tok)** / **Median TTFT** | **`550.4`** / `95.6 ms` | **`324.5`** / `220.2 ms` | **`311.7`** / `115.2 ms` | **`111.1`** / `138.6 ms` | **`61.9`** / `697.2 ms` | **`38.0`** / `779.0 ms` | **`12.7`** / `11.7 s` |
+| Task (`2,048` output tokens each) | 5090 Qwen4 NVFP4 | 5090 Qwen4 FP8 | 5090 Muse 30B | M5 Pro Qwen4 NVFP4 | 5090 Hy4.1 INT4 | 5090 Hy4 NVFP4 | M5 Pro Muse 30B | 5090 DeepSeek 748B |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| 1. Pelican-on-bicycle SVG (`svg_pelican`) | `713.5` | `413.4` | `472.1` | `144.6` | **`93.1`** | `67.5` | `61.2` | `17.6` |
+| 2. Python LRU+TTL cache & tests (`python_cache`) | `552.0` | `317.3` | `298.1` | `120.8` | **`72.9`** | `62.2` | `35.8` | `11.6` |
+| 3. Single-file Web telemetry UI (`web_telemetry`) | `527.3` | `318.2` | `353.6` | `107.9` | **`73.6`** | `62.6` | `46.8` | `15.1` |
+| 4. Rust SPSC ring buffer & tests (`rust_ringbuf`) | `463.4` | `276.8` | `220.6` | `86.8` | **`68.4`** | `56.5` | `25.3` | `9.4` |
+| **Weighted Avg (8,192 tok)** / **Median TTFT** | **`550.4`** / `95.6 ms` | **`324.5`** / `220.2 ms` | **`311.7`** / `115.2 ms` | **`111.1`** / `138.6 ms` | **`76.0`** / `620.9 ms` | **`61.9`** / `697.2 ms` | **`38.0`** / `779.0 ms` | **`12.7`** / `11.7 s` |
 
 \* Weighted average is computed as total decoded tokens divided by total unrounded decode seconds across all 4 tasks (for DeepSeek 748B: `8,188 / 646.53 s = 12.66 → 12.7 tok/s`; `rust_ringbuf` raw rate `9.3504 → 9.4 tok/s`).
 
@@ -86,6 +87,7 @@ Long-context support varies by model architecture: Qwen4 was tested up to **1M t
 | **`Qwen4-35B-A3B-NVFP4`** | **16 GB VRAM cap** | Optional `FP8-G32` dense (`MTP`) | `78.0 tok/s` | **`140.9`** / `162.7 tok/s` | `14.65 GiB` VRAM (`84.9%` L1 hit) | ✅ |
 | **`Qwen4-35B-A3B-NVFP4`** | **12 GB VRAM cap** | Optional `FP8-G32` dense (`MTP`) | `67.9 tok/s` | **`132.5`** / `148.8 tok/s` | `10.95 GiB` VRAM (`83.1%` L1 hit) | ✅ |
 | **`Qwen4-35B-A3B-NVFP4`** | **8 GB VRAM cap** | Optional `FP8-G32` dense (`MTP`) | `67.8 tok/s` | **`101.8`** / `109.9 tok/s` | `7.35 GiB` VRAM (`64.2%` L1 hit) | ✅ |
+| **`Hy4.1-Flash-INT4`** *(official INT4)* | **16 GB VRAM + 48 GB RAM cap** | Native `INT4-g128` W4A8 + L3 `O_DIRECT` (`DFly2.1 K=7`, 32-tok verify) | `9.05 tok/s` | **`45.6 tok/s`** *(avg)* | `15.51 GiB` VRAM + `43.23 GiB` RAM + NVMe | ✅ |
 | **`Hy4-Flash-NVFP4`** (220B) | **16 GB VRAM + 64 GB RAM cap** | Native `NVFP4` + L3 `O_DIRECT` (`DFly2 K=5`) | — | **`44.2`** / `60.1 tok/s` | `13.93 GiB` VRAM + `43.19 GiB` RAM | ✅ |
 | **`Hy4-Flash-NVFP4`** (220B) | **8 GB VRAM + 32 GB RAM cap** | Native `NVFP4` + L3 `O_DIRECT` (`DFly2 K=5`) | `7.2 tok/s` | **`29.0`** / `39.9 tok/s` | `7.62–7.98 GiB` VRAM + `28.85 GiB` RAM | ✅ |
 | **`DeepSeek-V4.1-Flash-1214`** (748B) | **14.5 GB VRAM + 48 GB RAM cap** | Native `MXFP4/8` + 3-Tier Prewarm (`DSpark K=5`) | `2.55 tok/s` | **`6.95`** / `7.64 tok/s` | `14.09 GiB` VRAM + `44.46 GiB` RAM | ✅ |
@@ -115,6 +117,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 # 3. Verify token-level speculative parity (K>0 vs K=0):
 ./bin/loom-verify --model-dir /path/to/Qwen4-35B-A3B-NVFP4 --draft-k 7 --steps 64 --verify-spec-exact
 ./bin/loom-verify --model-dir /path/to/Muse-Glimmer-1.5-30B-NVFP4 --draft-k 15 --steps 128 --verify-spec-exact --check-logits
+./scripts/bench.sh /path/to/Hy4.1-flash-INT4 --steps 128 --verify-spec-exact --check-logits
 ./scripts/bench.sh /path/to/Hy4-flash-NVFP4 --vram-budget 16 --ram-budget 64 --steps 48 --verify-spec-exact
 ./scripts/bench.sh /path/to/DeepSeek-V4.1-Flash-1214 --steps 48 --verify-spec-exact
 ```

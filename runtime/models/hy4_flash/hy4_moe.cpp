@@ -37,6 +37,7 @@ void Hy4FlashModel::reserve_moe_host_scratch() {
 
   moe_dualbus_order_.reserve(max_groups);
   moe_cpu_tasks_.reserve(max_groups);
+  moe_cpu_int4_tasks_.reserve(max_groups);
   moe_miss_eids_.reserve(max_groups);
   moe_l2_hit_idxs_.reserve(max_groups);
   moe_l2_handles_.reserve(max_groups);
@@ -78,24 +79,69 @@ LoomStatus Hy4FlashModel::run_gpu_grouped_experts(void* stream,
   for (int32_t g = 0; g < G; ++g) {
     const int32_t me = offsets[static_cast<size_t>(g + 1)] - offsets[static_cast<size_t>(g)];
     if (me > max_me) max_me = me;
-    need_sf += std::max(loom_cuda_nvfp4_sf_bytes(me, L_DIM), loom_cuda_nvfp4_sf_bytes(me, I_DIM));
+    if (!is_int4_moe_) {
+      need_sf += std::max(loom_cuda_nvfp4_sf_bytes(me, L_DIM), loom_cuda_nvfp4_sf_bytes(me, I_DIM));
+    }
   }
-  LoomStatus st = ensure_moe_gpu_scratch(total_rows, need_sf);
+  int32_t scratch_rows = total_rows;
+  int32_t max_tok = -1;
+  if (is_int4_moe_) {
+    for (int32_t r = 0; r < total_rows; ++r) {
+      if (h_row_to_tok[r] > max_tok) max_tok = h_row_to_tok[r];
+    }
+    scratch_rows = std::max(scratch_rows, max_tok + 1);
+  }
+  LoomStatus st = ensure_moe_gpu_scratch(scratch_rows, need_sf);
   if (st != LOOM_OK) return st;
 
   auto& s = scratch_;
-  const size_t x_q_bytes = static_cast<size_t>(total_rows) * static_cast<size_t>(L_DIM) * sizeof(uint16_t);
-  if (use_decode_nvfp4_moe_ && use_f64_acc && max_me >= 1 && max_me <= 8 &&
-      ((L_DIM & 15) == 0) && ((I_DIM & 15) == 0) &&
-      s.d_moe_x.bytes >= x_q_bytes && s.d_moe_g.bytes >= x_q_bytes) {
-    moe_grouped_scratch_.populate_decode(views, offsets);
-    const int32_t moe_rc = (zero_init_num_tokens > 0)
-        ? loom::runtime::call_desc(hy4_ops_->nvfp4_decode_moe_set_f64, stream, LoomNvfp4DecodeMoeDesc{.x_lat_bf16 = d_x_lat_ptr, .h_experts = moe_grouped_scratch_.decode_descs.data(), .num_experts = G, .h_row_to_tok = h_row_to_tok, .h_row_weights = h_row_weights, .total_rows = total_rows, .num_tokens = zero_init_num_tokens, .hidden_dim = L_DIM, .inter_dim = I_DIM, .swiglu_limit = cfg_.swiglu_limit, .scratch_x_q_bf16 = s.d_moe_x.ptr, .scratch_x_q_up_bf16 = s.d_moe_g.ptr, .scratch_mid_bf16 = s.d_moe_mid.ptr, .scratch_down_bf16 = s.d_moe_down.ptr, .out_acc_f64 = static_cast<double*>(s.d_routed_lat_f64.ptr)})
-        : loom::runtime::call_desc(hy4_ops_->nvfp4_decode_moe_f64, stream, LoomNvfp4DecodeMoeDesc{.x_lat_bf16 = d_x_lat_ptr, .h_experts = moe_grouped_scratch_.decode_descs.data(), .num_experts = G, .h_row_to_tok = h_row_to_tok, .h_row_weights = h_row_weights, .total_rows = total_rows, .hidden_dim = L_DIM, .inter_dim = I_DIM, .swiglu_limit = cfg_.swiglu_limit, .scratch_x_q_bf16 = s.d_moe_x.ptr, .scratch_x_q_up_bf16 = s.d_moe_g.ptr, .scratch_mid_bf16 = s.d_moe_mid.ptr, .scratch_down_bf16 = s.d_moe_down.ptr, .out_acc_f64 = static_cast<double*>(s.d_routed_lat_f64.ptr)});
-    if (moe_rc != 0) {
-      return LOOM_ERR_CUDA;
+  if (is_int4_moe_) {
+    if (use_f64_acc && max_me >= 1 &&
+        ((L_DIM & 127) == 0) && ((I_DIM & 127) == 0) &&
+        hy4_ops_->struct_size >= sizeof(LoomExtHy4Ops) &&
+        hy4_ops_->int4_g128_decode_moe_f64 && hy4_ops_->int4_g128_decode_moe_set_f64) {
+      moe_grouped_scratch_.populate_int4_decode(views, offsets);
+      if (moe_grouped_scratch_.int4_decode_descs.size() <= 65535u) {
+        const LoomInt4DecodeMoeDesc desc{
+            .x_lat_bf16 = d_x_lat_ptr,
+            .h_experts = moe_grouped_scratch_.int4_decode_descs.data(),
+            .num_experts = static_cast<int32_t>(moe_grouped_scratch_.int4_decode_descs.size()),
+            .h_row_to_tok = h_row_to_tok,
+            .h_row_weights = h_row_weights,
+            .total_rows = total_rows,
+            .num_tokens = (zero_init_num_tokens > 0) ? zero_init_num_tokens : (max_tok + 1),
+            .hidden_dim = L_DIM,
+            .inter_dim = I_DIM,
+            .swiglu_limit = cfg_.swiglu_limit,
+            .emulate_w4a8 = cpu_emulate_w4a4_,
+            .scratch_x_bf16 = s.d_moe_x.ptr,
+            .scratch_x_scales_f32 = static_cast<float*>(s.d_moe_x_scales.ptr),
+            .scratch_mid_bf16 = s.d_moe_mid.ptr,
+            .scratch_mid_scales_f32 = static_cast<float*>(s.d_moe_mid_scales.ptr),
+            .scratch_down_bf16 = s.d_moe_down.ptr,
+            .out_acc_f64 = static_cast<double*>(s.d_routed_lat_f64.ptr),
+        };
+        const int32_t moe_rc = (zero_init_num_tokens > 0)
+                                   ? loom::runtime::call_desc(hy4_ops_->int4_g128_decode_moe_set_f64, stream, desc)
+                                   : loom::runtime::call_desc(hy4_ops_->int4_g128_decode_moe_f64, stream, desc);
+        if (moe_rc != 0) return LOOM_ERR_CUDA;
+        return LOOM_OK;
+      }
     }
-    return LOOM_OK;
+  } else {
+    const size_t x_q_bytes = static_cast<size_t>(total_rows) * static_cast<size_t>(L_DIM) * sizeof(uint16_t);
+    if (use_decode_nvfp4_moe_ && use_f64_acc && max_me >= 1 && max_me <= 8 &&
+        ((L_DIM & 15) == 0) && ((I_DIM & 15) == 0) &&
+        s.d_moe_x.bytes >= x_q_bytes && s.d_moe_g.bytes >= x_q_bytes) {
+      moe_grouped_scratch_.populate_decode(views, offsets);
+      const int32_t moe_rc = (zero_init_num_tokens > 0)
+          ? loom::runtime::call_desc(hy4_ops_->nvfp4_decode_moe_set_f64, stream, LoomNvfp4DecodeMoeDesc{.x_lat_bf16 = d_x_lat_ptr, .h_experts = moe_grouped_scratch_.decode_descs.data(), .num_experts = G, .h_row_to_tok = h_row_to_tok, .h_row_weights = h_row_weights, .total_rows = total_rows, .num_tokens = zero_init_num_tokens, .hidden_dim = L_DIM, .inter_dim = I_DIM, .swiglu_limit = cfg_.swiglu_limit, .scratch_x_q_bf16 = s.d_moe_x.ptr, .scratch_x_q_up_bf16 = s.d_moe_g.ptr, .scratch_mid_bf16 = s.d_moe_mid.ptr, .scratch_down_bf16 = s.d_moe_down.ptr, .out_acc_f64 = static_cast<double*>(s.d_routed_lat_f64.ptr)})
+          : loom::runtime::call_desc(hy4_ops_->nvfp4_decode_moe_f64, stream, LoomNvfp4DecodeMoeDesc{.x_lat_bf16 = d_x_lat_ptr, .h_experts = moe_grouped_scratch_.decode_descs.data(), .num_experts = G, .h_row_to_tok = h_row_to_tok, .h_row_weights = h_row_weights, .total_rows = total_rows, .num_tokens = 0, .hidden_dim = L_DIM, .inter_dim = I_DIM, .swiglu_limit = cfg_.swiglu_limit, .scratch_x_q_bf16 = s.d_moe_x.ptr, .scratch_x_q_up_bf16 = s.d_moe_g.ptr, .scratch_mid_bf16 = s.d_moe_mid.ptr, .scratch_down_bf16 = s.d_moe_down.ptr, .out_acc_f64 = static_cast<double*>(s.d_routed_lat_f64.ptr)});
+      if (moe_rc != 0) {
+        return LOOM_ERR_CUDA;
+      }
+      return LOOM_OK;
+    }
   }
 
   if (zero_init_num_tokens > 0 && use_f64_acc) {
@@ -120,24 +166,78 @@ LoomStatus Hy4FlashModel::run_gpu_grouped_experts(void* stream,
     return LOOM_ERR_CUDA;
   }
 
-  const bool same_gate_up_in = moe_grouped_scratch_.populate_grouped(views);
-
-  if (hy4_ops_->quantize_bf16_to_nvfp4_grouped(stream, s.d_moe_x.ptr, offsets.data(), moe_grouped_scratch_.gate_in.data(), G, L_DIM, s.d_moe_q.ptr, s.d_moe_sf.ptr) != 0 ||
-      hy4_ops_->nvfp4_grouped_gemm_ptrs(stream, s.d_moe_q.ptr, s.d_moe_sf.ptr, moe_grouped_scratch_.gate_w.data(), moe_grouped_scratch_.gate_sf.data(), moe_grouped_scratch_.gate_alpha.data(), offsets.data(), G, I_DIM, L_DIM, s.d_moe_g.ptr) != 0) {
-    return LOOM_ERR_CUDA;
-  }
-
-  if (!same_gate_up_in) {
-    if (hy4_ops_->quantize_bf16_to_nvfp4_grouped(stream, s.d_moe_x.ptr, offsets.data(), moe_grouped_scratch_.up_in.data(), G, L_DIM, s.d_moe_q.ptr, s.d_moe_sf.ptr) != 0) {
+  if (is_int4_moe_) {
+    if (!hy4_ops_->int4_g128_gemm_bf16) return LOOM_ERR_UNSUPPORTED_MODEL;
+    // W4A8 GEMMs share lazy activation scratch with the logit correction head.
+    // A larger expert batch can replace the pointer captured by the drafter.
+    if (cpu_emulate_w4a4_ && max_me > int4_gemm_max_rows_ && dfly_drafter_.uses_logit_correction()) {
+      dfly_drafter_.invalidate_graphs();
+    }
+    void* deq_scratch = nullptr;
+    if (max_me > 8) {
+      const size_t need_deq = static_cast<size_t>(I_DIM) * static_cast<size_t>(L_DIM) * sizeof(uint16_t);
+      if (s.d_fp8_dequant.bytes < need_deq) {
+        if (!s.d_fp8_dequant.alloc(need_deq, &vram_used_bytes_)) return LOOM_ERR_OOM_VRAM;
+      }
+      deq_scratch = s.d_fp8_dequant.ptr;
+    }
+    const auto* x_base = static_cast<const uint8_t*>(s.d_moe_x.ptr);
+    auto* g_base = static_cast<uint8_t*>(s.d_moe_g.ptr);
+    auto* u_base = static_cast<uint8_t*>(s.d_moe_u.ptr);
+    const auto* mid_base = static_cast<const uint8_t*>(s.d_moe_mid.ptr);
+    auto* dn_base = static_cast<uint8_t*>(s.d_moe_down.ptr);
+    const size_t x_row_b = static_cast<size_t>(L_DIM) * sizeof(uint16_t);
+    const size_t mid_row_b = static_cast<size_t>(I_DIM) * sizeof(uint16_t);
+    for (int32_t g = 0; g < G; ++g) {
+      const int32_t row0 = offsets[static_cast<size_t>(g)];
+      const int32_t me = offsets[static_cast<size_t>(g + 1)] - row0;
+      if (me <= 0) continue;
+      const auto& v = views[static_cast<size_t>(g)];
+      if (hy4_ops_->int4_g128_gemm_bf16(stream, x_base + static_cast<size_t>(row0) * x_row_b,
+                                        v.gate_w, v.gate_sf, me, I_DIM, L_DIM, cpu_emulate_w4a4_,
+                                        1.0f, 0.0f, g_base + static_cast<size_t>(row0) * mid_row_b, deq_scratch) != 0 ||
+          hy4_ops_->int4_g128_gemm_bf16(stream, x_base + static_cast<size_t>(row0) * x_row_b,
+                                        v.up_w, v.up_sf, me, I_DIM, L_DIM, cpu_emulate_w4a4_,
+                                        1.0f, 0.0f, u_base + static_cast<size_t>(row0) * mid_row_b, deq_scratch) != 0) {
+        return LOOM_ERR_CUDA;
+      }
+    }
+    if (loom_cuda_swiglu_bf16(stream, s.d_moe_g.ptr, s.d_moe_u.ptr,
+                              static_cast<int64_t>(total_rows) * I_DIM, cfg_.swiglu_limit, s.d_moe_mid.ptr) != 0) {
       return LOOM_ERR_CUDA;
     }
-  }
-  if (hy4_ops_->nvfp4_grouped_gemm_ptrs(stream, s.d_moe_q.ptr, s.d_moe_sf.ptr, moe_grouped_scratch_.up_w.data(), moe_grouped_scratch_.up_sf.data(), moe_grouped_scratch_.up_alpha.data(), offsets.data(), G, I_DIM, L_DIM, s.d_moe_u.ptr) != 0 ||
-      loom_cuda_swiglu_bf16(stream, s.d_moe_g.ptr, s.d_moe_u.ptr,
-                            static_cast<int64_t>(total_rows) * I_DIM, cfg_.swiglu_limit, s.d_moe_mid.ptr) != 0 ||
-      hy4_ops_->quantize_bf16_to_nvfp4_grouped(stream, s.d_moe_mid.ptr, offsets.data(), moe_grouped_scratch_.down_in.data(), G, I_DIM, s.d_moe_q.ptr, s.d_moe_sf.ptr) != 0 ||
-      hy4_ops_->nvfp4_grouped_gemm_ptrs(stream, s.d_moe_q.ptr, s.d_moe_sf.ptr, moe_grouped_scratch_.down_w.data(), moe_grouped_scratch_.down_sf.data(), moe_grouped_scratch_.down_alpha.data(), offsets.data(), G, L_DIM, I_DIM, s.d_moe_down.ptr) != 0) {
-    return LOOM_ERR_CUDA;
+    for (int32_t g = 0; g < G; ++g) {
+      const int32_t row0 = offsets[static_cast<size_t>(g)];
+      const int32_t me = offsets[static_cast<size_t>(g + 1)] - row0;
+      if (me <= 0) continue;
+      const auto& v = views[static_cast<size_t>(g)];
+      if (hy4_ops_->int4_g128_gemm_bf16(stream, mid_base + static_cast<size_t>(row0) * mid_row_b,
+                                        v.down_w, v.down_sf, me, L_DIM, I_DIM, cpu_emulate_w4a4_,
+                                        1.0f, 0.0f, dn_base + static_cast<size_t>(row0) * x_row_b, deq_scratch) != 0) {
+        return LOOM_ERR_CUDA;
+      }
+    }
+    int4_gemm_max_rows_ = std::max(int4_gemm_max_rows_, max_me);
+  } else {
+    const bool same_gate_up_in = moe_grouped_scratch_.populate_grouped(views);
+
+    if (hy4_ops_->quantize_bf16_to_nvfp4_grouped(stream, s.d_moe_x.ptr, offsets.data(), moe_grouped_scratch_.gate_in.data(), G, L_DIM, s.d_moe_q.ptr, s.d_moe_sf.ptr) != 0 ||
+        hy4_ops_->nvfp4_grouped_gemm_ptrs(stream, s.d_moe_q.ptr, s.d_moe_sf.ptr, moe_grouped_scratch_.gate_w.data(), moe_grouped_scratch_.gate_sf.data(), moe_grouped_scratch_.gate_alpha.data(), offsets.data(), G, I_DIM, L_DIM, s.d_moe_g.ptr) != 0) {
+      return LOOM_ERR_CUDA;
+    }
+
+    if (!same_gate_up_in) {
+      if (hy4_ops_->quantize_bf16_to_nvfp4_grouped(stream, s.d_moe_x.ptr, offsets.data(), moe_grouped_scratch_.up_in.data(), G, L_DIM, s.d_moe_q.ptr, s.d_moe_sf.ptr) != 0) {
+        return LOOM_ERR_CUDA;
+      }
+    }
+    if (hy4_ops_->nvfp4_grouped_gemm_ptrs(stream, s.d_moe_q.ptr, s.d_moe_sf.ptr, moe_grouped_scratch_.up_w.data(), moe_grouped_scratch_.up_sf.data(), moe_grouped_scratch_.up_alpha.data(), offsets.data(), G, I_DIM, L_DIM, s.d_moe_u.ptr) != 0 ||
+        loom_cuda_swiglu_bf16(stream, s.d_moe_g.ptr, s.d_moe_u.ptr,
+                              static_cast<int64_t>(total_rows) * I_DIM, cfg_.swiglu_limit, s.d_moe_mid.ptr) != 0 ||
+        hy4_ops_->quantize_bf16_to_nvfp4_grouped(stream, s.d_moe_mid.ptr, offsets.data(), moe_grouped_scratch_.down_in.data(), G, I_DIM, s.d_moe_q.ptr, s.d_moe_sf.ptr) != 0 ||
+        hy4_ops_->nvfp4_grouped_gemm_ptrs(stream, s.d_moe_q.ptr, s.d_moe_sf.ptr, moe_grouped_scratch_.down_w.data(), moe_grouped_scratch_.down_sf.data(), moe_grouped_scratch_.down_alpha.data(), offsets.data(), G, L_DIM, I_DIM, s.d_moe_down.ptr) != 0) {
+      return LOOM_ERR_CUDA;
+    }
   }
   if (use_f64_acc) {
     if (hy4_ops_->scatter_weighted_add_bf16_to_f64(stream, s.d_moe_down.ptr, static_cast<const int32_t*>(s.d_moe_row_to_tok[b].ptr), static_cast<const float*>(s.d_moe_row_weights[b].ptr), total_rows, L_DIM, static_cast<double*>(s.d_routed_lat_f64.ptr)) != 0) {
@@ -271,7 +371,7 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
     return LOOM_ERR_CUDA;
   }
 
-  const uint64_t tp_d2h0 = profile_enabled_ ? pal::monotonic_ns() : 0;
+  const uint64_t tp_d2h0 = (profile_enabled_ || profile_layers_) ? pal::monotonic_ns() : 0;
   if (profile_enabled_) step_prof_.router_enq_ms += static_cast<double>(tp_d2h0 - tp_r0) / 1e6;
 
   /* 3. Wait IMMEDIATELY for router packet (mapped spin-wait when in-graph, else ev_d2h_done_ sync). */
@@ -295,9 +395,10 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
   }
 
   auto enqueue_shared_experts = [&]() -> LoomStatus {
-    return run_nvfp4_mlp_gpu(compute_stream_, s.d_normed.ptr, T,
-                             lg.shared_gate, lg.shared_up, lg.shared_down,
-                             0.0f, s.d_shared_out.ptr);
+    return run_mlp_gpu(compute_stream_, s.d_normed.ptr, T,
+                       lg.shared_gate, lg.shared_up, lg.shared_down,
+                       lg.shared_gate_lin, lg.shared_up_lin, lg.shared_down_lin,
+                       0.0f, s.d_shared_out.ptr);
   };
 
   const uint8_t* pkt_base =
@@ -630,8 +731,13 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
       moe_expert_outs_.resize(total_assigns * L_DIM);
       moe_assign_tok_ids_.resize(total_assigns);
       moe_assign_weights_.resize(total_assigns);
-      moe_cpu_tasks_.clear();
-      moe_cpu_tasks_.reserve(miss_idxs.size());
+      if (is_int4_moe_) {
+        moe_cpu_int4_tasks_.clear();
+        moe_cpu_int4_tasks_.reserve(miss_idxs.size());
+      } else {
+        moe_cpu_tasks_.clear();
+        moe_cpu_tasks_.reserve(miss_idxs.size());
+      }
 
       size_t cursor = 0;
       size_t gather_cur = 0;
@@ -662,29 +768,49 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
           task_x_bf16 = moe_gathered_x_.data() + g_start * L_DIM;
           gather_cur += static_cast<size_t>(me);
         }
-        LoomCpuRoutedExpertTask rt{};
-        rt.gate_w = e_slab + slot.gate_proj.weight_offset;
-        rt.gate_s = e_slab + slot.gate_proj.scale_offset;
-        rt.gate_scale_2 = slot.gate_proj.weight_scale_2;
-        rt.gate_input_scale = slot.gate_proj.input_scale;
-        rt.up_w = e_slab + slot.up_proj.weight_offset;
-        rt.up_s = e_slab + slot.up_proj.scale_offset;
-        rt.up_scale_2 = slot.up_proj.weight_scale_2;
-        rt.up_input_scale = slot.up_proj.input_scale;
-        rt.down_w = e_slab + slot.down_proj.weight_offset;
-        rt.down_s = e_slab + slot.down_proj.scale_offset;
-        rt.down_scale_2 = slot.down_proj.weight_scale_2;
-        rt.down_input_scale = slot.down_proj.input_scale;
-        rt.x_bf16 = task_x_bf16;
-        rt.routing_weights = nullptr;
-        rt.out_fp32 = moe_expert_outs_.data() + cursor * L_DIM;
-        rt.m_tokens = me;
-        rt.hidden_dim = L_DIM;
-        rt.inter_dim = I_DIM;
-        rt.swiglu_limit = cfg_.swiglu_limit;
-        rt.accumulate_out = false;
-        rt.emulate_w4a4 = cpu_emulate_w4a4_;
-        moe_cpu_tasks_.push_back(rt);
+        if (is_int4_moe_) {
+          LoomCpuInt4RoutedExpertTask rt{};
+          rt.gate_w = reinterpret_cast<const uint32_t*>(e_slab + slot.gate_proj.weight_offset);
+          rt.gate_s = reinterpret_cast<const uint16_t*>(e_slab + slot.gate_proj.scale_offset);
+          rt.up_w = reinterpret_cast<const uint32_t*>(e_slab + slot.up_proj.weight_offset);
+          rt.up_s = reinterpret_cast<const uint16_t*>(e_slab + slot.up_proj.scale_offset);
+          rt.down_w = reinterpret_cast<const uint32_t*>(e_slab + slot.down_proj.weight_offset);
+          rt.down_s = reinterpret_cast<const uint16_t*>(e_slab + slot.down_proj.scale_offset);
+          rt.x_bf16 = task_x_bf16;
+          rt.routing_weights = nullptr;
+          rt.out_fp32 = moe_expert_outs_.data() + cursor * L_DIM;
+          rt.m_tokens = me;
+          rt.hidden_dim = L_DIM;
+          rt.inter_dim = I_DIM;
+          rt.swiglu_limit = cfg_.swiglu_limit;
+          rt.accumulate_out = false;
+          rt.emulate_w4a8 = cpu_emulate_w4a4_;
+          moe_cpu_int4_tasks_.push_back(rt);
+        } else {
+          LoomCpuRoutedExpertTask rt{};
+          rt.gate_w = e_slab + slot.gate_proj.weight_offset;
+          rt.gate_s = e_slab + slot.gate_proj.scale_offset;
+          rt.gate_scale_2 = slot.gate_proj.weight_scale_2;
+          rt.gate_input_scale = slot.gate_proj.input_scale;
+          rt.up_w = e_slab + slot.up_proj.weight_offset;
+          rt.up_s = e_slab + slot.up_proj.scale_offset;
+          rt.up_scale_2 = slot.up_proj.weight_scale_2;
+          rt.up_input_scale = slot.up_proj.input_scale;
+          rt.down_w = e_slab + slot.down_proj.weight_offset;
+          rt.down_s = e_slab + slot.down_proj.scale_offset;
+          rt.down_scale_2 = slot.down_proj.weight_scale_2;
+          rt.down_input_scale = slot.down_proj.input_scale;
+          rt.x_bf16 = task_x_bf16;
+          rt.routing_weights = nullptr;
+          rt.out_fp32 = moe_expert_outs_.data() + cursor * L_DIM;
+          rt.m_tokens = me;
+          rt.hidden_dim = L_DIM;
+          rt.inter_dim = I_DIM;
+          rt.swiglu_limit = cfg_.swiglu_limit;
+          rt.accumulate_out = false;
+          rt.emulate_w4a4 = cpu_emulate_w4a4_;
+          moe_cpu_tasks_.push_back(rt);
+        }
         cursor += static_cast<size_t>(me);
       }
 
@@ -696,9 +822,14 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
       out_desc.hidden_dim = L_DIM;
       out_desc.out_tokens_f64 = dst_f64;
 
-      if (cpu_batch_guard.begin(moe_cpu_tasks_.data(),
-                                static_cast<uint32_t>(moe_cpu_tasks_.size()),
-                                &out_desc) != 0) {
+      const int begin_rc = is_int4_moe_
+                               ? cpu_batch_guard.begin_int4(moe_cpu_int4_tasks_.data(),
+                                                            static_cast<uint32_t>(moe_cpu_int4_tasks_.size()),
+                                                            &out_desc)
+                               : cpu_batch_guard.begin(moe_cpu_tasks_.data(),
+                                                       static_cast<uint32_t>(moe_cpu_tasks_.size()),
+                                                       &out_desc);
+      if (begin_rc != 0) {
         return LOOM_ERR_INVALID_ARG;
       }
       return LOOM_OK;
@@ -805,17 +936,19 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
     moe_wave_pack_.row_to_tok.reserve(topk_cnt);
     moe_wave_pack_.row_weights.reserve(topk_cnt);
     if (has_gpu_hits || !la_hit_views.empty() || has_gpu_l2) {
-      int32_t pre_rows = 0;
+      int32_t pre_rows = is_int4_moe_ ? T : 0;
       size_t pre_sf = 0u;
       auto acc_pack = [&](const std::vector<int32_t>& offs) {
         if (offs.size() < 2u) return;
         pre_rows = std::max(pre_rows, offs.back());
-        size_t sf = 0u;
-        for (size_t g = 0; g + 1u < offs.size(); ++g) {
-          const int32_t me = offs[g + 1u] - offs[g];
-          sf += std::max(loom_cuda_nvfp4_sf_bytes(me, L_DIM), loom_cuda_nvfp4_sf_bytes(me, I_DIM));
+        if (!is_int4_moe_) {
+          size_t sf = 0u;
+          for (size_t g = 0; g + 1u < offs.size(); ++g) {
+            const int32_t me = offs[g + 1u] - offs[g];
+            sf += std::max(loom_cuda_nvfp4_sf_bytes(me, L_DIM), loom_cuda_nvfp4_sf_bytes(me, I_DIM));
+          }
+          pre_sf = std::max(pre_sf, sf);
         }
-        pre_sf = std::max(pre_sf, sf);
       };
       acc_pack(hit_offsets);
       acc_pack(la_hit_offsets);
@@ -827,7 +960,9 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
         for (size_t j = j_beg; j < j_end; ++j) {
           const int32_t me = static_cast<int32_t>(misses[moe_gpu_l2_idxs_[j]].assigns.size());
           w_rows += me;
-          w_sf += std::max(loom_cuda_nvfp4_sf_bytes(me, L_DIM), loom_cuda_nvfp4_sf_bytes(me, I_DIM));
+          if (!is_int4_moe_) {
+            w_sf += std::max(loom_cuda_nvfp4_sf_bytes(me, L_DIM), loom_cuda_nvfp4_sf_bytes(me, I_DIM));
+          }
         }
         pre_rows = std::max(pre_rows, w_rows);
         pre_sf = std::max(pre_sf, w_sf);
@@ -926,7 +1061,9 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
     }
     bool gpu_acc_inited = false;
     bool host_buf_busy[2] = {false, false};
-    const bool decode_moe_dims_ok = use_decode_nvfp4_moe_ && ((L_DIM & 15) == 0) && ((I_DIM & 15) == 0);
+    const bool decode_moe_dims_ok =
+        is_int4_moe_ ? (((L_DIM & 127) == 0) && ((I_DIM & 127) == 0))
+                     : (use_decode_nvfp4_moe_ && ((L_DIM & 15) == 0) && ((I_DIM & 15) == 0));
     if (gpu_st == LOOM_OK && has_gpu_hits) {
       int32_t hit_max_me = 0;
       for (size_t g = 0; g + 1 < hit_offsets.size(); ++g) {

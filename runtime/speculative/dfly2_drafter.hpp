@@ -32,23 +32,35 @@ struct DFly2Config {
   float rope_theta = 10000000.0f;
   std::vector<uint32_t> target_kv_layers = {25, 29, 33, 37, 41};
   std::vector<uint32_t> target_index_layers = {25, 29, 33, 37, 41};
+  bool enable_logit_correction = false;
+  int32_t logit_correction_rank = 0;
+  int32_t logit_correction_intermediate_size = 3072;
+  int32_t logit_correction_num_slots = 0;
+  int32_t block_size = 0;
+  bool sample_from_anchor = false;
+  bool has_own_lm_head = false;
+  bool use_mtp_fuse012 = false;
+  bool enable_confidence_head = false;
+  bool confidence_head_with_lc = false;
+  int32_t dfly_intermediate_size = 0;
 };
 
 /*
  * Hy4-Flash Checkpoint-Native DFly2 5-Layer Speculative Drafter (Pure C++20, zero CUDA headers).
  *
  * Exact match to vLLM HYV4DFlyModel / HYV4DFlyQueryModel / HYV4DFlySpeculator:
- *   1. Query block of width Q = K + 1:
+ *   1. Query block of width Q = K (sample from anchor) or K + 1:
  *        input_ids = [anchor_token, mask_token_id, ..., mask_token_id]
- *        positions = [anchor_pos, anchor_pos + 1, ..., anchor_pos + K]
- *   2. Slot-0 MTP Fusion (`model.dfly_layers.mtp_fusion`):
+ *        positions = [anchor_pos, anchor_pos + 1, ..., anchor_pos + Q - 1]
+ *   2. Slot-0 or fuse012 MTP Fusion (`model.dfly_layers.mtp_fusion`):
  *        h[0] = h[0] + gate * eh_proj(cat(enorm(h[0]), hnorm(target_hidden)))
  *   3. 5 Single-Stream Causal Absorbed Gated MLA + Dense SwiGLU Layers (`model.dfly_layers.{0..4}`):
  *        - Reuses target KV cache layers [25, 29, 33, 37, 41] directly via 2-segment attention
  *          (ZERO mutation of target KV cache; supports both dense and HiSparse long-context modes)
  *        - Applies learnable per-head sink (BF16 checkpoint weight upcast to F32 on load) + post_proj_norm
  *   4. Final RMSNorm (`model.dfly_layers.final_norm.weight`)
- *   5. Sequential Hidden Correction + shared Target lm_head + Argmax (linear) OR
+ *   5. DFly2.1: batched base logits, sequential logit correction and optional confidence.
+ *      DFly2: Sequential Hidden Correction + shared Target lm_head + Argmax (linear) OR
  *      Batched-M 21-node Top-K Tree Expansion (captured in ONE static CUDA Graph).
  */
 struct DFly2TreeCandidates {
@@ -74,6 +86,7 @@ class DFly2Drafter {
                   uint64_t* vram_tracker = nullptr);
 
   void reset();
+  void invalidate_graphs();
 
   /* Optional SM120 NVFP4 Drafter-Only lm_head (~199 MiB vs 742 MiB BF16, 0 impact on Target BF16 accuracy). */
   bool init_nvfp4_lm_head_from_bf16(const void* d_lm_head_bf16);
@@ -109,6 +122,9 @@ class DFly2Drafter {
                         const void* lm_head_fp8_u8 = nullptr,
                         const float* lm_head_fp8_scales = nullptr);
 
+  bool uses_logit_correction() const { return loaded_ && cfg_.enable_logit_correction; }
+  bool has_own_lm_head() const { return own_lm_head_.bf16.ptr || own_lm_head_.is_fp8_block128; }
+  bool has_confidence_head() const { return conf_proj_w_.ptr != nullptr; }
   bool loaded() const { return loaded_; }
   bool using_fp8() const { return loaded_ && use_fp8_; }
   int32_t max_draft_k() const { return loaded_ ? cfg_.num_speculative_tokens : 0; }
@@ -122,6 +138,7 @@ class DFly2Drafter {
  private:
   struct GraphSlot {
     void* exec = nullptr;
+    void* stream = nullptr;
     bool lowbit_mxfp8 = false;
     const void* target_hidden = nullptr;
     const void* embed_tokens = nullptr;
@@ -151,6 +168,14 @@ class DFly2Drafter {
     Buf bf16;
     Fp8Weight fp8;
     bool is_fp8 = false;
+    bool is_fp8_block128 = false;
+  };
+
+  struct Int4Weight {
+    Buf packed;
+    Buf scales;
+    int32_t n = 0;
+    int32_t k = 0;
   };
 
   struct StagingGuard {
@@ -201,12 +226,14 @@ class DFly2Drafter {
 
   static void fill_tree_topology(int32_t K, DFly2TreeCandidates& out);
 
+  int32_t query_width_for_k(int32_t k) const { return cfg_.sample_from_anchor ? k : k + 1; }
+  int32_t max_query_width() const { return query_width_for_k(cfg_.num_speculative_tokens); }
   const int32_t* d_q_tokens_ptr() const { return static_cast<const int32_t*>(d_ctrl_.ptr); }
   const int32_t* d_q_positions_ptr() const {
-    return static_cast<const int32_t*>(d_ctrl_.ptr) + (cfg_.num_speculative_tokens + 1);
+    return static_cast<const int32_t*>(d_ctrl_.ptr) + max_query_width();
   }
   const int32_t* d_hist_len_ptr() const {
-    return static_cast<const int32_t*>(d_ctrl_.ptr) + 2 * (cfg_.num_speculative_tokens + 1);
+    return static_cast<const int32_t*>(d_ctrl_.ptr) + 2 * max_query_width();
   }
 
   /* Unified draft pipeline shared by draft_tokens() (linear) and draft_tree() (21-node tree). */
@@ -272,7 +299,6 @@ class DFly2Drafter {
                       const void* lm_head_fp8_u8,
                       const float* lm_head_fp8_scales) const;
 
-  void invalidate_graphs();
   void destroy_graphs();
 
   bool alloc_buf(Buf& b, size_t bytes);
@@ -280,6 +306,11 @@ class DFly2Drafter {
   static bool alloc_host_buf(HostBuf& hb, size_t bytes);
   static void free_host_buf(HostBuf& hb);
   void free_linear_weight(LinearWeight& w);
+  void free_int4_weight(Int4Weight& w);
+  LoomStatus upload_int4_weight(const SafetensorsLoader& loader, const std::string& prefix, Int4Weight& dst);
+  LoomStatus load_logit_correction(const SafetensorsLoader& loader);
+  LoomStatus load_heads(const SafetensorsLoader& loader, StagingGuard& staging);
+  LoomStatus correct_logits(void* stream, int32_t step, float* logits) const;
 
   LoomStatus upload_linear_weight(const SafetensorsLoader& loader,
                                   const std::string& name,
@@ -310,10 +341,14 @@ class DFly2Drafter {
   uint64_t vram_bytes_ = 0;
 
   /* Weights */
-  Buf mtp_enorm_{}, mtp_hnorm_{}, mtp_gate_{};
+  Buf mtp_enorm_{}, mtp_hnorm_{}, mtp_gate_{}, mtp_gate1_{}, mtp_gate2_{};
   LinearWeight mtp_eh_proj_{};
   Buf hc_hidden_norm_{}, hc_embed_norm_{};
   LinearWeight hc_gate_proj_{}, hc_up_proj_{}, hc_down_proj_{};
+  Int4Weight lc_gate_proj_{}, lc_up_proj_{}, lc_down_proj_{}, lc_out_proj_{};
+  std::vector<float> lc_slot_scales_;
+  LinearWeight own_lm_head_{};
+  Buf conf_proj_w_{}, conf_proj_b_{};
   Buf final_norm_{};
   std::vector<LayerGpu> layers_;
 
@@ -324,6 +359,7 @@ class DFly2Drafter {
   Buf d_q_abs_{}, d_out_lat_{}, d_attn_out_{}, d_attn_gate_{}, d_o_out_{};
   Buf d_mlp_g_{}, d_mlp_u_{}, d_mlp_mid_{}, d_mlp_out_{};
   Buf d_prev_emb_{}, d_prev_emb_norm_{}, d_hc_hnorm_{}, d_hc_g_{}, d_hc_u_{}, d_hc_mid_{}, d_hc_delta_{}, d_corrected_{};
+  Buf d_lc_low_{};
   Buf d_logits_{}, d_draft_tokens_{}, d_tree_step_prev_{}, d_tree_out_{}, d_lm_act_scratch_{};
   Buf d_mxfp8_norm_fp8_{}, d_mxfp8_norm_ue_{}, d_mxfp8_tmp_fp8_{}, d_mxfp8_tmp_ue_{};
   Buf lm_head_nvfp4_{}, lm_head_nvfp4_sf_{};

@@ -18,6 +18,24 @@ LoomStatus Hy4FlashModel::run_dense_linear(void* stream,
                             float alpha,
                             float beta,
                             void* d_bf16) {
+  if (w.is_fp8_block128()) {
+    void* dequant_scratch = nullptr;
+    /* Keep m <= 16 on exact small-M block-128 tiled arithmetic (preserves 0-ULP parity across mixed batches). */
+    if (m > 16) {
+      const size_t need_bytes = static_cast<size_t>(n) * static_cast<size_t>(k) * sizeof(uint16_t);
+      if (scratch_.d_fp8_dequant.bytes < need_bytes) {
+        if (!scratch_.d_fp8_dequant.alloc(need_bytes, &vram_used_bytes_)) {
+          return LOOM_ERR_OOM_VRAM;
+        }
+      }
+      dequant_scratch = scratch_.d_fp8_dequant.ptr;
+    }
+    if (hy4_ops_->struct_size < sizeof(LoomExtHy4Ops) || !hy4_ops_->gemm_fp8_block128_bf16 ||
+        hy4_ops_->gemm_fp8_block128_bf16(stream, a_bf16, w.fp8.ptr, w.fp8_scales.ptr, bias_opt, m, n, k, alpha, beta, d_bf16, dequant_scratch) != 0) {
+      return LOOM_ERR_CUDA;
+    }
+    return LOOM_OK;
+  }
   if (w.is_fp8()) {
     void* dequant_scratch = nullptr;
     if (m > 8) {
@@ -379,7 +397,9 @@ LoomStatus Hy4FlashModel::ensure_moe_gpu_scratch(int32_t rows, size_t need_sf_by
         !ok(s.d_moe_u, static_cast<size_t>(cap) * I_DIM * 2) ||
         !ok(s.d_moe_mid, static_cast<size_t>(cap) * I_DIM * 2) ||
         !ok(s.d_moe_down, static_cast<size_t>(cap) * L_DIM * 2) ||
-        !ok(s.d_moe_q, static_cast<size_t>(cap) * (max_k / 2))) {
+        !ok(s.d_moe_q, static_cast<size_t>(cap) * (max_k / 2)) ||
+        !ok(s.d_moe_x_scales, static_cast<size_t>(cap) * sizeof(float)) ||
+        !ok(s.d_moe_mid_scales, static_cast<size_t>(cap) * sizeof(float))) {
       return LOOM_ERR_OOM_VRAM;
     }
     s.h_gpu_row_to_tok[0].ensure(static_cast<size_t>(cap) * 4);
@@ -466,7 +486,7 @@ LoomStatus Hy4FlashModel::ensure_scratch(int32_t T) {
       !ok(s.d_hidden, static_cast<size_t>(cap) * D * 2) ||
       !ok(s.d_normed, static_cast<size_t>(cap) * D * 2) ||
       !ok(s.d_post_gates, static_cast<size_t>(cap) * HC * 4) ||
-      !ok(s.d_eng_fp8, static_cast<size_t>(cap) * eng_cols * eng_hd) ||
+      !ok(s.d_eng_fp8, static_cast<size_t>(cap) * eng_cols * eng_hd * sizeof(uint16_t)) ||
       !ok(s.d_eng_scale, static_cast<size_t>(cap) * eng_cols * 2) ||
       !ok(s.d_eng_lmask, static_cast<size_t>(cap) * eng_cols) ||
       !ok(s.d_eng_tlive, static_cast<size_t>(cap)) ||
@@ -656,6 +676,38 @@ LoomStatus Hy4FlashModel::run_nvfp4_mlp_gpu(void* stream,
   return run_nvfp4_linear_gpu(stream, s.d_mlp_mid.ptr, m, down_w, out_bf16);
 }
 
+LoomStatus Hy4FlashModel::run_mlp_gpu(void* stream,
+                                      const void* x_bf16,
+                                      int32_t m,
+                                      const Nvfp4GpuWeight& gate_nv,
+                                      const Nvfp4GpuWeight& up_nv,
+                                      const Nvfp4GpuWeight& down_nv,
+                                      const DenseLinearWeight& gate_lin,
+                                      const DenseLinearWeight& up_lin,
+                                      const DenseLinearWeight& down_lin,
+                                      float swiglu_limit,
+                                      void* out_bf16) {
+  if (gate_nv.weight.ptr != nullptr) {
+    return run_nvfp4_mlp_gpu(stream, x_bf16, m, gate_nv, up_nv, down_nv, swiglu_limit, out_bf16);
+  }
+  auto& s = scratch_;
+  const int32_t D = gate_lin.in_k;
+  const int32_t I = gate_lin.out_n;
+  if (D <= 0 || I <= 0 || up_lin.in_k != D || up_lin.out_n != I ||
+      down_lin.in_k != I || down_lin.out_n != D) {
+    return LOOM_ERR_INVALID_ARG;
+  }
+  LoomStatus sst = run_dense_linear(stream, x_bf16, gate_lin, nullptr, m, I, D, 1.0f, 0.0f, s.d_mlp_g.ptr);
+  if (sst != LOOM_OK) return sst;
+  sst = run_dense_linear(stream, x_bf16, up_lin, nullptr, m, I, D, 1.0f, 0.0f, s.d_mlp_u.ptr);
+  if (sst != LOOM_OK) return sst;
+  if (loom_cuda_swiglu_bf16(stream, s.d_mlp_g.ptr, s.d_mlp_u.ptr,
+                            static_cast<int64_t>(m) * I, swiglu_limit, s.d_mlp_mid.ptr) != 0) {
+    return LOOM_ERR_CUDA;
+  }
+  return run_dense_linear(stream, s.d_mlp_mid.ptr, down_lin, nullptr, m, D, I, 1.0f, 0.0f, out_bf16);
+}
+
 LoomStatus Hy4FlashModel::ensure_sparse_prefill_kv_buf(int32_t new_kv, const blocks::HiSparseKvPool& hpool) {
   auto& s = scratch_;
   if (new_kv <= s.sparse_prefill_kv_cap) return LOOM_OK;
@@ -813,9 +865,10 @@ LoomStatus Hy4FlashModel::run_dense_mlp_block(void* stream,
                                               int32_t T,
                                               void*& out_mlp_final) {
   auto& s = scratch_;
-  LoomStatus st = run_nvfp4_mlp_gpu(stream, s.d_normed.ptr, T,
-                                    lg.dense_gate, lg.dense_up, lg.dense_down,
-                                    0.0f, s.d_mlp_out.ptr);
+  LoomStatus st = run_mlp_gpu(stream, s.d_normed.ptr, T,
+                              lg.dense_gate, lg.dense_up, lg.dense_down,
+                              lg.dense_gate_lin, lg.dense_up_lin, lg.dense_down_lin,
+                              0.0f, s.d_mlp_out.ptr);
   if (st != LOOM_OK) return st;
   out_mlp_final = s.d_mlp_out.ptr;
   if (lg.post_fc2_norm.ptr) {
@@ -1154,19 +1207,21 @@ LoomStatus Hy4FlashModel::run_lm_head_logits(void* stream,
 
 LoomStatus Hy4FlashModel::run_engram_gpu_update(const Hy4LayerGpu& lg,
                                                 int32_t T,
-                                                const void* fp8_src,
-                                                size_t fp8_bytes,
+                                                const void* data_src,
+                                                size_t data_bytes,
                                                 const void* scale_src,
                                                 size_t scale_bytes,
                                                 const void* lmask_src,
                                                 size_t lmask_bytes,
                                                 const void* tlive_src,
-                                                size_t tlive_bytes) {
+                                                size_t tlive_bytes,
+                                                bool is_bf16) {
   const int32_t cols = engram_hasher_.num_hash_cols();
   const int32_t hd = static_cast<int32_t>(lg.engram.host_view->embed_dim);
   auto& s = scratch_;
 
-  const void* fp8_dev = s.d_eng_fp8.ptr;
+  const bool need_scale = !is_bf16 && (scale_src != nullptr) && (scale_bytes > 0u);
+  const void* data_dev = s.d_eng_fp8.ptr;
   const void* scale_dev = s.d_eng_scale.ptr;
   const void* lmask_dev = s.d_eng_lmask.ptr;
   const void* tlive_dev = s.d_eng_tlive.ptr;
@@ -1179,17 +1234,17 @@ LoomStatus Hy4FlashModel::run_engram_gpu_update(const Hy4LayerGpu& lg,
       if (loom_cuda_event_sync(ev_eng_done_[eng_slot]) != 0) return LOOM_ERR_CUDA;
       eng_mapped_in_flight_[eng_slot] = false;
     }
-    if (s.d_eng_fp8_mapped[eng_slot].alloc_host_mapped(std::max<size_t>(fp8_bytes, 64ULL), nullptr) &&
-        s.d_eng_scale_mapped[eng_slot].alloc_host_mapped(std::max<size_t>(scale_bytes, 64ULL), nullptr) &&
+    if (s.d_eng_fp8_mapped[eng_slot].alloc_host_mapped(std::max<size_t>(data_bytes, 64ULL), nullptr) &&
+        (!need_scale || s.d_eng_scale_mapped[eng_slot].alloc_host_mapped(std::max<size_t>(scale_bytes, 64ULL), nullptr)) &&
         s.d_eng_lmask_mapped[eng_slot].alloc_host_mapped(std::max<size_t>(lmask_bytes, 64ULL), nullptr) &&
         s.d_eng_tlive_mapped[eng_slot].alloc_host_mapped(std::max<size_t>(tlive_bytes, 64ULL), nullptr)) {
-      std::memcpy(s.d_eng_fp8_mapped[eng_slot].host_ptr, fp8_src, fp8_bytes);
-      std::memcpy(s.d_eng_scale_mapped[eng_slot].host_ptr, scale_src, scale_bytes);
-      std::memcpy(s.d_eng_lmask_mapped[eng_slot].host_ptr, lmask_src, lmask_bytes);
-      std::memcpy(s.d_eng_tlive_mapped[eng_slot].host_ptr, tlive_src, tlive_bytes);
+      if (data_bytes > 0u) std::memcpy(s.d_eng_fp8_mapped[eng_slot].host_ptr, data_src, data_bytes);
+      if (need_scale) std::memcpy(s.d_eng_scale_mapped[eng_slot].host_ptr, scale_src, scale_bytes);
+      if (lmask_bytes > 0u) std::memcpy(s.d_eng_lmask_mapped[eng_slot].host_ptr, lmask_src, lmask_bytes);
+      if (tlive_bytes > 0u) std::memcpy(s.d_eng_tlive_mapped[eng_slot].host_ptr, tlive_src, tlive_bytes);
       std::atomic_thread_fence(std::memory_order_seq_cst);
-      fp8_dev = s.d_eng_fp8_mapped[eng_slot].ptr;
-      scale_dev = s.d_eng_scale_mapped[eng_slot].ptr;
+      data_dev = s.d_eng_fp8_mapped[eng_slot].ptr;
+      scale_dev = need_scale ? s.d_eng_scale_mapped[eng_slot].ptr : nullptr;
       lmask_dev = s.d_eng_lmask_mapped[eng_slot].ptr;
       tlive_dev = s.d_eng_tlive_mapped[eng_slot].ptr;
       used_mapped = true;
@@ -1197,15 +1252,22 @@ LoomStatus Hy4FlashModel::run_engram_gpu_update(const Hy4LayerGpu& lg,
     }
   }
   if (!used_mapped) {
-    if (loom_cuda_memcpy_h2d(compute_stream_, s.d_eng_fp8.ptr, fp8_src, fp8_bytes) != 0 ||
-        loom_cuda_memcpy_h2d(compute_stream_, s.d_eng_scale.ptr, scale_src, scale_bytes) != 0 ||
+    if (loom_cuda_memcpy_h2d(compute_stream_, s.d_eng_fp8.ptr, data_src, data_bytes) != 0 ||
+        (need_scale && loom_cuda_memcpy_h2d(compute_stream_, s.d_eng_scale.ptr, scale_src, scale_bytes) != 0) ||
         loom_cuda_memcpy_h2d(compute_stream_, s.d_eng_lmask.ptr, lmask_src, lmask_bytes) != 0 ||
         loom_cuda_memcpy_h2d(compute_stream_, s.d_eng_tlive.ptr, tlive_src, tlive_bytes) != 0) {
       return LOOM_ERR_CUDA;
     }
   }
-  if (hy4_ops_->engram_lookup_norm(compute_stream_, fp8_dev, scale_dev, static_cast<const uint8_t*>(lmask_dev), lg.engram.lookup_norm.ptr, T, cols, hd, s.d_eng_norm.ptr) != 0) {
-    return LOOM_ERR_CUDA;
+  if (is_bf16) {
+    if (hy4_ops_->struct_size < sizeof(LoomExtHy4Ops) || !hy4_ops_->engram_lookup_norm_bf16 ||
+        hy4_ops_->engram_lookup_norm_bf16(compute_stream_, data_dev, static_cast<const uint8_t*>(lmask_dev), lg.engram.lookup_norm.ptr, T, cols, hd, s.d_eng_norm.ptr) != 0) {
+      return LOOM_ERR_CUDA;
+    }
+  } else {
+    if (hy4_ops_->engram_lookup_norm(compute_stream_, data_dev, scale_dev, static_cast<const uint8_t*>(lmask_dev), lg.engram.lookup_norm.ptr, T, cols, hd, s.d_eng_norm.ptr) != 0) {
+      return LOOM_ERR_CUDA;
+    }
   }
   const int32_t total_width = cols * hd;
   const int32_t out_proj = (cfg_.hc_mult + 1) * cfg_.hidden_size;
@@ -1231,8 +1293,12 @@ LoomStatus Hy4FlashModel::run_engram_layer(const Hy4LayerGpu& lg,
                                            bool allow_prefetcher) {
   blocks::EngramPrefetchedData pf{};
   if (allow_prefetcher && engram_prefetcher_.active() && engram_prefetcher_.wait_layer(lg.layer_idx, pf)) {
-    return run_engram_gpu_update(lg, T, pf.fp8, pf.fp8_bytes, pf.scale_bf16, pf.scale_bytes,
-                                 pf.live_head_mask, pf.live_mask_bytes, pf.token_live, pf.token_live_bytes);
+    if (pf.io_error) return LOOM_ERR_IO;
+    return run_engram_gpu_update(lg, T, pf.is_bf16 ? static_cast<const void*>(pf.bf16) : pf.fp8,
+                                 pf.is_bf16 ? pf.bf16_bytes : pf.fp8_bytes,
+                                 pf.scale_bf16, pf.scale_bytes,
+                                 pf.live_head_mask, pf.live_mask_bytes,
+                                 pf.token_live, pf.token_live_bytes, pf.is_bf16);
   }
   const int32_t lb_depth = cfg_.engram_max_ngram_size - 1;
   std::vector<int32_t> lookback(static_cast<size_t>(std::max(1, lb_depth)), -1);
@@ -1240,26 +1306,42 @@ LoomStatus Hy4FlashModel::run_engram_layer(const Hy4LayerGpu& lg,
   if (!allow_prefetcher && engram_prefetcher_.active() &&
       engram_prefetcher_.gather_single_layer(lg.layer_idx, token_ids, T, pos0, lookback.data(), lb_depth,
                                              tree_parents, pf)) {
-    return run_engram_gpu_update(lg, T, pf.fp8, pf.fp8_bytes, pf.scale_bf16, pf.scale_bytes,
-                                 pf.live_head_mask, pf.live_mask_bytes, pf.token_live, pf.token_live_bytes);
+    if (pf.io_error) return LOOM_ERR_IO;
+    return run_engram_gpu_update(lg, T, pf.is_bf16 ? static_cast<const void*>(pf.bf16) : pf.fp8,
+                                 pf.is_bf16 ? pf.bf16_bytes : pf.fp8_bytes,
+                                 pf.scale_bf16, pf.scale_bytes,
+                                 pf.live_head_mask, pf.live_mask_bytes,
+                                 pf.token_live, pf.token_live_bytes, pf.is_bf16);
   }
   const int32_t cols = engram_hasher_.num_hash_cols();
   const int32_t hd = static_cast<int32_t>(lg.engram.host_view->embed_dim);
+  const bool is_bf16 = (lg.engram.host_view->weight_dtype == blocks::SafetensorDType::kBF16);
   auto& s = scratch_;
   s.h_buckets.resize(static_cast<size_t>(T) * cols);
-  s.h_eng_fp8.resize(static_cast<size_t>(T) * cols * hd);
-  s.h_eng_scale.resize(static_cast<size_t>(T) * cols);
   s.h_eng_lmask.resize(static_cast<size_t>(T) * cols);
   s.h_eng_tlive.resize(static_cast<size_t>(T));
   engram_hasher_.compute_hashes(*lg.engram.hash_cfg, token_ids, T, pos0,
                                 lookback.data(), lb_depth, s.h_buckets.data(), tree_parents);
+  if (is_bf16) {
+    s.h_eng_bf16.resize(static_cast<size_t>(T) * cols * hd);
+    if (!blocks::EngramHasher::gather_bf16_rows_pread(*lg.engram.host_view, s.h_buckets.data(), T, cols,
+                                                      s.h_eng_bf16.data(), s.h_eng_lmask.data(), s.h_eng_tlive.data())) {
+      return LOOM_ERR_IO;
+    }
+    return run_engram_gpu_update(lg, T, s.h_eng_bf16.data(), s.h_eng_bf16.size() * sizeof(uint16_t),
+                                 nullptr, 0u,
+                                 s.h_eng_lmask.data(), s.h_eng_lmask.size(),
+                                 s.h_eng_tlive.data(), s.h_eng_tlive.size(), /*is_bf16=*/true);
+  }
+  s.h_eng_fp8.resize(static_cast<size_t>(T) * cols * hd);
+  s.h_eng_scale.resize(static_cast<size_t>(T) * cols);
   blocks::EngramHasher::gather_fp8_rows_pread(*lg.engram.host_view, s.h_buckets.data(), T, cols,
                                               s.h_eng_fp8.data(), s.h_eng_scale.data(),
                                               s.h_eng_lmask.data(), s.h_eng_tlive.data());
   return run_engram_gpu_update(lg, T, s.h_eng_fp8.data(), s.h_eng_fp8.size(),
                                s.h_eng_scale.data(), s.h_eng_scale.size() * 2,
                                s.h_eng_lmask.data(), s.h_eng_lmask.size(),
-                               s.h_eng_tlive.data(), s.h_eng_tlive.size());
+                               s.h_eng_tlive.data(), s.h_eng_tlive.size(), /*is_bf16=*/false);
 }
 
 LoomStatus Hy4FlashModel::run_engram_layer_unified(const Hy4LayerGpu& lg,
@@ -1268,16 +1350,19 @@ LoomStatus Hy4FlashModel::run_engram_layer_unified(const Hy4LayerGpu& lg,
                                                    int32_t T_total) {
   blocks::EngramPrefetchedData pf{};
   if (engram_prefetcher_.active() && engram_prefetcher_.wait_layer(lg.layer_idx, pf)) {
-    return run_engram_gpu_update(lg, T_total, pf.fp8, pf.fp8_bytes, pf.scale_bf16, pf.scale_bytes,
-                                 pf.live_head_mask, pf.live_mask_bytes, pf.token_live, pf.token_live_bytes);
+    if (pf.io_error) return LOOM_ERR_IO;
+    return run_engram_gpu_update(lg, T_total, pf.is_bf16 ? static_cast<const void*>(pf.bf16) : pf.fp8,
+                                 pf.is_bf16 ? pf.bf16_bytes : pf.fp8_bytes,
+                                 pf.scale_bf16, pf.scale_bytes,
+                                 pf.live_head_mask, pf.live_mask_bytes,
+                                 pf.token_live, pf.token_live_bytes, pf.is_bf16);
   }
   const int32_t cols = engram_hasher_.num_hash_cols();
   const int32_t hd = static_cast<int32_t>(lg.engram.host_view->embed_dim);
+  const bool is_bf16 = (lg.engram.host_view->weight_dtype == blocks::SafetensorDType::kBF16);
   const int32_t lb_depth = cfg_.engram_max_ngram_size - 1;
   auto& s = scratch_;
   s.h_buckets.resize(static_cast<size_t>(T_total) * cols);
-  s.h_eng_fp8.resize(static_cast<size_t>(T_total) * cols * hd);
-  s.h_eng_scale.resize(static_cast<size_t>(T_total) * cols);
   s.h_eng_lmask.resize(static_cast<size_t>(T_total) * cols);
   s.h_eng_tlive.resize(static_cast<size_t>(T_total));
   std::vector<int32_t> lookback(static_cast<size_t>(std::max(1, lb_depth)), -1);
@@ -1287,13 +1372,26 @@ LoomStatus Hy4FlashModel::run_engram_layer_unified(const Hy4LayerGpu& lg,
                                   lookback.data(), lb_depth,
                                   s.h_buckets.data() + static_cast<size_t>(sl.tok_off) * cols);
   }
+  if (is_bf16) {
+    s.h_eng_bf16.resize(static_cast<size_t>(T_total) * cols * hd);
+    if (!blocks::EngramHasher::gather_bf16_rows_pread(*lg.engram.host_view, s.h_buckets.data(), T_total, cols,
+                                                      s.h_eng_bf16.data(), s.h_eng_lmask.data(), s.h_eng_tlive.data())) {
+      return LOOM_ERR_IO;
+    }
+    return run_engram_gpu_update(lg, T_total, s.h_eng_bf16.data(), s.h_eng_bf16.size() * sizeof(uint16_t),
+                                 nullptr, 0u,
+                                 s.h_eng_lmask.data(), s.h_eng_lmask.size(),
+                                 s.h_eng_tlive.data(), s.h_eng_tlive.size(), /*is_bf16=*/true);
+  }
+  s.h_eng_fp8.resize(static_cast<size_t>(T_total) * cols * hd);
+  s.h_eng_scale.resize(static_cast<size_t>(T_total) * cols);
   blocks::EngramHasher::gather_fp8_rows_pread(*lg.engram.host_view, s.h_buckets.data(), T_total, cols,
                                               s.h_eng_fp8.data(), s.h_eng_scale.data(),
                                               s.h_eng_lmask.data(), s.h_eng_tlive.data());
   return run_engram_gpu_update(lg, T_total, s.h_eng_fp8.data(), s.h_eng_fp8.size(),
                                s.h_eng_scale.data(), s.h_eng_scale.size() * 2,
                                s.h_eng_lmask.data(), s.h_eng_lmask.size(),
-                               s.h_eng_tlive.data(), s.h_eng_tlive.size());
+                               s.h_eng_tlive.data(), s.h_eng_tlive.size(), /*is_bf16=*/false);
 }
 
 

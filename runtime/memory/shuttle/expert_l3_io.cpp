@@ -107,13 +107,20 @@ bool ShuttlePager::read_l3_expert_into_frame(const blocks::ExpertL3Source& src,
   Slice slices[6];
   size_t n_slices = 0;
   auto push_proj = [&](const blocks::ExpertProjL3& p, uint8_t pidx) {
-    if (!p.present) return;
+    if (!p.present) return true;
     if (p.w_bytes > 0) slices[n_slices++] = {p.w_shard_id, p.w_file_offset, p.w_bytes, p.rel_weight_offset, pidx, 0u};
-    if (p.s_bytes > 0) slices[n_slices++] = {p.s_shard_id, p.s_file_offset, p.s_bytes, p.rel_scale_offset, pidx, 1u};
+    if (p.quant_format == blocks::ExpertQuantFormat::kInt4G128 &&
+        p.raw_scale_dtype != blocks::SafetensorDType::kBF16) {
+      if (!loader_->read_int4_scales_as_bf16(p.s_shard_id, p.s_file_offset, p.s_bytes, p.raw_scale_dtype,
+                                              frame_ptr + p.rel_scale_offset, bounce_4k, bounce_cap)) return false;
+      if (out_reads) ++*out_reads;
+      if (out_slices) ++*out_slices;
+    } else if (p.s_bytes > 0) {
+      slices[n_slices++] = {p.s_shard_id, p.s_file_offset, p.s_bytes, p.rel_scale_offset, pidx, 1u};
+    }
+    return true;
   };
-  push_proj(src.gate_proj, 0u);
-  push_proj(src.up_proj, 1u);
-  push_proj(src.down_proj, 2u);
+  if (!push_proj(src.gate_proj, 0u) || !push_proj(src.up_proj, 1u) || !push_proj(src.down_proj, 2u)) return false;
   if (n_slices == 0) return true;
 
   /* Insertion sort on <= 6 slices (faster than std::sort & zero GCC -Warray-bounds warnings). */

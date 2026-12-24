@@ -39,6 +39,10 @@ struct EngramPrefetchedData {
   int32_t num_tokens = 0;
   int32_t num_cols = 0;
   int32_t head_dim = 0;
+  bool is_bf16 = false;
+  bool io_error = false;
+  const uint16_t* bf16 = nullptr;         /* [T, cols, head_dim] when is_bf16 */
+  size_t bf16_bytes = 0;
 };
 
 /*
@@ -75,13 +79,17 @@ class AsyncEngramPrefetcher {
 
     layer_to_slot_.clear();
     slots_.resize(specs_.size());
+    size_t bf16_layers = 0;
     for (size_t i = 0; i < specs_.size(); ++i) {
-      if (!specs_[i].host_view || !specs_[i].hash_cfg) {
+      if (!specs_[i].host_view || !specs_[i].hash_cfg ||
+          specs_[i].host_view->embed_dim <= 0 || specs_[i].host_view->embed_dim > INT32_MAX) {
         shutdown();
         return false;
       }
       layer_to_slot_[specs_[i].layer_idx] = i;
       slots_[i].head_dim = static_cast<int32_t>(specs_[i].host_view->embed_dim);
+      slots_[i].is_bf16 = specs_[i].host_view->weight_dtype == SafetensorDType::kBF16;
+      if (slots_[i].is_bf16) ++bf16_layers;
       slots_[i].num_cols = hasher_->num_hash_cols();
       slots_[i].ready_epoch.store(0, std::memory_order_relaxed);
     }
@@ -106,7 +114,11 @@ class AsyncEngramPrefetcher {
       const int default_cache_mb = EngramRowCache::recommended_default_mb(total_ram, 192);
       const int cache_mb = std::max<int>(0, tc.engram_cache_mb.value_or(default_cache_mb));
       if (cache_mb > 0) {
-        row_cache_.init(static_cast<size_t>(cache_mb) * 1024ULL * 1024ULL, common_hd + sizeof(uint16_t));
+        /* Each cache has a fixed payload width. Share the configured budget across formats. */
+        const size_t budget = static_cast<size_t>(cache_mb) * 1024ULL * 1024ULL;
+        const size_t bf16_budget = budget * bf16_layers / specs_.size();
+        if (bf16_budget) bf16_cache_.init(bf16_budget, common_hd * sizeof(uint16_t));
+        if (budget > bf16_budget) row_cache_.init(budget - bf16_budget, common_hd + sizeof(uint16_t));
       }
     }
 
@@ -172,6 +184,7 @@ class AsyncEngramPrefetcher {
       active_ = false;
     }
     row_cache_.reset();
+    bf16_cache_.reset();
     for (auto& s : slots_) {
       s.free_buffers();
     }
@@ -184,13 +197,14 @@ class AsyncEngramPrefetcher {
   bool active() const { return active_; }
   uint32_t pinned_core_id() const { return pinned_core_id_; }
   uint32_t num_io_threads() const { return num_io_threads_; }
-  size_t row_cache_bytes() const { return row_cache_.memory_bytes(); }
-  size_t row_cache_entries() const { return row_cache_.capacity_entries(); }
+  size_t row_cache_bytes() const { return row_cache_.memory_bytes() + bf16_cache_.memory_bytes(); }
+  size_t row_cache_entries() const { return row_cache_.capacity_entries() + bf16_cache_.capacity_entries(); }
 
   /* M16: Non-blocking OS page-cache pre-warm of Layer-1 Engram BF16 scale_inv (only when buffered I/O is used). */
   void warm_first_layer_scales_async() const {
     if (!active_ || specs_.empty()) return;
     const EngramShardView& view = *specs_[0].host_view;
+    if (view.weight_dtype == SafetensorDType::kBF16 || !view.scale_inv_bytes) return;
     const pal::FileHandle s_direct = pal::is_valid_file(view.scale_inv_direct_fd)
                                          ? view.scale_inv_direct_fd
                                          : ((view.shard_id == view.scale_inv_shard_id) ? view.direct_fd
@@ -215,7 +229,7 @@ class AsyncEngramPrefetcher {
     if (!active_ || specs_.empty() || !hasher_) return;
     const EngramShardView& view = *specs_[0].host_view;
     if (pal::is_valid_file(view.direct_fd)) {
-      if (!row_cache_.active()) return;
+      if (!row_cache_entries()) return;
       std::unique_lock<std::mutex> lk(mu_, std::try_to_lock);
       if (!lk.owns_lock() || completed_epoch_ != submitted_epoch_) return;
       const int32_t eff_lb = (lookback_nearest_first && lookback_len > 0) ? lookback_len : 0;
@@ -229,24 +243,7 @@ class AsyncEngramPrefetcher {
         hasher_->compute_hashes(*specs_[i].hash_cfg, &anchor_token, 1, pos,
                                 eff_lb > 0 ? lookback_nearest_first : nullptr, eff_lb,
                                 s.buckets.data(), nullptr);
-        const EngramShardView& sv = *specs_[i].host_view;
-        const size_t hd = static_cast<size_t>(sv.embed_dim);
-        uint8_t* fp8 = s.fp8_ptr();
-        uint16_t* sc = s.scale_ptr();
-        uint8_t* lm = s.lmask_ptr();
-        for (size_t idx = 0; idx < static_cast<size_t>(s.num_cols); ++idx) {
-          const int32_t b = s.buckets[idx];
-          if (b < 0 || static_cast<int64_t>(b) >= sv.num_rows) {
-            lm[idx] = 0u;
-            continue;
-          }
-          const uint64_t ckey = EngramRowCache::make_key(static_cast<uint32_t>(i), static_cast<uint64_t>(b));
-          if (row_cache_.lookup_split(ckey, fp8 + idx * hd, hd, sc + idx, sizeof(uint16_t))) {
-            lm[idx] = 1u;
-          } else {
-            s.miss_indices.push_back(idx);
-          }
-        }
+        lookup_cached_rows(i);
         if (s.miss_indices.empty()) {
           s.inline_done = 1u;
         } else {
@@ -285,16 +282,16 @@ class AsyncEngramPrefetcher {
     int32_t buckets[64];
     hasher_->compute_hashes(*specs_[0].hash_cfg, &anchor_token, 1, pos,
                             lookback_nearest_first, lookback_len, buckets, nullptr);
-    const size_t hd = static_cast<size_t>(view.embed_dim);
+    const size_t row_bytes = slots_[0].row_bytes();
     const int64_t num_rows = view.num_rows;
-    const bool has_sc = (pal::is_valid_file(s_fd) && num_rows > 0 &&
+    const bool has_sc = (!slots_[0].is_bf16 && pal::is_valid_file(s_fd) && num_rows > 0 &&
                          view.scale_inv_bytes >= static_cast<uint64_t>(num_rows) * sizeof(uint16_t));
     for (int32_t c = 0; c < ncols; ++c) {
       const int32_t b = buckets[c];
       if (b >= 0 && static_cast<int64_t>(b) < num_rows) {
         const uint64_t ub = static_cast<uint64_t>(b);
         if (pal::is_valid_file(w_fd)) {
-          pal::advise_fd_willneed(w_fd, view.emb_file_offset + ub * hd, hd);
+          pal::advise_fd_willneed(w_fd, view.emb_file_offset + ub * row_bytes, row_bytes);
         }
         if (has_sc) {
           pal::advise_fd_willneed(s_fd, view.scale_file_offset + ub * sizeof(uint16_t), sizeof(uint16_t));
@@ -360,6 +357,7 @@ class AsyncEngramPrefetcher {
       s.ensure_capacity(total_tokens);
       s.inline_done = 0u;
       s.has_prehashed = 0u;
+      s.io_error.store(0u, std::memory_order_relaxed);
       s.miss_indices.clear();
     }
 
@@ -367,7 +365,7 @@ class AsyncEngramPrefetcher {
     /* Inline bounded row_cache_ fast-path for decode/speculative steps (T <= 16):
      * 100% cache hits resolve synchronously in ~4 us with ZERO worker thread wakeups (100% ready, 0 us wait!).
      * Partial misses pre-fill all cached rows inline and dispatch ONLY missing rows to NVMe I/O threads! */
-    if (row_cache_.active() && total_tokens <= 16) {
+    if (row_cache_entries() && total_tokens <= 16) {
       bool any_miss = false;
       for (size_t i = 0; i < specs_.size(); ++i) {
         LayerSlot& s = slots_[i];
@@ -386,29 +384,9 @@ class AsyncEngramPrefetcher {
                                   s.buckets.data() + static_cast<size_t>(sl.tok_off) * static_cast<size_t>(s.num_cols),
                                   tp_ptr);
         }
-        const EngramShardView& sv = *specs_[i].host_view;
-        const size_t hd = static_cast<size_t>(sv.embed_dim);
-        const size_t total_items = static_cast<size_t>(total_tokens) * static_cast<size_t>(s.num_cols);
-        uint8_t* fp8 = s.fp8_ptr();
-        uint16_t* sc = s.scale_ptr();
-        uint8_t* lm = s.lmask_ptr();
-        for (size_t idx = 0; idx < total_items; ++idx) {
-          const int32_t b = s.buckets[idx];
-          if (b < 0 || static_cast<int64_t>(b) >= sv.num_rows) {
-            std::memset(fp8 + idx * hd, 0, hd);
-            sc[idx] = 0u;
-            lm[idx] = 0u;
-            continue;
-          }
-          const uint64_t ckey = EngramRowCache::make_key(static_cast<uint32_t>(i), static_cast<uint64_t>(b));
-          if (row_cache_.lookup_split(ckey, fp8 + idx * hd, hd, sc + idx, sizeof(uint16_t))) {
-            lm[idx] = 1u;
-          } else {
-            s.miss_indices.push_back(idx);
-          }
-        }
+        lookup_cached_rows(i);
         if (s.miss_indices.empty()) {
-          EngramHasher::finalize_token_live(lm, total_tokens, s.num_cols, s.tlive_ptr());
+          EngramHasher::finalize_token_live(s.lmask_ptr(), total_tokens, s.num_cols, s.tlive_ptr());
           s.inline_done = 1u;
           s.ready_epoch.store(next_epoch, std::memory_order_release);
         } else {
@@ -471,18 +449,7 @@ class AsyncEngramPrefetcher {
     if (out_wait_us) *out_wait_us = wait_us;
     if (out_ready_immediately) *out_ready_immediately = immediate;
 
-    const int32_t T = s.active_tokens;
-    out_data.fp8 = s.fp8_ptr();
-    out_data.fp8_bytes = static_cast<size_t>(T) * s.num_cols * s.head_dim;
-    out_data.scale_bf16 = s.scale_ptr();
-    out_data.scale_bytes = static_cast<size_t>(T) * s.num_cols * sizeof(uint16_t);
-    out_data.live_head_mask = s.lmask_ptr();
-    out_data.live_mask_bytes = static_cast<size_t>(T) * s.num_cols;
-    out_data.token_live = s.tlive_ptr();
-    out_data.token_live_bytes = static_cast<size_t>(T);
-    out_data.num_tokens = T;
-    out_data.num_cols = s.num_cols;
-    out_data.head_dim = s.head_dim;
+    out_data = s.data_view();
     return true;
   }
 
@@ -513,6 +480,7 @@ class AsyncEngramPrefetcher {
     s.ensure_capacity(num_tokens);
     s.inline_done = 0u;
     s.has_prehashed = 0u;
+    s.io_error.store(0u, std::memory_order_relaxed);
     s.miss_indices.clear();
 
     const int32_t eff_lb = (lookback_nearest_first && lookback_len > 0) ? lookback_len : 0;
@@ -530,11 +498,7 @@ class AsyncEngramPrefetcher {
 
     if (total_items > 0u) {
       if (io_helpers_.empty() || total_items <= 2u) {
-        EngramHasher::gather_fp8_rows_range(*specs_[slot_idx].host_view, s.buckets.data(), 0u, total_items,
-                                            s.fp8_ptr(), s.scale_ptr(), s.lmask_ptr(),
-                                            bounce, bounce ? kBounceBytes : 0ULL,
-                                            row_cache_.active() ? &row_cache_ : nullptr,
-                                            static_cast<uint32_t>(slot_idx));
+        gather_rows(slot_idx, 0, total_items, bounce, bounce ? kBounceBytes : 0ULL);
       } else {
         {
           std::lock_guard<std::mutex> iolk(io_mu_);
@@ -561,17 +525,7 @@ class AsyncEngramPrefetcher {
     }
 
     EngramHasher::finalize_token_live(s.lmask_ptr(), num_tokens, s.num_cols, s.tlive_ptr());
-    out_data.fp8 = s.fp8_ptr();
-    out_data.fp8_bytes = total_items * static_cast<size_t>(s.head_dim);
-    out_data.scale_bf16 = s.scale_ptr();
-    out_data.scale_bytes = total_items * sizeof(uint16_t);
-    out_data.live_head_mask = s.lmask_ptr();
-    out_data.live_mask_bytes = total_items;
-    out_data.token_live = s.tlive_ptr();
-    out_data.token_live_bytes = static_cast<size_t>(num_tokens);
-    out_data.num_tokens = num_tokens;
-    out_data.num_cols = s.num_cols;
-    out_data.head_dim = s.head_dim;
+    out_data = s.data_view();
     return true;
   }
 
@@ -622,6 +576,7 @@ class AsyncEngramPrefetcher {
   struct LayerSlot {
     int32_t num_cols = 0;
     int32_t head_dim = 0;
+    bool is_bf16 = false;
     int32_t cap_tokens = 0;
     int32_t active_tokens = 0;
     uint8_t inline_done = 0u;
@@ -629,26 +584,51 @@ class AsyncEngramPrefetcher {
 
     std::vector<int32_t> buckets;
     std::vector<size_t> miss_indices;
-    PinnedOrVec fp8;
+    PinnedOrVec weights;
     PinnedOrVec scale;
     PinnedOrVec lmask;
     PinnedOrVec tlive;
     std::atomic<uint64_t> ready_epoch{0};
+    std::atomic<uint8_t> io_error{0};
 
     void ensure_capacity(int32_t T) {
       active_tokens = T;
       if (cap_tokens >= T) return;
       const int32_t ncap = std::max<int32_t>(T, std::max<int32_t>(16, cap_tokens * 2));
       buckets.resize(static_cast<size_t>(ncap) * num_cols);
-      fp8.ensure(static_cast<size_t>(ncap) * num_cols * head_dim);
-      scale.ensure(static_cast<size_t>(ncap) * num_cols * sizeof(uint16_t));
+      weights.ensure(static_cast<size_t>(ncap) * num_cols * row_bytes());
+      if (!is_bf16) scale.ensure(static_cast<size_t>(ncap) * num_cols * sizeof(uint16_t));
       lmask.ensure(static_cast<size_t>(ncap) * num_cols);
       tlive.ensure(static_cast<size_t>(ncap));
       cap_tokens = ncap;
     }
 
-    uint8_t* fp8_ptr() { return fp8.data(); }
-    const uint8_t* fp8_ptr() const { return fp8.data(); }
+    size_t row_bytes() const { return static_cast<size_t>(head_dim) * (is_bf16 ? sizeof(uint16_t) : 1); }
+
+    EngramPrefetchedData data_view() const {
+      EngramPrefetchedData data{};
+      const size_t items = static_cast<size_t>(active_tokens) * num_cols;
+      data.is_bf16 = is_bf16;
+      data.io_error = (io_error.load(std::memory_order_acquire) != 0u);
+      if (is_bf16) {
+        data.bf16 = reinterpret_cast<const uint16_t*>(weights.data());
+        data.bf16_bytes = items * row_bytes();
+      } else {
+        data.fp8 = weights.data();
+        data.fp8_bytes = items * row_bytes();
+        data.scale_bf16 = scale_ptr();
+        data.scale_bytes = items * sizeof(uint16_t);
+      }
+      data.live_head_mask = lmask_ptr();
+      data.live_mask_bytes = items;
+      data.token_live = tlive_ptr();
+      data.token_live_bytes = active_tokens;
+      data.num_tokens = active_tokens;
+      data.num_cols = num_cols;
+      data.head_dim = head_dim;
+      return data;
+    }
+
     uint16_t* scale_ptr() { return reinterpret_cast<uint16_t*>(scale.data()); }
     const uint16_t* scale_ptr() const { return reinterpret_cast<const uint16_t*>(scale.data()); }
     uint8_t* lmask_ptr() { return lmask.data(); }
@@ -657,7 +637,7 @@ class AsyncEngramPrefetcher {
     const uint8_t* tlive_ptr() const { return tlive.data(); }
 
     void free_buffers() {
-      fp8.free_buf();
+      weights.free_buf();
       scale.free_buf();
       lmask.free_buf();
       tlive.free_buf();
@@ -667,22 +647,74 @@ class AsyncEngramPrefetcher {
     }
   };
 
+  /* Same inline fast path for speculative anchor reads and small decode batches. */
+  void lookup_cached_rows(size_t li) {
+    LayerSlot& s = slots_[li];
+    const auto& view = *specs_[li].host_view;
+    const size_t bytes = s.row_bytes();
+    const size_t items = static_cast<size_t>(s.active_tokens) * s.num_cols;
+    for (size_t i = 0; i < items; ++i) {
+      const int32_t b = s.buckets[i];
+      auto* dst = s.weights.data() + i * bytes;
+      if (b < 0 || b >= view.num_rows) {
+        std::memset(dst, 0, bytes);
+        if (!s.is_bf16) s.scale_ptr()[i] = 0;
+        s.lmask_ptr()[i] = 0;
+        continue;
+      }
+      const auto key = EngramRowCache::make_key(static_cast<uint32_t>(li), b);
+      const bool hit = s.is_bf16 ? bf16_cache_.lookup(key, dst)
+                                 : row_cache_.lookup_split(key, dst, bytes, s.scale_ptr() + i, sizeof(uint16_t));
+      if (hit) s.lmask_ptr()[i] = 1;
+      else s.miss_indices.push_back(i);
+    }
+  }
+
+  void gather_rows(size_t li, size_t begin, size_t end, uint8_t* bounce, size_t bounce_cap) {
+    LayerSlot& s = slots_[li];
+    const auto& view = *specs_[li].host_view;
+    if (!s.is_bf16) {
+      EngramHasher::gather_fp8_rows_range(view, s.buckets.data(), begin, end, s.weights.data(), s.scale_ptr(),
+                                          s.lmask_ptr(), bounce, bounce_cap, &row_cache_, static_cast<uint32_t>(li));
+      return;
+    }
+    const size_t bytes = s.row_bytes();
+    const bool use_file = pal::is_valid_file(view.direct_fd) || pal::is_valid_file(view.fd);
+    const auto* mapped = static_cast<const uint8_t*>(view.weight_ptr);
+    for (size_t i = begin; i < end; ++i) {
+      const int32_t b = s.buckets[i];
+      auto* dst = s.weights.data() + i * bytes;
+      bool live = false;
+      if (b >= 0 && b < view.num_rows) {
+        const auto key = EngramRowCache::make_key(static_cast<uint32_t>(li), b);
+        live = bf16_cache_.lookup(key, dst);
+        if (!live) {
+          const uint64_t offset = static_cast<uint64_t>(b) * bytes;
+          live = use_file && pal::pread_direct_unaligned(view.direct_fd, view.fd, dst, bytes,
+                                                         view.emb_file_offset + offset, bounce, bounce_cap);
+          if (!live && mapped) {
+            std::memcpy(dst, mapped + offset, bytes);
+            live = true;
+          }
+          if (live) bf16_cache_.insert(key, dst);
+          else s.io_error.store(1u, std::memory_order_release);
+        }
+      }
+      if (!live) std::memset(dst, 0, bytes);
+      s.lmask_ptr()[i] = live ? 1u : 0u;
+    }
+  }
+
   void run_io_steal_loop(size_t li, size_t total_items, uint8_t* bounce_4k, size_t bounce_cap) {
     LayerSlot& s = slots_[li];
     const EngramShardView& view = *specs_[li].host_view;
-    const int32_t* buckets = s.buckets.data();
-    uint8_t* fp8 = s.fp8_ptr();
-    uint16_t* sc = s.scale_ptr();
-    uint8_t* lm = s.lmask_ptr();
-    EngramRowCache* rc = row_cache_.active() ? &row_cache_ : nullptr;
     if (s.has_prehashed != 0u) {
       const size_t n_miss = s.miss_indices.size();
       while (true) {
         const size_t pos = io_next_item_.fetch_add(1u, std::memory_order_relaxed);
         if (pos >= n_miss) break;
         const size_t idx = s.miss_indices[pos];
-        EngramHasher::gather_fp8_rows_range(view, buckets, idx, idx + 1u, fp8, sc, lm, bounce_4k, bounce_cap,
-                                            rc, static_cast<uint32_t>(li));
+        gather_rows(li, idx, idx + 1u, bounce_4k, bounce_cap);
       }
       return;
     }
@@ -694,8 +726,7 @@ class AsyncEngramPrefetcher {
       const size_t begin = io_next_item_.fetch_add(chunk, std::memory_order_relaxed);
       if (begin >= total_items) break;
       const size_t end = std::min(begin + chunk, total_items);
-      EngramHasher::gather_fp8_rows_range(view, buckets, begin, end, fp8, sc, lm, bounce_4k, bounce_cap,
-                                          rc, static_cast<uint32_t>(li));
+      gather_rows(li, begin, end, bounce_4k, bounce_cap);
     }
   }
 
@@ -804,32 +835,24 @@ class AsyncEngramPrefetcher {
           if (i == 0 && s.has_prehashed == 0u && total_items > num_io_threads_ && total_items <= 256u) {
             const EngramShardView& view = *specs_[0].host_view;
             if (!pal::is_valid_file(view.direct_fd) && pal::is_valid_file(view.fd)) {
-              const size_t hd = static_cast<size_t>(view.embed_dim);
+              const size_t row_bytes = s.row_bytes();
               const int64_t num_rows = view.num_rows;
               const int32_t* bkts = s.buckets.data();
               for (size_t idx = 0; idx < total_items; ++idx) {
                 const int32_t b = bkts[idx];
                 if (b >= 0 && static_cast<int64_t>(b) < num_rows) {
-                  pal::advise_fd_willneed(view.fd, view.emb_file_offset + static_cast<uint64_t>(b) * hd, hd);
+                  pal::advise_fd_willneed(view.fd, view.emb_file_offset + static_cast<uint64_t>(b) * row_bytes, row_bytes);
                 }
               }
             }
           }
           if (io_helpers_.empty() || work_items <= 2u) {
             if (s.has_prehashed != 0u) {
-              EngramRowCache* rc = row_cache_.active() ? &row_cache_ : nullptr;
               for (size_t idx : s.miss_indices) {
-                EngramHasher::gather_fp8_rows_range(*specs_[i].host_view, s.buckets.data(), idx, idx + 1u,
-                                                    s.fp8_ptr(), s.scale_ptr(), s.lmask_ptr(),
-                                                    bounce, bounce ? kBounceBytes : 0ULL, rc,
-                                                    static_cast<uint32_t>(i));
+                gather_rows(i, idx, idx + 1u, bounce, bounce ? kBounceBytes : 0ULL);
               }
             } else {
-              EngramHasher::gather_fp8_rows_range(*specs_[i].host_view, s.buckets.data(), 0, total_items,
-                                                  s.fp8_ptr(), s.scale_ptr(), s.lmask_ptr(),
-                                                  bounce, bounce ? kBounceBytes : 0ULL,
-                                                  row_cache_.active() ? &row_cache_ : nullptr,
-                                                  static_cast<uint32_t>(i));
+              gather_rows(i, 0, total_items, bounce, bounce ? kBounceBytes : 0ULL);
             }
           } else {
             {
@@ -881,6 +904,7 @@ class AsyncEngramPrefetcher {
   std::unordered_map<uint32_t, size_t> layer_to_slot_;
   std::deque<LayerSlot> slots_;
   EngramRowCache row_cache_;
+  EngramRowCache bf16_cache_;
 
   std::mutex mu_;
   std::condition_variable work_cv_;

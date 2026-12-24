@@ -93,6 +93,24 @@ void accum_weighted_f32(float* dr,
 
 void convert_f32_to_bf16_rn(const float* dr, uint16_t* dst, int32_t rows);
 
+void quantize_per_token_fp8_bf16(const uint16_t* x_bf16,
+                                 int32_t m_tokens,
+                                 int32_t k_dim,
+                                 uint16_t* out_q_bf16,
+                                 float* out_scales_f32,
+                                 const uint16_t* fp8_to_bf16_lut);
+
+void compute_int4_g128_rows(const uint32_t* w_packed,
+                            const uint16_t* s_bf16,
+                            const uint16_t* x_bf16,
+                            const float* x_scales_opt,
+                            float* y_fp32,
+                            int32_t m_tokens,
+                            int32_t n_dim,
+                            int32_t k_dim,
+                            int32_t row_begin,
+                            int32_t row_end);
+
 }  // namespace loom_cpu_avx512
 
 #endif /* LOOM_KERNELS_CPU_OPS_AVX512_HPP */

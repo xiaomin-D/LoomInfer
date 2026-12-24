@@ -116,6 +116,16 @@ class GpuExpertCache {
             uint64_t headroom_bytes = 4ULL * 1024 * 1024 * 1024,
             bool is_mxfp4 = false);
 
+  bool init(uint32_t num_layers,
+            uint32_t experts_per_layer,
+            int32_t hidden_dim,
+            int32_t inter_dim,
+            size_t total_packed_experts,
+            uint64_t* vram_tracker,
+            int32_t explicit_slots,
+            uint64_t headroom_bytes,
+            ExpertQuantFormat quant_format);
+
   uint64_t shrink_by_bytes(uint64_t need_bytes, void* stream);
   uint32_t grow_by_bytes(uint64_t avail_bytes, uint32_t max_total_slots = 0);
 
@@ -374,7 +384,8 @@ class GpuExpertCache {
   uint64_t slot_bytes_ = 0;
   uint32_t slots_per_chunk_ = kSlotsPerChunk;
   bool direct_h2d_layout_ = false;
-  bool is_mxfp4_ = false;
+  ExpertQuantFormat quant_format_ = ExpertQuantFormat::kNvfp4;
+  bool needs_swizzle() const { return quant_format_ == ExpertQuantFormat::kNvfp4; }
 
   std::vector<L1Chunk> chunks_;
   uint64_t slab_bytes_ = 0;

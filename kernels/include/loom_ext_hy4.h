@@ -117,6 +117,39 @@ typedef struct LoomNvfp4DecodeMoeDesc {
   double* out_acc_f64;
 } LoomNvfp4DecodeMoeDesc;
 
+/* Descriptor for one packed uint4b8 INT4-g128 routed expert (Hy4.1-Flash). */
+typedef struct LoomInt4DecodeExpertDesc {
+  const void* gate_w;          /* uint32_t [inter_dim, hidden_dim / 8] packed uint4b8 */
+  const void* gate_s;          /* BF16 [inter_dim, hidden_dim / 128] group-128 scales */
+  const void* up_w;            /* uint32_t [inter_dim, hidden_dim / 8] packed uint4b8 */
+  const void* up_s;            /* BF16 [inter_dim, hidden_dim / 128] group-128 scales */
+  const void* down_w;          /* uint32_t [hidden_dim, inter_dim / 8] packed uint4b8 */
+  const void* down_s;          /* BF16 [hidden_dim, inter_dim / 128] group-128 scales */
+  int32_t row_start;
+  int32_t m_e;
+} LoomInt4DecodeExpertDesc;
+
+/* Descriptor for INT4-g128 decode MoE FP64 accumulation (add or overwrite). */
+typedef struct LoomInt4DecodeMoeDesc {
+  const void* x_lat_bf16;
+  const LoomInt4DecodeExpertDesc* h_experts;
+  int32_t num_experts;
+  const int32_t* h_row_to_tok;
+  const float* h_row_weights;
+  int32_t total_rows;
+  int32_t num_tokens;          /* Used by int4_g128_decode_moe_set_f64 */
+  int32_t hidden_dim;
+  int32_t inter_dim;
+  float swiglu_limit;
+  bool emulate_w4a8;           /* Dynamic per-token FP8 E4M3 activation quant matching W4A8 */
+  void* scratch_x_bf16;        /* >= [num_tokens, hidden_dim] BF16 */
+  float* scratch_x_scales_f32; /* >= [num_tokens] FP32 per-token scales */
+  void* scratch_mid_bf16;      /* >= [total_rows, inter_dim] BF16 */
+  float* scratch_mid_scales_f32;/* >= [total_rows] FP32 per-row scales */
+  void* scratch_down_bf16;     /* >= [total_rows, hidden_dim] BF16 */
+  double* out_acc_f64;         /* [num_tokens, hidden_dim] FP64 */
+} LoomInt4DecodeMoeDesc;
+
 typedef struct LoomExtHy4Ops {
   uint32_t struct_size;
   uint32_t abi_version;
@@ -178,7 +211,20 @@ typedef struct LoomExtHy4Ops {
   int32_t (*nvfp4_mlp_small_m)(void* stream, const LoomNvfp4MlpSmallMDesc* desc);
   int32_t (*nvfp4_decode_moe_f64)(void* stream, const LoomNvfp4DecodeMoeDesc* desc);
   int32_t (*nvfp4_decode_moe_set_f64)(void* stream, const LoomNvfp4DecodeMoeDesc* desc);
+  int32_t (*engram_lookup_norm_bf16)(void* stream, const void* gathered_bf16, const uint8_t* live_head_mask, const void* lookup_norm_bf16, int32_t num_tokens, int32_t num_heads, int32_t head_dim, void* out_bf16);
+  int32_t (*dequant_fp8_block128_to_bf16)(void* stream, const void* src_fp8_u8, const void* block_scales_bf16, int32_t n, int32_t k, void* out_bf16);
+  int32_t (*gemm_fp8_block128_bf16)(void* stream, const void* a_bf16, const void* b_fp8_u8, const void* b_block_scales_bf16, const void* bias_bf16_opt, int32_t m, int32_t n, int32_t k, float alpha, float beta, void* d_bf16, void* dequant_scratch_bf16_opt);
+  int32_t (*gemm_fp8_block128_f32out)(void* stream, const void* a_bf16, const void* b_fp8_u8, const void* b_block_scales_bf16, int32_t m, int32_t n, int32_t k, float alpha, float beta, float* d_f32, void* dequant_scratch_bf16_opt);
+  int32_t (*dequant_int4_g128_to_bf16)(void* stream, const void* src_i32_packed, const void* group_scales_bf16, int32_t n, int32_t k, void* out_bf16);
+  int32_t (*int4_g128_gemm_bf16)(void* stream, const void* a_bf16, const void* b_i32_packed, const void* b_group_scales_bf16, int32_t m, int32_t n, int32_t k, bool emulate_w4a8, float alpha, float beta, void* d_bf16, void* dequant_scratch_bf16_opt);
+  int32_t (*int4_g128_gemm_f32out)(void* stream, const void* a_bf16, const void* b_i32_packed, const void* b_group_scales_bf16, int32_t m, int32_t n, int32_t k, bool emulate_w4a8, float alpha, float beta, float* d_f32, void* dequant_scratch_bf16_opt);
+  int32_t (*int4_g128_decode_moe_f64)(void* stream, const LoomInt4DecodeMoeDesc* desc);
+  int32_t (*int4_g128_decode_moe_set_f64)(void* stream, const LoomInt4DecodeMoeDesc* desc);
+  int32_t (*dfly_confidence_sigmoid_bf16)(void* stream, const void* hidden_bf16, const void* lc_low_bf16_opt, const void* proj_w_bf16, const void* proj_b_bf16_opt, int32_t hidden_dim, int32_t lc_rank, float* out_prob_f32);
 } LoomExtHy4Ops;
+
+/* Minimum struct_size for pre-Hy4.1 v2 extension tables (all legacy NVFP4/HiSparse/Muse fields). */
+#define LOOM_EXT_HY4_V2_LEGACY_SIZE offsetof(LoomExtHy4Ops, engram_lookup_norm_bf16)
 
 /* Returns static extension table on CUDA backends, or NULL if unsupported. */
 LOOM_DEVICE_API const LoomExtHy4Ops* loom_dev_get_ext_hy4(void);

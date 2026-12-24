@@ -42,6 +42,7 @@ enum class ExpertQuantFormat : uint8_t {
   kMxfp4 = 1,    /* OCP MXFP4 (DeepSeek-V4.1): I8/U8 E2M1 + F8_E8M0 block-32 (power-of-2 scale) */
   kFp8Block = 2, /* HF Fine-Grained FP8 (Qwen4-FP8 / DeepSeek-FP8): F8_E4M3 + F32 [ceil(N/bm), ceil(K/bk)] scale_inv */
   kFp8G32 = 3,   /* Loom Group-32 FP8: F8_E4M3 + FP16 (scale * 256.0) [N, K/32] */
+  kInt4G128 = 4, /* Compressed-Tensors pack-quantized uint4b8 I32 [N, K/8] + BF16 [N, K/128] group-128 scales */
 };
 
 struct TensorMeta {
@@ -76,12 +77,12 @@ struct EngramShardView {
   uint64_t scale_file_offset = 0;        /* Exact file byte offset of embedding.weight_scale_inv */
 };
 
-/* Contiguous slice inside the 2MB-HugePage pinned host expert slab for one NVFP4/MXFP4 projection. */
+/* Contiguous slice inside the 2MB-HugePage pinned host expert slab for one expert projection. */
 struct PackedProjView {
   uint64_t weight_offset = 0; /* Byte offset from expert_slab_base(), 256B aligned */
-  uint64_t weight_bytes = 0;  /* Packed 2x FP4 E2M1 [N, K/2] or FP8 E4M3 [N, K] */
+  uint64_t weight_bytes = 0;  /* Packed 2x FP4/INT4 [N, K/2] or FP8 E4M3 [N, K] */
   uint64_t scale_offset = 0;  /* Byte offset from expert_slab_base(), 256B aligned */
-  uint64_t scale_bytes = 0;   /* E4M3 [N, K/16] (NVFP4), UE8M0 [N, K/32] (MXFP4), or F32 [ceil(N/bm), ceil(K/bk)] (FP8) */
+  uint64_t scale_bytes = 0;   /* E4M3 (NVFP4), UE8M0 (MXFP4), BF16 (INT4), or F32 (FP8 block) */
   float weight_scale_2 = 1.0f;
   float input_scale = 1.0f;
   int32_t out_features = 0;
@@ -104,7 +105,7 @@ struct PackedExpertSlot {
   PackedProjView down_proj{};
 };
 
-/* L3 NVMe backing descriptor for one NVFP4/MXFP4 projection inside an open safetensors shard. */
+/* L3 NVMe backing descriptor for one expert projection inside an open safetensors shard. */
 struct ExpertProjL3 {
   uint32_t w_shard_id = 0;
   uint64_t w_file_offset = 0;
@@ -141,7 +142,7 @@ struct LoaderOptions {
   bool skip_vision = true;            /* V1 Pure-Text mode: skip vision_tower.* / vit.* / visual.* / vision.* / aligner.* */
   bool skip_mtp = false;              /* Optional: skip mtp.* tensors (useful for --max-layers partial-shard bringup) */
   bool skip_engram = false;           /* Optional: skip engram embedding shards (bringup only) */
-  bool pack_nvfp4_experts = true;     /* Load-Time 2MB HugePage packing for routed NVFP4/MXFP4 experts */
+  bool pack_nvfp4_experts = true;     /* Load-Time 2MB HugePage packing for routed experts */
   bool pin_for_cuda = true;           /* Call loom_cuda_host_register() in 2 GiB chunks on the slab */
   bool allow_partial_pinning = false; /* If true, pin up to pinned_budget_bytes/WDDM cap instead of OOM */
   bool release_expert_only_shards = true; /* Munmap shards that only hold packed routed experts */
@@ -213,7 +214,7 @@ class SafetensorsLoader {
   const std::vector<EngramShardView>& engram_shards() const { return engram_shards_; }
   const EngramShardView* find_engram_layer(uint32_t layer_id) const;
 
-  /* Contiguous 2MB-HugePage pinned host slab for packed NVFP4 routed experts. */
+  /* Contiguous 2MB-HugePage pinned host slab for packed routed experts. */
   const uint8_t* expert_slab_base() const { return static_cast<const uint8_t*>(expert_slab_); }
   uint64_t expert_slab_bytes() const { return expert_slab_bytes_; }
   uint64_t expert_slab_pinned_bytes() const { return expert_slab_pinned_bytes_; }
@@ -230,6 +231,10 @@ class SafetensorsLoader {
   uint64_t l3_expert_slot_bytes() const { return stats_.l3_expert_slot_bytes; }
   const std::vector<ExpertL3Source>& expert_l3_sources() const { return expert_l3_sources_; }
   const ExpertL3Source* find_expert_l3_source(uint32_t layer_id, uint32_t expert_id) const;
+  /* Non-native INT4 scales only. BF16 takes the ordinary byte-copy path in both tiers. */
+  bool read_int4_scales_as_bf16(uint32_t shard_id, uint64_t offset, uint64_t raw_bytes,
+                                SafetensorDType dtype, uint8_t* dst,
+                                uint8_t* bounce = nullptr, size_t bounce_cap = 0) const;
   loom::pal::FileHandle shard_fd(uint32_t shard_id) const {
     return (shard_id < shards_.size()) ? shards_[shard_id].mmap.fd : loom::pal::kInvalidFileHandle;
   }

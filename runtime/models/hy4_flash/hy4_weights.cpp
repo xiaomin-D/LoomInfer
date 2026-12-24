@@ -72,6 +72,15 @@ void for_each_layer_devbuf(Hy4LayerGpu& lg, Fn&& fn) {
   fn(lg.dense_up.scale_swizzled);
   fn(lg.dense_down.weight);
   fn(lg.dense_down.scale_swizzled);
+  fn(lg.dense_gate_lin.bf16);
+  fn(lg.dense_gate_lin.fp8);
+  fn(lg.dense_gate_lin.fp8_scales);
+  fn(lg.dense_up_lin.bf16);
+  fn(lg.dense_up_lin.fp8);
+  fn(lg.dense_up_lin.fp8_scales);
+  fn(lg.dense_down_lin.bf16);
+  fn(lg.dense_down_lin.fp8);
+  fn(lg.dense_down_lin.fp8_scales);
   fn(lg.post_fc2_norm);
 
   fn(lg.router_weight);
@@ -88,6 +97,15 @@ void for_each_layer_devbuf(Hy4LayerGpu& lg, Fn&& fn) {
   fn(lg.shared_up.scale_swizzled);
   fn(lg.shared_down.weight);
   fn(lg.shared_down.scale_swizzled);
+  fn(lg.shared_gate_lin.bf16);
+  fn(lg.shared_gate_lin.fp8);
+  fn(lg.shared_gate_lin.fp8_scales);
+  fn(lg.shared_up_lin.bf16);
+  fn(lg.shared_up_lin.fp8);
+  fn(lg.shared_up_lin.fp8_scales);
+  fn(lg.shared_down_lin.bf16);
+  fn(lg.shared_down_lin.fp8);
+  fn(lg.shared_down_lin.fp8_scales);
   fn(lg.combine_output_norm);
 }
 
@@ -156,7 +174,18 @@ LoomStatus Hy4FlashModel::upload_stacked_bf16(const std::vector<std::string>& na
   return LOOM_OK;
 }
 
+LoomStatus Hy4FlashModel::upload_mlp_proj(const std::string& prefix,
+                                          Nvfp4GpuWeight& nvfp4_dst,
+                                          DenseLinearWeight& lin_dst,
+                                          DevBuf& tmp_stage) {
+  if (loader_.find_tensor(prefix + ".weight_scale_2") != nullptr) {
+    return upload_nvfp4_proj(prefix, nvfp4_dst);
+  }
+  return upload_dense_linear(prefix + ".weight", lin_dst, tmp_stage);
+}
+
 LoomStatus Hy4FlashModel::upload_dense_linear(const std::string& name, DenseLinearWeight& dst, DevBuf& tmp_stage) {
+  dst.fp8_block128 = false;
   const auto* meta = loader_.find_tensor(name);
   const void* ptr = loader_.tensor_mmap_ptr(name);
   if (!meta || !ptr) {
@@ -166,6 +195,45 @@ LoomStatus Hy4FlashModel::upload_dense_linear(const std::string& name, DenseLine
   if (meta->shape.size() == 2) {
     dst.out_n = static_cast<int32_t>(meta->shape[0]);
     dst.in_k = static_cast<int32_t>(meta->shape[1]);
+  }
+  /* Native block-128x128 FP8 E4M3 weights (Hy4.1-Flash compressed-tensors: F8_E4M3 + BF16 .weight_scale). */
+  if (meta->dtype == blocks::SafetensorDType::kF8_E4M3 && meta->shape.size() == 2) {
+    const std::string pfx = (name.size() > 7 && name.compare(name.size() - 7, 7, ".weight") == 0)
+                                ? name.substr(0, name.size() - 7)
+                                : name;
+    const auto* smeta = loader_.find_tensor(pfx + ".weight_scale");
+    const void* sptr = loader_.tensor_mmap_ptr(pfx + ".weight_scale");
+    if (!smeta || !sptr) {
+      smeta = loader_.find_tensor(pfx + ".weight_scale_inv");
+      sptr = loader_.tensor_mmap_ptr(pfx + ".weight_scale_inv");
+    }
+    const int64_t sn = (static_cast<int64_t>(dst.out_n) + 127) / 128;
+    const int64_t sk = (static_cast<int64_t>(dst.in_k) + 127) / 128;
+    if (!smeta || !sptr || smeta->shape.size() != 2 || smeta->shape[0] != sn || smeta->shape[1] != sk) {
+      std::fprintf(stderr, "[Loom][Hy4Flash] Missing or invalid block-128 scale for FP8 tensor: %s\n", name.c_str());
+      return LOOM_ERR_IO;
+    }
+    if (!dst.fp8.upload(ptr, static_cast<size_t>(meta->nbytes), &vram_used_bytes_)) {
+      return LOOM_ERR_OOM_VRAM;
+    }
+    if (smeta->dtype == blocks::SafetensorDType::kBF16) {
+      if (!dst.fp8_scales.upload(sptr, static_cast<size_t>(smeta->nbytes), &vram_used_bytes_)) {
+        return LOOM_ERR_OOM_VRAM;
+      }
+    } else if (smeta->dtype == blocks::SafetensorDType::kF32) {
+      const size_t n_sc = static_cast<size_t>(sn) * static_cast<size_t>(sk);
+      std::vector<uint16_t> bf16_sc(n_sc);
+      const auto* fsrc = static_cast<const float*>(sptr);
+      for (size_t i = 0; i < n_sc; ++i) bf16_sc[i] = f32_to_bf16_rn_host(fsrc[i]);
+      if (!dst.fp8_scales.upload(bf16_sc.data(), n_sc * sizeof(uint16_t), &vram_used_bytes_)) {
+        return LOOM_ERR_OOM_VRAM;
+      }
+    } else {
+      std::fprintf(stderr, "[Loom][Hy4Flash] Unsupported FP8 block-128 scale dtype for %s\n", name.c_str());
+      return LOOM_ERR_UNSUPPORTED_MODEL;
+    }
+    dst.fp8_block128 = true;
+    return LOOM_OK;
   }
   if (use_fp8_backbone_ && meta->dtype == blocks::SafetensorDType::kBF16 &&
       meta->shape.size() == 2 && dst.out_n >= 128 && dst.in_k >= 128 && (dst.in_k & 15) == 0) {
@@ -434,8 +502,9 @@ LoomStatus Hy4FlashModel::upload_backbone_weights(bool reserve_for_dfly) {
   for (uint32_t l = 0; l < active_num_layers_; ++l) {
     est_layers_bytes += cfg_.is_swa_layer[l] ? (152ULL * 1024 * 1024) : (96ULL * 1024 * 1024);
   }
+  const uint64_t dfly_mib = cfg_.dfly_has_own_lm_head ? 1150ULL : 860ULL;
   const uint64_t reserved_for_dfly_kv_scratch =
-      (reserve_for_dfly ? (860ULL * 1024 * 1024) : 0ULL) + (512ULL * 1024 * 1024);
+      ((reserve_for_dfly ? dfly_mib : 0ULL) + 512ULL) * 1024 * 1024;
   uint64_t l1_layer_budget = 0, l2_layer_budget = 0;
   bool prefer_spill_dsa = false;
   shuttle_.plan_dense_layer_budgets(active_num_layers_, vram_used_bytes_, est_layers_bytes,
@@ -471,6 +540,14 @@ LoomStatus Hy4FlashModel::upload_backbone_weights(bool reserve_for_dfly) {
       const auto* hcfg = engram_hasher_.find_by_0based_layer(l);
       const auto* eview = loader_.find_engram_layer(l);
       if (hcfg && eview) {
+        const int32_t expected_hd =
+            (cfg_.engram_n_head_per_ngram > 0) ? (cfg_.engram_n_embed_per_ngram / cfg_.engram_n_head_per_ngram) : 0;
+        if (expected_hd <= 0 || eview->embed_dim != expected_hd) {
+          std::fprintf(stderr,
+                       "[Loom][Hy4Flash] Layer %u Engram head dim mismatch: checkpoint=%lld config=%d\n",
+                       l, static_cast<long long>(eview->embed_dim), expected_hd);
+          return LOOM_ERR_IO;
+        }
         lg.engram.present = true;
         lg.engram.host_view = eview;
         lg.engram.hash_cfg = hcfg;
@@ -513,18 +590,36 @@ LoomStatus Hy4FlashModel::upload_backbone_weights(bool reserve_for_dfly) {
       return st;
 
     /* Self-Attention */
+    auto check_linear_dims = [&](const DenseLinearWeight& w, int32_t exp_n, int32_t exp_k, const char* label) -> LoomStatus {
+      if (w.out_n != exp_n || w.in_k != exp_k) {
+        std::fprintf(stderr,
+                     "[Loom][Hy4Flash] Layer %u %s shape mismatch: got [%d, %d], expected [%d, %d]\n",
+                     l, label, w.out_n, w.in_k, exp_n, exp_k);
+        return LOOM_ERR_IO;
+      }
+      return LOOM_OK;
+    };
+    const int32_t QK = lg.qk_nope_dim + lg.qk_rope_dim;
     const std::string ap = pfx + ".self_attn";
     if ((st = upload_dense_linear(ap + ".q_a_proj.weight", lg.q_a_proj, tmp_fp8_stage)) != LOOM_OK) return st;
+    if ((st = check_linear_dims(lg.q_a_proj, cfg_.q_lora_rank, cfg_.hidden_size, "q_a_proj")) != LOOM_OK) return st;
     if ((st = upload_tensor(ap + ".q_a_layernorm.weight", lg.q_a_layernorm)) != LOOM_OK) return st;
     if ((st = upload_dense_linear(ap + ".q_b_proj.weight", lg.q_b_proj, tmp_fp8_stage)) != LOOM_OK) return st;
+    if ((st = check_linear_dims(lg.q_b_proj, lg.num_heads * QK, cfg_.q_lora_rank, "q_b_proj")) != LOOM_OK) return st;
     if ((st = upload_dense_linear(ap + ".kv_a_proj_with_mqa.weight", lg.kv_a_proj, tmp_fp8_stage)) != LOOM_OK)
+      return st;
+    if ((st = check_linear_dims(lg.kv_a_proj, cfg_.kv_lora_rank + lg.qk_rope_dim, cfg_.hidden_size, "kv_a_proj")) != LOOM_OK)
       return st;
     if ((st = upload_tensor(ap + ".kv_a_layernorm.weight", lg.kv_a_layernorm)) != LOOM_OK) return st;
     if ((st = upload_kv_b_proj(ap + ".kv_b_proj.weight", lg.num_heads, lg.qk_nope_dim, lg.v_head_dim,
                                cfg_.kv_lora_rank, lg.kv_b_proj, tmp_fp8_stage)) != LOOM_OK) return st;
     if ((st = upload_tensor(ap + ".learnable_sink_param", lg.learnable_sink)) != LOOM_OK) return st;
     if ((st = upload_dense_linear(ap + ".linear_gate.weight", lg.linear_gate, tmp_fp8_stage)) != LOOM_OK) return st;
+    if ((st = check_linear_dims(lg.linear_gate, lg.num_heads * lg.v_head_dim, cfg_.hidden_size, "linear_gate")) != LOOM_OK)
+      return st;
     if ((st = upload_dense_linear(ap + ".o_proj.weight", lg.o_proj, tmp_fp8_stage)) != LOOM_OK) return st;
+    if ((st = check_linear_dims(lg.o_proj, cfg_.hidden_size, lg.num_heads * lg.v_head_dim, "o_proj")) != LOOM_OK)
+      return st;
     const bool has_post_norm = cfg_.sandwich_norm && (lg.is_swa || !cfg_.dsa_skip_attn_post_norm);
     if (has_post_norm) {
       if ((st = upload_tensor(ap + ".post_proj_norm.weight", lg.post_proj_norm)) != LOOM_OK) return st;
@@ -551,12 +646,25 @@ LoomStatus Hy4FlashModel::upload_backbone_weights(bool reserve_for_dfly) {
       }
     }
 
-    /* MLP: Dense NVFP4 (Layer 0) vs LatentMoE (Layers 1..41) */
+    /* MLP: Dense (Layer 0) vs LatentMoE (Layers 1..41); auto-selects NVFP4 (Hy4.0) vs BF16/FP8 (Hy4.1) */
+    auto check_mlp_lin_dims = [&](const Nvfp4GpuWeight& nv, const DenseLinearWeight& lin,
+                                  int32_t exp_n, int32_t exp_k, const char* label) -> LoomStatus {
+      if (nv.weight.ptr != nullptr) return LOOM_OK;
+      return check_linear_dims(lin, exp_n, exp_k, label);
+    };
     const std::string mp = pfx + ".mlp";
     if (lg.is_dense_mlp) {
-      if ((st = upload_nvfp4_proj(mp + ".gate_proj", lg.dense_gate)) != LOOM_OK) return st;
-      if ((st = upload_nvfp4_proj(mp + ".up_proj", lg.dense_up)) != LOOM_OK) return st;
-      if ((st = upload_nvfp4_proj(mp + ".down_proj", lg.dense_down)) != LOOM_OK) return st;
+      if ((st = upload_mlp_proj(mp + ".gate_proj", lg.dense_gate, lg.dense_gate_lin, tmp_fp8_stage)) != LOOM_OK)
+        return st;
+      if ((st = check_mlp_lin_dims(lg.dense_gate, lg.dense_gate_lin, cfg_.intermediate_size, cfg_.hidden_size, "dense.gate_proj")) != LOOM_OK)
+        return st;
+      if ((st = upload_mlp_proj(mp + ".up_proj", lg.dense_up, lg.dense_up_lin, tmp_fp8_stage)) != LOOM_OK) return st;
+      if ((st = check_mlp_lin_dims(lg.dense_up, lg.dense_up_lin, cfg_.intermediate_size, cfg_.hidden_size, "dense.up_proj")) != LOOM_OK)
+        return st;
+      if ((st = upload_mlp_proj(mp + ".down_proj", lg.dense_down, lg.dense_down_lin, tmp_fp8_stage)) != LOOM_OK)
+        return st;
+      if ((st = check_mlp_lin_dims(lg.dense_down, lg.dense_down_lin, cfg_.hidden_size, cfg_.intermediate_size, "dense.down_proj")) != LOOM_OK)
+        return st;
       if (cfg_.sandwich_norm) {
         if ((st = upload_tensor(mp + ".post_fc2_norm.weight", lg.post_fc2_norm)) != LOOM_OK) return st;
       }
@@ -566,12 +674,32 @@ LoomStatus Hy4FlashModel::upload_backbone_weights(bool reserve_for_dfly) {
       if ((st = upload_dense_linear(mp + ".routed_expert_down_proj.weight", lg.routed_down_proj, tmp_fp8_stage)) !=
           LOOM_OK)
         return st;
+      if ((st = check_linear_dims(lg.routed_down_proj, cfg_.routed_expert_hidden_size, cfg_.hidden_size, "routed_down_proj")) != LOOM_OK)
+        return st;
       if ((st = upload_dense_linear(mp + ".routed_expert_up_proj.weight", lg.routed_up_proj, tmp_fp8_stage)) !=
           LOOM_OK)
         return st;
-      if ((st = upload_nvfp4_proj(mp + ".shared_experts.gate_proj", lg.shared_gate)) != LOOM_OK) return st;
-      if ((st = upload_nvfp4_proj(mp + ".shared_experts.up_proj", lg.shared_up)) != LOOM_OK) return st;
-      if ((st = upload_nvfp4_proj(mp + ".shared_experts.down_proj", lg.shared_down)) != LOOM_OK) return st;
+      if ((st = check_linear_dims(lg.routed_up_proj, cfg_.hidden_size, cfg_.routed_expert_hidden_size, "routed_up_proj")) != LOOM_OK)
+        return st;
+      if ((st = upload_mlp_proj(mp + ".shared_experts.gate_proj", lg.shared_gate, lg.shared_gate_lin,
+                                tmp_fp8_stage)) != LOOM_OK)
+        return st;
+      if ((st = upload_mlp_proj(mp + ".shared_experts.up_proj", lg.shared_up, lg.shared_up_lin, tmp_fp8_stage)) !=
+          LOOM_OK)
+        return st;
+      if ((st = upload_mlp_proj(mp + ".shared_experts.down_proj", lg.shared_down, lg.shared_down_lin,
+                                tmp_fp8_stage)) != LOOM_OK)
+        return st;
+      if (lg.shared_gate.weight.ptr == nullptr) {
+        const int32_t sh_i = lg.shared_gate_lin.out_n;
+        const int32_t max_i = std::max(cfg_.intermediate_size, cfg_.moe_intermediate_size);
+        if (sh_i <= 0 || sh_i > max_i ||
+            check_linear_dims(lg.shared_gate_lin, sh_i, cfg_.hidden_size, "shared.gate_proj") != LOOM_OK ||
+            check_linear_dims(lg.shared_up_lin, sh_i, cfg_.hidden_size, "shared.up_proj") != LOOM_OK ||
+            check_linear_dims(lg.shared_down_lin, cfg_.hidden_size, sh_i, "shared.down_proj") != LOOM_OK) {
+          return LOOM_ERR_IO;
+        }
+      }
       if (cfg_.sandwich_norm) {
         if ((st = upload_tensor(mp + ".combine_output_norm.weight", lg.combine_output_norm)) != LOOM_OK) return st;
       }

@@ -176,6 +176,45 @@ LOOM_CPU_API int32_t loom_cpu_begin_mxfp4_routed_moe_experts(
 
 LOOM_CPU_API int32_t loom_cpu_wait_mxfp4_routed_moe_experts(LoomCpuPoolHandle pool);
 
+/*
+ * Native packed uint4b8 INT4 group-128 (Hy4.1-Flash W4A8) routed expert task.
+ * Weights are stored as I32 [N, K/8] (8 nibbles per uint32_t, q = nibble - 8 in [-8, +7])
+ * with native BF16 [N, K/128] group-128 scales.
+ */
+typedef struct LoomCpuInt4RoutedExpertTask {
+  const uint32_t* gate_w;      /* [inter_dim, hidden_dim / 8] packed uint4b8 */
+  const uint16_t* gate_s;      /* [inter_dim, hidden_dim / 128] BF16 scales */
+  const uint32_t* up_w;        /* [inter_dim, hidden_dim / 8] packed uint4b8 */
+  const uint16_t* up_s;        /* [inter_dim, hidden_dim / 128] BF16 scales */
+  const uint32_t* down_w;      /* [hidden_dim, inter_dim / 8] packed uint4b8 */
+  const uint16_t* down_s;      /* [hidden_dim, inter_dim / 128] BF16 scales */
+
+  const uint16_t* x_bf16;      /* Input [m_tokens, hidden_dim] in BF16 */
+  const float* routing_weights;/* Optional [m_tokens] routing weights (NULL => 1.0f) */
+  float* out_fp32;             /* Output [m_tokens, hidden_dim] in FP32 */
+  int32_t m_tokens;
+  int32_t hidden_dim;          /* Multiple of 128 (1536 for Hy4.1-Flash LatentMoE) */
+  int32_t inter_dim;           /* Multiple of 128 (1536 for Hy4.1-Flash LatentMoE) */
+  float swiglu_limit;          /* 10.0f for Hy4.1-Flash routed experts; <= 0 disables clamp */
+  bool accumulate_out;         /* If true, add weighted output into out_fp32; else overwrite */
+  bool emulate_w4a8;           /* If true, dynamic per-token FP8 E4M3 activation quantization */
+} LoomCpuInt4RoutedExpertTask;
+
+/* Execute batch of INT4-g128 routed experts synchronously on Dual-CCD SpinPool. */
+LOOM_CPU_API int32_t loom_cpu_run_int4_routed_moe_experts(
+    LoomCpuPoolHandle pool,
+    const LoomCpuInt4RoutedExpertTask* tasks,
+    uint32_t num_tasks);
+
+/* Async non-blocking INT4-g128 routed experts with optional deterministic FP64 reduction. */
+LOOM_CPU_API int32_t loom_cpu_begin_int4_routed_moe_experts(
+    LoomCpuPoolHandle pool,
+    const LoomCpuInt4RoutedExpertTask* tasks,
+    uint32_t num_tasks,
+    const LoomCpuRoutedReduceDesc* reduce_opt);
+
+LOOM_CPU_API int32_t loom_cpu_wait_int4_routed_moe_experts(LoomCpuPoolHandle pool);
+
 #ifdef __cplusplus
 }
 #endif

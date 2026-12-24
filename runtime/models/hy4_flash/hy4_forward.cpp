@@ -413,7 +413,7 @@ LoomStatus Hy4FlashModel::decode_verify(const LoomDecodeBatchDesc& batch,
     }
     const bool use_tree_drafter =
         fast_gpu_greedy && tree_spec_enabled_ && adaptive_k_enabled_ && conf_adaptive_k_enabled_ &&
-        use_lowbit_kv_ && K_draft >= 2 && K_draft <= 5 &&
+        !dfly_drafter_.uses_logit_correction() && use_lowbit_kv_ && K_draft >= 2 && K_draft <= 5 &&
         (static_cast<int64_t>(base_kv_len) + 8 <= static_cast<int64_t>(caps_.max_context_len));
 
     /* 2. Pre-touch Token 0's Layer-1 Engram NVMe pages asynchronously (~2.9 ms early!) before DFly2 drafts. */
@@ -842,7 +842,8 @@ LoomStatus Hy4FlashModel::forward_seq_multi(SeqState& seq,
     const bool use_aux_dag =
         use_piecewise_graphs && layer_is_l1 && !lg.is_dense_mlp &&
         (T >= 1 && T <= 8) && use_fp8_backbone_ && use_kv_b_fp8_ &&
-        lg.q_b_proj.is_fp8() && lg.kv_b_proj.is_fp8() && lg.routed_down_proj.is_fp8() &&
+        (lg.q_b_proj.is_fp8() || lg.q_b_proj.is_fp8_block128()) && lg.kv_b_proj.is_fp8() &&
+        lg.routed_down_proj.is_fp8() &&
         aux_stream_ != nullptr && ev_graph_fork_[0] != nullptr && ev_graph_join_[0] != nullptr &&
         ev_graph_fork_[1] != nullptr && ev_graph_join_[1] != nullptr;
     const uint32_t router_graph_flags =
@@ -911,10 +912,11 @@ LoomStatus Hy4FlashModel::forward_seq_multi(SeqState& seq,
         return LOOM_ERR_CUDA;
       }
       if (include_shared) {
-        /* Capture Shared NVFP4 Expert right AFTER mapped router signal -> overlaps 100% with host plan + CPU wakeup! */
-        if (run_nvfp4_mlp_gpu(compute_stream_, s.d_normed.ptr, T,
-                              lg.shared_gate, lg.shared_up, lg.shared_down,
-                              0.0f, s.d_shared_out.ptr) != LOOM_OK) {
+        /* Capture Shared Expert right AFTER mapped router signal -> overlaps 100% with host plan + CPU wakeup! */
+        if (run_mlp_gpu(compute_stream_, s.d_normed.ptr, T,
+                        lg.shared_gate, lg.shared_up, lg.shared_down,
+                        lg.shared_gate_lin, lg.shared_up_lin, lg.shared_down_lin,
+                        0.0f, s.d_shared_out.ptr) != LOOM_OK) {
           return LOOM_ERR_CUDA;
         }
       }

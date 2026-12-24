@@ -68,7 +68,7 @@ Hy4FlashModel::~Hy4FlashModel() {
 LoomStatus Hy4FlashModel::load(const LoomEngineConfig& cfg) {
   hy4_ops_ = loom_dev_get_ext_hy4();
   if (!hy4_ops_ || hy4_ops_->abi_version != LOOM_KERNEL_ABI_VERSION ||
-      hy4_ops_->struct_size < sizeof(LoomExtHy4Ops)) {
+      hy4_ops_->struct_size < LOOM_EXT_HY4_V2_LEGACY_SIZE) {
     std::fprintf(stderr,
                  "[Loom][Hy4] Model requires compatible CUDA SM120 kernel extension ABI v%u (unavailable on active backend)\n",
                  LOOM_KERNEL_ABI_VERSION);
@@ -258,6 +258,7 @@ LoomStatus Hy4FlashModel::load(const LoomEngineConfig& cfg) {
                  static_cast<int>(st), loader_.last_error().c_str());
     return st;
   }
+  is_int4_moe_ = (loader_.stats().expert_quant_format == blocks::ExpertQuantFormat::kInt4G128);
 
   const uint64_t t_gpu0 = pal::monotonic_ns();
   st = init_engram_hasher();
@@ -290,6 +291,17 @@ LoomStatus Hy4FlashModel::load(const LoomEngineConfig& cfg) {
       blocks::DFly2Config dcfg{};
       dcfg.num_layers = cfg_.dfly_num_hidden_layers;
       dcfg.num_speculative_tokens = cfg_.dfly_num_speculative_tokens;
+      dcfg.enable_logit_correction = cfg_.dfly_enable_logit_correction;
+      dcfg.logit_correction_rank = cfg_.dfly_logit_correction_rank;
+      dcfg.logit_correction_intermediate_size = cfg_.dfly_logit_correction_intermediate_size;
+      dcfg.logit_correction_num_slots = cfg_.dfly_logit_correction_num_slots;
+      dcfg.block_size = cfg_.dfly_block_size;
+      dcfg.sample_from_anchor = cfg_.dfly_sample_from_anchor;
+      dcfg.has_own_lm_head = cfg_.dfly_has_own_lm_head;
+      dcfg.use_mtp_fuse012 = cfg_.dfly_use_mtp_fuse012;
+      dcfg.enable_confidence_head = cfg_.dfly_enable_confidence_head;
+      dcfg.confidence_head_with_lc = cfg_.dfly_confidence_head_with_lc;
+      dcfg.dfly_intermediate_size = cfg_.dfly_intermediate_size;
       dcfg.hidden_size = cfg_.hidden_size;
       dcfg.vocab_size = cfg_.vocab_size;
       dcfg.q_lora_rank = cfg_.q_lora_rank;
@@ -315,8 +327,8 @@ LoomStatus Hy4FlashModel::load(const LoomEngineConfig& cfg) {
             dfly_target_layer_slot_[tl] = static_cast<int32_t>(di);
           }
         }
-        /* M15: Give DFly2 its own ~199 MiB SM120 NVFP4 lm_head (3.3x faster drafting, 0 impact on Target BF16!). */
-        if (lm_head_bf16_.ptr &&
+        /* Only the shared-head drafter needs a separate NVFP4 copy of the target head. */
+        if (!dfly_drafter_.has_own_lm_head() && lm_head_bf16_.ptr &&
             (vm_hw.l1_budget_bytes == 0 || vm_hw.l1_budget_bytes >= 12ULL * 1024 * 1024 * 1024)) {
           dfly_drafter_.init_nvfp4_lm_head_from_bf16(lm_head_bf16_.ptr);
         }
@@ -365,15 +377,21 @@ LoomStatus Hy4FlashModel::load(const LoomEngineConfig& cfg) {
     }
     l3_lookahead_k_ = shuttle_.hw().auto_l3_to_l2_k;
 
-    /* Compute exact 256B-aligned swizzled GPU per-slot VRAM size matching GpuExpertCache::init()
+    /* Compute exact 256B-aligned GPU per-slot VRAM size matching GpuExpertCache::init()
      * so Loom Shuttle sizes elastic L1 MoE chunks accurately without overshooting WSL2 headroom! */
     auto align256 = [](uint64_t v) { return (v + 255ULL) & ~255ULL; };
     const uint64_t gu_w_b = static_cast<uint64_t>(cfg_.moe_intermediate_size) *
                             static_cast<uint64_t>(cfg_.routed_expert_hidden_size / 2);
-    const uint64_t gu_sf_b = loom_cuda_nvfp4_sf_bytes(cfg_.moe_intermediate_size, cfg_.routed_expert_hidden_size);
+    const uint64_t gu_sf_b = is_int4_moe_
+                                 ? (static_cast<uint64_t>(cfg_.moe_intermediate_size) *
+                                    static_cast<uint64_t>(cfg_.routed_expert_hidden_size / 128) * sizeof(uint16_t))
+                                 : loom_cuda_nvfp4_sf_bytes(cfg_.moe_intermediate_size, cfg_.routed_expert_hidden_size);
     const uint64_t dn_w_b = static_cast<uint64_t>(cfg_.routed_expert_hidden_size) *
                             static_cast<uint64_t>(cfg_.moe_intermediate_size / 2);
-    const uint64_t dn_sf_b = loom_cuda_nvfp4_sf_bytes(cfg_.routed_expert_hidden_size, cfg_.moe_intermediate_size);
+    const uint64_t dn_sf_b = is_int4_moe_
+                                 ? (static_cast<uint64_t>(cfg_.routed_expert_hidden_size) *
+                                    static_cast<uint64_t>(cfg_.moe_intermediate_size / 128) * sizeof(uint16_t))
+                                 : loom_cuda_nvfp4_sf_bytes(cfg_.routed_expert_hidden_size, cfg_.moe_intermediate_size);
     const uint64_t exact_gpu_slot_bytes =
         align256(align256(align256(align256(align256(align256(gu_w_b) + gu_sf_b) + gu_w_b) + gu_sf_b) + dn_w_b) +
                  dn_sf_b);
@@ -385,12 +403,26 @@ LoomStatus Hy4FlashModel::load(const LoomEngineConfig& cfg) {
                    : ((!loader_.packed_experts().empty() && loader_.packed_experts()[0].total_bytes > 0)
                           ? loader_.packed_experts()[0].total_bytes
                           : 3974144ULL));
+    if (is_int4_moe_ && hy4_ops_->struct_size < sizeof(LoomExtHy4Ops)) {
+      std::fprintf(stderr, "[Loom][Hy4Flash] INT4-g128 MoE requires Hy4.1 extension callbacks in libloom_device_ops\n");
+      return LOOM_ERR_UNSUPPORTED_MODEL;
+    }
+    for (const auto& ex : loader_.packed_experts()) {
+      if (ex.gate_proj.in_features != cfg_.routed_expert_hidden_size ||
+          ex.gate_proj.out_features != cfg_.moe_intermediate_size) {
+        std::fprintf(stderr,
+                     "[Loom][Hy4Flash] Routed expert L%u E%u shape mismatch: got [%d, %d], expected [%d, %d]\n",
+                     ex.layer_id, ex.expert_id, ex.gate_proj.out_features, ex.gate_proj.in_features,
+                     cfg_.moe_intermediate_size, cfg_.routed_expert_hidden_size);
+        return LOOM_ERR_IO;
+      }
+    }
     const int32_t vm_slots =
         shuttle_.compute_initial_expert_l1_slots(vram_used_bytes_, est_slot_bytes, total_moe_experts);
     if (!expert_cache_.init(active_num_layers_, static_cast<uint32_t>(cfg_.n_routed_experts),
                             cfg_.routed_expert_hidden_size, cfg_.moe_intermediate_size,
                             total_moe_experts, &vram_used_bytes_, vm_slots,
-                            shuttle_.hw().l1_safety_reserve)) {
+                            shuttle_.hw().l1_safety_reserve, ls.expert_quant_format)) {
       std::fprintf(stderr, "[Loom][Hy4Flash] WARNING: GpuExpertCache init failed; falling back to CPU-only MoE\n");
     } else {
       /* Wire Lazy-Exclusive Clean Shadow L2 callbacks between GpuExpertCache and Loom Shuttle! */
@@ -519,7 +551,7 @@ LoomStatus Hy4FlashModel::load(const LoomEngineConfig& cfg) {
   const char* lm_head_mode = lm_head_fp8_.is_fp8() ? "FP8" : (lm_head_bf16_.ptr ? "BF16" : "F32");
   std::fprintf(stderr,
                "[Loom][Hy4Flash] Loaded %s (%u/%u layers) in %.1f ms (GPU upload %.1f ms, "
-               "Backbone=%.2f GiB [%s,lm_head=%s], KV=%s, DFly2=%s/%.2f GiB/maxK=%u, ExpertCache=%u slots / %.2f GiB, "
+               "Backbone=%.2f GiB [%s,lm_head=%s], MoE=%s, KV=%s, DFly2=%s/%.2f GiB/maxK=%u, ExpertCache=%u slots / %.2f GiB, "
                "TotalVRAM=%.2f GiB, CudaGraph=%s, AdaptiveK=%s, DualBus=%d%%): "
                "engram_shards=%zu (%.2f GiB NVMe, direct_fds=%zu/%zu, io_threads=%u, row_cache=%.0f MiB) | experts=%zu (%s, L2=%.2f GiB / pinned=%.2f GiB) | "
                "hisparse(thresh=%d, hot_cap=%d, topk=%d)\n",
@@ -528,6 +560,7 @@ LoomStatus Hy4FlashModel::load(const LoomEngineConfig& cfg) {
                static_cast<double>(backbone_vram) / (1024.0 * 1024.0 * 1024.0),
                use_fp8_backbone_ ? "FP8" : "BF16",
                lm_head_mode,
+               is_int4_moe_ ? "INT4-g128" : "NVFP4",
                use_lowbit_kv_ ? "MXFP8-SWA-Ring+MXFP8-DSA+MXFP4-Idx+FP8TC" : "BF16-Legacy",
                dfly_drafter_.loaded() ? "ON" : "OFF",
                static_cast<double>(dfly_drafter_.vram_bytes()) / (1024.0 * 1024.0 * 1024.0),
@@ -735,6 +768,41 @@ LoomStatus Hy4FlashModel::parse_config_json(const std::string& model_dir) {
     if (const auto* rv = root.get(k)) return rv;
     return j.get(k);
   };
+  auto dfly_bool = [&](const char* key, bool& dst) {
+    const auto* v = get_root_or_text(key);
+    dst = v && v->is_bool() && v->boolean();
+  };
+  auto dfly_int = [&](const char* key, int32_t& dst, int32_t fallback = 0) {
+    const auto* v = get_root_or_text(key);
+    if (v && v->is_num() && std::isfinite(v->num()) &&
+        v->num() >= static_cast<double>(std::numeric_limits<int32_t>::min()) &&
+        v->num() <= static_cast<double>(std::numeric_limits<int32_t>::max())) {
+      dst = static_cast<int32_t>(v->num());
+    } else {
+      dst = fallback;
+    }
+  };
+  dfly_bool("dfly_enable_logit_correction", cfg_.dfly_enable_logit_correction);
+  dfly_int("dfly_logit_correction_rank", cfg_.dfly_logit_correction_rank);
+  dfly_int("dfly_logit_correction_intermediate_size", cfg_.dfly_logit_correction_intermediate_size, 3072);
+  dfly_int("dfly_logit_correction_num_slots", cfg_.dfly_logit_correction_num_slots);
+  dfly_int("dfly_block_size", cfg_.dfly_block_size);
+  dfly_bool("dfly_sample_from_anchor", cfg_.dfly_sample_from_anchor);
+  dfly_bool("dfly_has_own_lm_head", cfg_.dfly_has_own_lm_head);
+  dfly_bool("dfly_use_mtp_fuse012", cfg_.dfly_use_mtp_fuse012);
+  dfly_bool("dfly_enable_confidence_head", cfg_.dfly_enable_confidence_head);
+  dfly_bool("dfly_confidence_head_with_lc", cfg_.dfly_confidence_head_with_lc);
+  dfly_int("dfly_intermediate_size", cfg_.dfly_intermediate_size);
+  if (const auto* f = get_root_or_text("dfly_mtp_fusion"); f && f->is_str() && f->str() == "fuse012") {
+    cfg_.dfly_use_mtp_fuse012 = true;
+  }
+  // Hy4.1 omits speculative_config. An explicit token count still takes precedence.
+  cfg_.dfly_num_speculative_tokens = 5;
+  if (cfg_.dfly_logit_correction_num_slots > 0) {
+    cfg_.dfly_num_speculative_tokens = cfg_.dfly_logit_correction_num_slots;
+  } else if (cfg_.dfly_block_size > 1) {
+    cfg_.dfly_num_speculative_tokens = cfg_.dfly_block_size - 1;
+  }
   if (const auto* sc = get_root_or_text("speculative_config"); sc && sc->is_obj()) {
     if (const auto* m = sc->get("method"); m && m->is_str()) cfg_.dfly_method = m->str();
     if (const auto* n = sc->get("num_speculative_tokens"); n && n->is_num()) {

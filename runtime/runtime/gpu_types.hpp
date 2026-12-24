@@ -293,14 +293,17 @@ struct Nvfp4GpuWeight {
   int32_t in_k = 0;
 };
 
-/* 2D Dense projection weight stored as BF16 or row-wise FP8 E4M3 (with per-row F32 scales). */
+/* 2D Dense projection weight stored as BF16, row-wise FP8 E4M3 (with per-row F32 scales),
+ * or native block-128x128 FP8 E4M3 (with BF16 [ceil(N/128), ceil(K/128)] scales). */
 struct DenseLinearWeight {
   DevBuf bf16;
   DevBuf fp8;
   DevBuf fp8_scales;
   int32_t out_n = 0;
   int32_t in_k = 0;
-  bool is_fp8() const { return fp8.ptr != nullptr; }
+  bool fp8_block128 = false;
+  bool is_fp8() const { return fp8.ptr != nullptr && !fp8_block128; }
+  bool is_fp8_block128() const { return fp8.ptr != nullptr && fp8_block128; }
 };
 
 /* Absorbed MLA kv_b_proj: BF16 [H, NOPE+VDIM, KV_RANK] or split row-wise FP8 E4M3:

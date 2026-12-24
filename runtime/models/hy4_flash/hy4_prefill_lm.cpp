@@ -264,9 +264,10 @@ LoomStatus Hy4FlashModel::forward_seq_prefill_layer_major(SeqState& seq,
       /* Run Shared MLP + Router + routed_down_proj while s.d_normed is hot in VRAM! */
       void* d_xlat_dst = static_cast<uint8_t*>(d_lm_xlat.ptr) +
                          static_cast<size_t>(c_off) * static_cast<size_t>(L_DIM) * sizeof(uint16_t);
-      if ((st = run_nvfp4_mlp_gpu(compute_stream_, s.d_normed.ptr, c_n,
-                                  lg.shared_gate, lg.shared_up, lg.shared_down,
-                                  0.0f, s.d_shared_out.ptr)) != LOOM_OK ||
+      if ((st = run_mlp_gpu(compute_stream_, s.d_normed.ptr, c_n,
+                            lg.shared_gate, lg.shared_up, lg.shared_down,
+                            lg.shared_gate_lin, lg.shared_up_lin, lg.shared_down_lin,
+                            0.0f, s.d_shared_out.ptr)) != LOOM_OK ||
           (st = run_router_and_down(compute_stream_, lg, c_n, s.d_topk_ids.ptr,
                                     s.d_topk_weights.ptr, d_xlat_dst)) != LOOM_OK) {
         return st;

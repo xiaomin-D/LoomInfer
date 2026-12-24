@@ -71,9 +71,11 @@ if(LOOM_ENABLE_CUDA AND CMAKE_CUDA_COMPILER)
     csrc/gemm/cutlass_nvfp4.cu
     csrc/gemm/bf16_gemm.cu
     csrc/gemm/fp8_w8a16_gemm.cu
+    csrc/gemm/fp8_block128_gemm.cu
     csrc/gemm/fp8_prefill_cublaslt.cu
     csrc/gemm/mxfp8_decode_gemm.cu
     csrc/moe/nvfp4_decode_moe.cu
+    csrc/moe/int4_g128_moe.cu
     csrc/moe/router_combine.cu
     csrc/elementwise/norm_rope_ihc.cu
     csrc/elementwise/runtime_mem.cu
