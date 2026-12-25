@@ -425,7 +425,48 @@ void test_swizzle_correctness() {
     CUDA_CHECK(cudaFree(d_ref_in));
     CUDA_CHECK(cudaFree(d_ref_out));
   }
-  std::printf("  OK: 2D + generic + grouped + unaligned + in-place batch swizzle bit-exact across all boundary shapes.\n");
+  /* Verify inline __grid_constant__ fast path (1, 48, 192) and DMA fallback boundary (193)
+   * across multi-tile shapes (m_tiles > 1, k_tiles > 1), including immediate host pointer-array
+   * clobber right after async submission and grid.y > 65535 rejection. */
+  EXPECT_EQ(loom_cuda_swizzle_e4m3_scales_inplace_batch(nullptr, nullptr, 0, 128, 64), 0);
+  EXPECT_EQ(loom_cuda_swizzle_e4m3_scales_inplace_batch(nullptr, nullptr, 1, 128, 64), -1);
+  {
+    void* dummy_ptr = nullptr;
+    EXPECT_EQ(loom_cuda_swizzle_e4m3_scales_inplace_batch(nullptr, &dummy_ptr, 65536, 128, 64), -2);
+  }
+  for (int32_t count : {1, 48, 192, 193}) {
+    const int32_t rows = (count == 48) ? 1536 : 256;
+    const int32_t k = (count == 48) ? 1536 : 128;
+    const size_t stride = loom_cuda_nvfp4_sf_bytes(rows, k);
+    const size_t bytes = static_cast<size_t>(count) * stride;
+    uint8_t* dev = nullptr;
+    CUDA_CHECK(cudaMalloc(&dev, bytes));
+    std::vector<void*> ptrs(static_cast<size_t>(count));
+    std::vector<uint8_t> input(bytes), expected(bytes), got(bytes);
+    std::mt19937 rng(37u + static_cast<uint32_t>(count));
+    for (int32_t i = 0; i < count; ++i) {
+      const size_t base = static_cast<size_t>(i) * stride;
+      ptrs[static_cast<size_t>(i)] = dev + base;
+      for (int32_t row = 0; row < rows; ++row) {
+        for (int32_t col = 0; col < k / 16; ++col) {
+          const auto value = static_cast<uint8_t>(rng());
+          input[base + static_cast<size_t>(row) * static_cast<size_t>(k / 16) + static_cast<size_t>(col)] = value;
+          expected[base + cpu_swizzle_offset(row, col, k / 64)] = value;
+        }
+      }
+    }
+    cudaStream_t stream = nullptr;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    CUDA_CHECK(cudaMemcpyAsync(dev, input.data(), bytes, cudaMemcpyHostToDevice, stream));
+    EXPECT_EQ(loom_cuda_swizzle_e4m3_scales_inplace_batch(stream, ptrs.data(), count, rows, k), 0);
+    std::fill(ptrs.begin(), ptrs.end(), nullptr);
+    CUDA_CHECK(cudaMemcpyAsync(got.data(), dev, bytes, cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    EXPECT_EQ(std::memcmp(got.data(), expected.data(), bytes), 0);
+    CUDA_CHECK(cudaStreamDestroy(stream));
+    CUDA_CHECK(cudaFree(dev));
+  }
+  std::printf("  OK: 2D + generic + grouped + unaligned + in-place inline/DMA batch swizzle bit-exact.\n");
 }
 
 /* ==========================================================================
