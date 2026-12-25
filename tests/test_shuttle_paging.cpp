@@ -590,13 +590,14 @@ void test_cuda_layer_pager_elastic_and_3tier_prewarm() {
     cache.release_prefill_staging();
     CHECK(vram_used == before_staging);
 
-    // Decode growth leaves the full KV margin and only restores whole chunks.
+    // Decode growth leaves the KV margin plus hysteresis and only restores whole chunks.
     ShuttleProfile decode_hw{};
     decode_hw.unified_memory = true;
     decode_hw.l1_safety_reserve = 0;
-    decode_hw.l1_budget_bytes = vram_used + (1ULL << 30) + freed;
+    decode_hw.l1_budget_bytes = vram_used + (1ULL << 30) + (320ULL << 20) + freed;
     ShuttlePager decode_vm;
     decode_vm.init(decode_hw);
+    CHECK(decode_vm.reclaim_idle_l1_to_experts(cache, vram_used + (320ULL << 20), 32, true) == 0);
     CHECK(decode_vm.reclaim_idle_l1_to_experts(cache, vram_used + 1, 32, true) == 0);
     CHECK(decode_vm.reclaim_idle_l1_to_experts(cache, vram_used, 16, true) == 0);
     const uint32_t added = decode_vm.reclaim_idle_l1_to_experts(cache, vram_used, 32, true);

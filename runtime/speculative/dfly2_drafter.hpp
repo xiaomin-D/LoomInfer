@@ -34,7 +34,7 @@ struct DFly2Config {
   std::vector<uint32_t> target_index_layers = {25, 29, 33, 37, 41};
   bool enable_logit_correction = false;
   int32_t logit_correction_rank = 0;
-  int32_t logit_correction_intermediate_size = 3072;
+  int32_t logit_correction_intermediate_size = 0;
   int32_t logit_correction_num_slots = 0;
   int32_t block_size = 0;
   bool sample_from_anchor = false;
@@ -86,7 +86,6 @@ class DFly2Drafter {
                   uint64_t* vram_tracker = nullptr);
 
   void reset();
-  void invalidate_graphs();
 
   /* Optional SM120 NVFP4 Drafter-Only lm_head (~199 MiB vs 742 MiB BF16, 0 impact on Target BF16 accuracy). */
   bool init_nvfp4_lm_head_from_bf16(const void* d_lm_head_bf16);
@@ -299,6 +298,7 @@ class DFly2Drafter {
                       const void* lm_head_fp8_u8,
                       const float* lm_head_fp8_scales) const;
 
+  void invalidate_graphs();
   void destroy_graphs();
 
   bool alloc_buf(Buf& b, size_t bytes);

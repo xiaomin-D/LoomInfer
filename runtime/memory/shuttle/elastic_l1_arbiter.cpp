@@ -11,6 +11,12 @@
 
 namespace loom::memory {
 
+namespace {
+constexpr uint64_t kLargeKvBudgetMargin = 1ULL << 30;
+constexpr uint64_t kLargeKvPhysicalMargin = 2304ULL << 20;
+constexpr uint64_t kDecodeHysteresis = 320ULL << 20;
+}  // namespace
+
 /* ============================================================================
  * 3. Elastic L1 VRAM Arbiter
  * ============================================================================ */
@@ -61,7 +67,7 @@ bool ShuttlePager::ensure_l1_capacity(uint64_t need_bytes,
   uint64_t budget_deficit = 0, physical_deficit = 0;
   const bool large_kv_growth = (need_bytes >= (32ULL << 20));
   const uint64_t budget_margin =
-      large_kv_growth ? std::max<uint64_t>(hw_.l1_safety_reserve, 1024ULL * 1024 * 1024)
+      large_kv_growth ? std::max<uint64_t>(hw_.l1_safety_reserve, kLargeKvBudgetMargin)
                       : (256ULL * 1024 * 1024);
   if (vram_used_bytes && hw_.l1_budget_bytes > 0) {
     const uint64_t projected = *vram_used_bytes + need_bytes + budget_margin;
@@ -73,8 +79,8 @@ bool ShuttlePager::ensure_l1_capacity(uint64_t need_bytes,
   uint64_t free_vram = 0, total_vram = 0;
   if (loom_cuda_mem_get_info(&free_vram, &total_vram) == 0) {
     const uint64_t phys_margin =
-        (large_kv_growth && total_vram >= (24ULL << 30))
-            ? std::max<uint64_t>(hw_.l1_safety_reserve, 2304ULL * 1024 * 1024)
+        (large_kv_growth && total_vram >= ShuttleProfile::kLargeVramThreshold)
+            ? std::max<uint64_t>(hw_.l1_safety_reserve, kLargeKvPhysicalMargin)
             : (512ULL * 1024 * 1024);
     const uint64_t min_phys_free = need_bytes + phys_margin;
     if (free_vram < min_phys_free) {
@@ -109,17 +115,17 @@ uint32_t ShuttlePager::reclaim_idle_l1_to_experts(blocks::GpuExpertCache& expert
   if (expert_cache.slot_bytes() == 0 || max_total_experts == 0) return 0;
   const uint64_t chunk_b = static_cast<uint64_t>(expert_cache.slots_per_chunk()) * expert_cache.slot_bytes();
 
-  // Match the large KV growth reserve during active decode. The physical
-  // floor below also leaves 320 MiB of hysteresis above the shrink threshold.
-  const uint64_t reserve = active_decode ? std::max<uint64_t>(hw_.l1_safety_reserve, 1ULL << 30)
-                                         : hw_.l1_safety_reserve;
+  // Keep the next KV allocation from immediately evicting the chunks we restore.
+  const uint64_t reserve = active_decode
+      ? std::max(hw_.l1_safety_reserve, kLargeKvBudgetMargin) + kDecodeHysteresis
+      : hw_.l1_safety_reserve;
   if (vram_used_bytes >= hw_.l1_budget_bytes || hw_.l1_budget_bytes - vram_used_bytes <= reserve) return 0;
   uint64_t surplus = hw_.l1_budget_bytes - vram_used_bytes - reserve;
   uint64_t free_vram = 0, total_vram = 0;
   if (loom_cuda_mem_get_info(&free_vram, &total_vram) == 0) {
     const uint64_t phys_floor =
-        (!hw_.unified_memory && !hw_.simulated_vram_cap && total_vram >= (24ULL << 30))
-            ? std::max<uint64_t>(hw_.l1_safety_reserve, 2624ULL * 1024 * 1024)
+        (!hw_.unified_memory && !hw_.simulated_vram_cap && total_vram >= ShuttleProfile::kLargeVramThreshold)
+            ? std::max(hw_.l1_safety_reserve, kLargeKvPhysicalMargin) + kDecodeHysteresis
             : hw_.l1_safety_reserve;
     const uint64_t phys_surplus = (free_vram > phys_floor) ? (free_vram - phys_floor) : 0ULL;
     surplus = std::min(surplus, phys_surplus);

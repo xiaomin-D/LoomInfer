@@ -30,8 +30,8 @@ LoomStatus Hy4FlashModel::run_dense_linear(void* stream,
       }
       dequant_scratch = scratch_.d_fp8_dequant.ptr;
     }
-    if (hy4_ops_->struct_size < LOOM_EXT_HY4_V2_INT4_SIZE || !hy4_ops_->gemm_fp8_block128_bf16 ||
-        hy4_ops_->gemm_fp8_block128_bf16(stream, a_bf16, w.fp8.ptr, w.fp8_scales.ptr, bias_opt, m, n, k, alpha, beta, d_bf16, dequant_scratch) != 0) {
+    if (hy4_ops_->gemm_fp8_block128_bf16(stream, a_bf16, w.fp8.ptr, w.fp8_scales.ptr, bias_opt,
+                                          m, n, k, alpha, beta, d_bf16, dequant_scratch) != 0) {
       return LOOM_ERR_CUDA;
     }
     return LOOM_OK;
@@ -472,6 +472,9 @@ LoomStatus Hy4FlashModel::ensure_scratch(int32_t T) {
   const int32_t max_k = std::max(D, max_inter);
   const int32_t eng_cols = engram_hasher_.initialized() ? engram_hasher_.num_hash_cols() : 16;
   const int32_t eng_hd = cfg_.engram_n_embed_per_ngram / std::max(1, cfg_.engram_n_head_per_ngram);
+  const bool is_bf16_engram = std::any_of(layers_.begin(), layers_.end(), [](const Hy4LayerGpu& layer) {
+    return layer.engram.present && layer.engram.host_view->weight_dtype == blocks::SafetensorDType::kBF16;
+  });
   const size_t max_sf = std::max(loom_cuda_nvfp4_sf_bytes(cap, D), loom_cuda_nvfp4_sf_bytes(cap, max_inter));
   const int32_t idx_h = cfg_.compressed_indexer_num_attention_heads;
   const int32_t idx_topk_w = (hisparse_group_budget_ + 1) * std::max(1, cfg_.compressed_indexer_compress_ratio);
@@ -486,7 +489,7 @@ LoomStatus Hy4FlashModel::ensure_scratch(int32_t T) {
       !ok(s.d_hidden, static_cast<size_t>(cap) * D * 2) ||
       !ok(s.d_normed, static_cast<size_t>(cap) * D * 2) ||
       !ok(s.d_post_gates, static_cast<size_t>(cap) * HC * 4) ||
-      !ok(s.d_eng_fp8, static_cast<size_t>(cap) * eng_cols * eng_hd * sizeof(uint16_t)) ||
+      !ok(s.d_eng_fp8, static_cast<size_t>(cap) * eng_cols * eng_hd * (is_bf16_engram ? 2u : 1u)) ||
       !ok(s.d_eng_scale, static_cast<size_t>(cap) * eng_cols * 2) ||
       !ok(s.d_eng_lmask, static_cast<size_t>(cap) * eng_cols) ||
       !ok(s.d_eng_tlive, static_cast<size_t>(cap)) ||
@@ -687,7 +690,14 @@ LoomStatus Hy4FlashModel::run_mlp_gpu(void* stream,
                                       const DenseLinearWeight& down_lin,
                                       float swiglu_limit,
                                       void* out_bf16) {
-  if (gate_nv.weight.ptr != nullptr) {
+  const bool nvfp4 = gate_nv.weight.ptr != nullptr;
+  if ((up_nv.weight.ptr != nullptr) != nvfp4 || (down_nv.weight.ptr != nullptr) != nvfp4) {
+    return LOOM_ERR_INVALID_ARG;
+  }
+  if (nvfp4) {
+    if (gate_nv.in_k <= 0 || gate_nv.out_n <= 0 ||
+        up_nv.in_k != gate_nv.in_k || up_nv.out_n != gate_nv.out_n ||
+        down_nv.in_k != gate_nv.out_n || down_nv.out_n != gate_nv.in_k) return LOOM_ERR_INVALID_ARG;
     return run_nvfp4_mlp_gpu(stream, x_bf16, m, gate_nv, up_nv, down_nv, swiglu_limit, out_bf16);
   }
   auto& s = scratch_;
@@ -1260,8 +1270,8 @@ LoomStatus Hy4FlashModel::run_engram_gpu_update(const Hy4LayerGpu& lg,
     }
   }
   if (is_bf16) {
-    if (hy4_ops_->struct_size < LOOM_EXT_HY4_V2_INT4_SIZE || !hy4_ops_->engram_lookup_norm_bf16 ||
-        hy4_ops_->engram_lookup_norm_bf16(compute_stream_, data_dev, static_cast<const uint8_t*>(lmask_dev), lg.engram.lookup_norm.ptr, T, cols, hd, s.d_eng_norm.ptr) != 0) {
+    if (hy4_ops_->engram_lookup_norm_bf16(compute_stream_, data_dev, static_cast<const uint8_t*>(lmask_dev),
+                                           lg.engram.lookup_norm.ptr, T, cols, hd, s.d_eng_norm.ptr) != 0) {
       return LOOM_ERR_CUDA;
     }
   } else {

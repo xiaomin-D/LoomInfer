@@ -1,4 +1,5 @@
 #include "shuttle_test_common.hpp"
+#include "models/hy4_flash/hy4_internal.hpp"
 
 #include <array>
 #include <numeric>
@@ -147,6 +148,11 @@ void check_experts(const Fixture& f, const SafetensorsLoader& loader, bool tiere
             pal::is_valid_file(loader.shard_direct_fd(meta.shard_id)));
     }
   }
+  loom::Hy4Config cfg{};
+  cfg.routed_expert_hidden_size = cfg.moe_intermediate_size = 256;
+  CHECK(cfg.validate_routed_experts(loader) == LOOM_OK);
+  cfg.moe_intermediate_size = 128;
+  CHECK(cfg.validate_routed_experts(loader) == LOOM_ERR_IO);
   if (!tiered) {
     CHECK(loader.packed_experts().size() == 41 * 4);
     for (const auto& slot : loader.packed_experts()) f.check_slot(loader.expert_slab_base(), slot);
@@ -193,6 +199,21 @@ void check_experts(const Fixture& f, const SafetensorsLoader& loader, bool tiere
   }
 }
 
+void check_bf16_matrix() {
+  TensorMeta meta{};
+  meta.dtype = SafetensorDType::kBF16;
+  meta.shape = {128, 256};
+  meta.nbytes = 128 * 256 * sizeof(uint16_t);
+  CHECK(meta.is_bf16_matrix());
+  meta.dtype = SafetensorDType::kF16;
+  CHECK(!meta.is_bf16_matrix());
+  meta.dtype = SafetensorDType::kBF16;
+  meta.shape = {128 * 256};
+  CHECK(!meta.is_bf16_matrix());
+  meta.shape = {128, 128};
+  CHECK(!meta.is_bf16_matrix());
+}
+
 void check_variants(const fs::path& dir) {
   CHECK(fs::create_directory(dir));
   const auto path = dir / "model.safetensors";
@@ -203,18 +224,31 @@ void check_variants(const fs::path& dir) {
     f16[2 * i + 1] = 0x3c;  // 1.0
     f32[4 * i + 3] = 0x40;  // 2.0
   }
-  write_shard(path, {{p + "0.gate_proj.weight_packed", "I32", "[256,32]", w},
-                     {p + "0.gate_proj.weight_scale", "F16", "[256,2]", f16},
-                     {p + "0.up_proj.weight_packed", "I32", "[256,32]", w},
-                     {p + "0.up_proj.weight_scale", "F32", "[256,2]", f32},
-                     {p + "0.down_proj.weight_packed", "I32", "[256,32]", w},
-                     {p + "0.down_proj.weight_scale", "F32", "[256,2]", f32}});
+  const Bytes shape32{0, 1, 0, 0, 0, 1, 0, 0};
+  const Bytes shape64{0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0};
+  auto write_unfused = [&](const Tensor& gate_shape) {
+    write_shard(path, {{p + "0.gate_proj.weight_packed", "I32", "[256,32]", w},
+                       {p + "0.gate_proj.weight_scale", "F16", "[256,2]", f16},
+                       gate_shape,
+                       {p + "0.up_proj.weight_packed", "I32", "[256,32]", w},
+                       {p + "0.up_proj.weight_scale", "F32", "[256,2]", f32},
+                       {p + "0.up_proj.weight_shape", "I32", "[2]", shape32},
+                       {p + "0.down_proj.weight_packed", "I32", "[256,32]", w},
+                       {p + "0.down_proj.weight_scale", "F32", "[256,2]", f32}});
+  };
+  const auto gate_shape = p + "0.gate_proj.weight_shape";
+  write_unfused({gate_shape, "I64", "[2]", shape64});
   LoaderOptions opts{};
   opts.pin_for_cuda = false;
   for (bool tiered : {false, true}) {
     opts.expert_ram_budget_bytes = tiered ? 1 : 0;
     SafetensorsLoader loader;
     CHECK(loader.load_directory(dir.string(), opts) == LOOM_OK);
+    CHECK(loader.is_experts_l3_tiered() == tiered);
+    // A non-packed classification would retain this entire expert-only mapping.
+    const auto* shape = loader.find_tensor(gate_shape);
+    CHECK(shape && !loader.shard_mmap_base(shape->shard_id));
+    CHECK(pal::is_valid_file(loader.shard_fd(shape->shard_id)) == tiered);
     ShuttleProfile hw{};
     hw.enable_auto_calibrate = false;
     hw.l3_io_threads = 1;
@@ -238,6 +272,22 @@ void check_variants(const fs::path& dir) {
       for (size_t i = 0; i < kScale / 2; ++i) CHECK(scale[i] == expected);
     }
     pager.unpin_layer_experts();
+  }
+
+  // Check logical [N,K] against packed [N,K/8]. Reject wrong axes, dtype and rank in either tier.
+  const Bytes packed_shape{0, 1, 0, 0, 32, 0, 0, 0};
+  const Bytes wrong_n{128, 0, 0, 0, 0, 1, 0, 0};
+  for (const auto& bad : {Tensor{gate_shape, "I32", "[2]", packed_shape},
+                          Tensor{gate_shape, "I32", "[2]", wrong_n},
+                          Tensor{gate_shape, "F32", "[2]", shape32},
+                          Tensor{gate_shape, "I64", "[1,2]", shape64}}) {
+    write_unfused(bad);
+    for (bool tiered : {false, true}) {
+      opts.expert_ram_budget_bytes = tiered ? 1 : 0;
+      SafetensorsLoader invalid;
+      CHECK(invalid.load_directory(dir.string(), opts) == LOOM_ERR_IO);
+      CHECK(invalid.last_error().find("weight_shape") != std::string::npos);
+    }
   }
 
   // Same byte counts, wrong scale axes. A byte-only check would silently accept this.
@@ -264,6 +314,21 @@ void check_variants(const fs::path& dir) {
   CHECK(slot->up_proj.scale_bytes == 2 * sizeof(float) && slot->down_proj.in_features == 256);
   const auto* up = reinterpret_cast<const float*>(loader.expert_slab_base() + slot->up_proj.scale_offset);
   CHECK(up[0] == 3.0f && up[1] == 4.0f);
+  loom::Hy4Config cfg{};
+  CHECK(cfg.validate_routed_experts(loader) == LOOM_ERR_UNSUPPORTED_MODEL);
+
+  // The shared loader also supports MXFP4. Hy4 must reject it before dispatching NVFP4.
+  const Bytes mx_scales = pattern(256 * 8, 9);
+  write_shard(path, {{p + "0.gate_proj.weight", "U8", "[256,128]", w},
+                     {p + "0.gate_proj.weight_scale", "F8_E8M0", "[256,8]", mx_scales},
+                     {p + "0.up_proj.weight", "U8", "[256,128]", w},
+                     {p + "0.up_proj.weight_scale", "F8_E8M0", "[256,8]", mx_scales},
+                     {p + "0.down_proj.weight", "U8", "[256,128]", w},
+                     {p + "0.down_proj.weight_scale", "F8_E8M0", "[256,8]", mx_scales}});
+  opts.expert_ram_budget_bytes = 1;
+  CHECK(loader.load_directory(dir.string(), opts) == LOOM_OK);
+  CHECK(loader.is_experts_l3_tiered() && loader.stats().expert_quant_format == ExpertQuantFormat::kMxfp4);
+  CHECK(cfg.validate_routed_experts(loader) == LOOM_ERR_UNSUPPORTED_MODEL);
 }
 
 void check_engram(const Fixture& f, const SafetensorsLoader& loader) {
@@ -372,6 +437,7 @@ int main() {
     check_experts(f, loader, tiered);
     if (!tiered) check_engram(f, loader);
   }
+  check_bf16_matrix();
   check_variants(dir / "variants");
   fs::remove_all(dir);
   std::puts("Hy4.1 INT4 loader, Shuttle, cache and BF16 Engram passed");

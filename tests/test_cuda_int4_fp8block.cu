@@ -45,6 +45,28 @@ uint32_t lcg(uint32_t& s) {
   return s;
 }
 
+// Exercise both v2 dequantization slots directly. With scale 2, byte 0x39
+// encodes 2.25 in E4M3 and the pair (2, -10) in biased packed INT4.
+bool test_dequant_callbacks(const LoomExtHy4Ops* hy4) {
+  constexpr int k = 128;
+  const uint16_t scale = f32_to_bf16_rn(2.0f);
+  uint16_t fp8[k], packed[k];
+  void *src = nullptr, *sc = nullptr, *dst = nullptr;
+  const bool ok = cudaMalloc(&src, k) == cudaSuccess && cudaMalloc(&sc, sizeof(scale)) == cudaSuccess &&
+      cudaMalloc(&dst, sizeof(fp8)) == cudaSuccess && cudaMemset(src, 0x39, k) == cudaSuccess &&
+      cudaMemcpy(sc, &scale, sizeof(scale), cudaMemcpyHostToDevice) == cudaSuccess &&
+      hy4->dequant_fp8_block128_to_bf16(nullptr, src, sc, 1, k, dst) == 0 &&
+      cudaMemcpy(fp8, dst, sizeof(fp8), cudaMemcpyDeviceToHost) == cudaSuccess &&
+      hy4->dequant_int4_g128_to_bf16(nullptr, src, sc, 1, k, dst) == 0 &&
+      cudaMemcpy(packed, dst, sizeof(packed), cudaMemcpyDeviceToHost) == cudaSuccess;
+  cudaFree(src); cudaFree(sc); cudaFree(dst);
+  if (!ok) return false;
+  for (int i = 0; i < k; ++i) {
+    if (fp8[i] != f32_to_bf16_rn(2.25f) || packed[i] != f32_to_bf16_rn(i % 2 ? -10.0f : 2.0f)) return false;
+  }
+  return true;
+}
+
 bool test_engram_lookup_norm_bf16(const LoomExtHy4Ops* hy4) {
   const int32_t T = 4, H = 16, D = 96;
   uint32_t seed = 42u;
@@ -95,9 +117,9 @@ bool test_engram_lookup_norm_bf16(const LoomExtHy4Ops* hy4) {
 // Compare every row to its own M=1 result. Odd N covers the final
 // unpaired row and K=8192/16384 exercise both long output projections.
 bool test_fp8_decode_invariance(const LoomExtHy4Ops* hy4, int32_t k) {
-  constexpr int n = 129;
+  constexpr int n = 129, max_m = 16;
   uint32_t seed = 6181u;
-  std::vector<uint16_t> a(8 * k), scales(2 * ((k + 127) / 128));
+  std::vector<uint16_t> a(max_m * k), scales(2 * ((k + 127) / 128));
   std::vector<uint8_t> b(n * k);
   for (auto& v : a) v = f32_to_bf16_rn(static_cast<int>(lcg(seed) >> 16) / 32768.0f - 1.0f);
   for (auto& v : scales) v = f32_to_bf16_rn(0.001f + (lcg(seed) >> 16) * 1e-7f);
@@ -105,26 +127,33 @@ bool test_fp8_decode_invariance(const LoomExtHy4Ops* hy4, int32_t k) {
     v = static_cast<uint8_t>(lcg(seed) >> 24);
     if ((v & 127) == 127) --v;
   }
-  uint16_t *da = nullptr, *ds = nullptr, *dy = nullptr;
+  uint16_t *da = nullptr, *ds = nullptr;
+  float* dy = nullptr;  // Large enough for either output dtype.
   uint8_t* db = nullptr;
   bool ok = cudaMalloc(&da, a.size() * 2) == cudaSuccess &&
             cudaMalloc(&ds, scales.size() * 2) == cudaSuccess &&
-            cudaMalloc(&db, b.size()) == cudaSuccess && cudaMalloc(&dy, 8 * n * 2) == cudaSuccess &&
+            cudaMalloc(&db, b.size()) == cudaSuccess && cudaMalloc(&dy, max_m * n * sizeof(float)) == cudaSuccess &&
             cudaMemcpy(da, a.data(), a.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess &&
             cudaMemcpy(ds, scales.data(), scales.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess &&
             cudaMemcpy(db, b.data(), b.size(), cudaMemcpyHostToDevice) == cudaSuccess;
-  std::vector<uint16_t> ref(8 * n), actual(8 * n);
-  auto run = [&](int start, int m, uint16_t* host) {
-    return hy4->gemm_fp8_block128_bf16(nullptr, da + start * k, db, ds, nullptr,
-                                        m, n, k, 1.0f, 0.0f, dy, nullptr) == 0 &&
-           cudaMemcpy(host, dy, m * n * 2, cudaMemcpyDeviceToHost) == cudaSuccess;
-  };
-  for (int t = 0; t < 8 && ok; ++t) ok = run(t, 1, ref.data() + t * n);
-  for (int m = 2; m <= 8 && ok; ++m) {
-    ok = run(0, m, actual.data()) && std::memcmp(actual.data(), ref.data(), m * n * 2) == 0;
+  // With no dequant scratch, M=9..16 runs an eight-row tile and a tail.
+  for (bool f32 : {false, true}) {
+    const size_t row_bytes = n * (f32 ? sizeof(float) : sizeof(uint16_t));
+    std::vector<uint8_t> ref(max_m * row_bytes), actual(max_m * row_bytes);
+    auto run = [&](int start, int m, uint8_t* host) {
+      const int rc = f32
+          ? hy4->gemm_fp8_block128_f32out(nullptr, da + start * k, db, ds, m, n, k, 1.0f, 0.0f, dy, nullptr)
+          : hy4->gemm_fp8_block128_bf16(nullptr, da + start * k, db, ds, nullptr, m, n, k, 1.0f, 0.0f, dy, nullptr);
+      return rc == 0 && cudaMemcpy(host, dy, m * row_bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+    };
+    for (int t = 0; t < max_m && ok; ++t) ok = run(t, 1, ref.data() + t * row_bytes);
+    for (int m = 2; m <= max_m && ok; ++m) {
+      ok = run(0, m, actual.data()) && std::memcmp(actual.data(), ref.data(), m * row_bytes) == 0;
+      if (!ok) std::fprintf(stderr, "FP8 scratch-free %s mismatch M=%d K=%d\n", f32 ? "F32" : "BF16", m, k);
+    }
   }
   cudaFree(da); cudaFree(db); cudaFree(ds); cudaFree(dy);
-  std::printf("[test_cuda_int4_fp8block] M=1..8 K=%d exact=%d\n", k, static_cast<int>(ok));
+  std::printf("[test_cuda_int4_fp8block] M=1..16 BF16/F32 K=%d exact=%d\n", k, static_cast<int>(ok));
   return ok;
 }
 
@@ -397,9 +426,12 @@ bool test_int4_gemm_and_moe_parity(const LoomExtHy4Ops* hy4) {
 
   // Exercise every expert occupancy and both wave partials. Token IDs
   // descend so the producer cannot use row_start as an input token.
-  if (hy4->struct_size < sizeof(LoomExtHy4Ops) || !hy4->int4_g128_decode_layer_f64) return false;
   uint32_t* counts = nullptr;
   if (cudaMalloc(&counts, LOOM_HY4_INT4_COMPLETION_COUNT * sizeof(uint32_t)) != cudaSuccess) return false;
+  auto empty = desc8;
+  empty.total_rows = 0;
+  if (hy4->int4_g128_decode_layer_f64(nullptr, &empty, true, counts, 0) != -1 ||
+      hy4->int4_g128_decode_layer_f64(nullptr, &desc8, true, counts, desc8.total_rows) != -1) return false;
   for (int m = 1; m <= M; ++m) {
     auto batch = desc8;
     LoomInt4DecodeExpertDesc ex[] = {ex8[0], ex8[1]};
@@ -530,6 +562,12 @@ bool test_int4_gemm_and_moe_parity(const LoomExtHy4Ops* hy4) {
     bad_desc.total_rows = 2;
     if (hy4->int4_g128_decode_moe_set_f64(nullptr, &bad_desc) == 0) validation_ok = false;
 
+    int32_t outside_extent[2] = {desc1.num_tokens, 0};
+    bad_desc = desc1;
+    bad_desc.h_row_to_tok = outside_extent;
+    if (hy4->int4_g128_decode_moe_set_f64(nullptr, &bad_desc) == 0 ||
+        hy4->int4_g128_decode_moe_f64(nullptr, &bad_desc) == 0) validation_ok = false;
+
     int32_t bad_tok[2] = {INT32_MAX, 0};
     bad_desc = desc1;
     bad_desc.h_row_to_tok = bad_tok;
@@ -544,20 +582,38 @@ bool test_int4_gemm_and_moe_parity(const LoomExtHy4Ops* hy4) {
         cudaStreamCreateWithFlags(&stB, cudaStreamNonBlocking) != cudaSuccess) {
       stream_ok = false;
     } else {
-      void *d_outA = nullptr, *d_outB = nullptr;
-      if (cudaMalloc(&d_outA, static_cast<size_t>(I) * 2) != cudaSuccess ||
-          cudaMalloc(&d_outB, static_cast<size_t>(I) * 2) != cudaSuccess) {
-        stream_ok = false;
-      } else {
-        for (int rep = 0; rep < 8; ++rep) {
-          if (hy4->int4_g128_gemm_bf16(stA, d_x, d_gw[0], d_gs[0], 1, I, D, true, 1.0f, 0.0f, d_outA, nullptr) != 0 ||
-              hy4->int4_g128_gemm_bf16(stB, static_cast<const uint8_t*>(d_x) + static_cast<size_t>(D) * 2,
-                                       d_gw[0], d_gs[0], 1, I, D, true, 1.0f, 0.0f, d_outB, nullptr) != 0) {
-            stream_ok = false;
-            break;
-          }
-        }
-        if (cudaStreamSynchronize(stA) != cudaSuccess || cudaStreamSynchronize(stB) != cudaSuccess) stream_ok = false;
+      constexpr int reps = 8;
+      const size_t row_bytes = I * sizeof(uint16_t);
+      uint16_t *d_outA = nullptr, *d_outB = nullptr;
+      std::vector<uint16_t> refA(I), refB(I), outA(reps * I), outB(reps * I);
+      auto run = [&](cudaStream_t stream, int row, uint16_t* out) {
+        const auto* x = static_cast<const uint16_t*>(d_x) + row * D;
+        return hy4->int4_g128_gemm_bf16(stream, x, d_gw[0], d_gs[0], 1, I, D, true,
+                                         1.0f, 0.0f, out, nullptr) == 0;
+      };
+      // Synchronizing each reference separately also primes each stream's lazy scratch.
+      stream_ok = cudaMalloc(&d_outA, reps * row_bytes) == cudaSuccess &&
+                  cudaMalloc(&d_outB, reps * row_bytes) == cudaSuccess &&
+                  run(stA, 0, d_outA) && cudaStreamSynchronize(stA) == cudaSuccess &&
+                  cudaMemcpy(refA.data(), d_outA, row_bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                  run(stB, 1, d_outB) && cudaStreamSynchronize(stB) == cudaSuccess &&
+                  cudaMemcpy(refB.data(), d_outB, row_bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                  refA != refB &&
+                  cudaMemsetAsync(d_outA, 0xff, reps * row_bytes, stA) == cudaSuccess &&
+                  cudaMemsetAsync(d_outB, 0xff, reps * row_bytes, stB) == cudaSuccess;
+      // Preserve every result so a subsequent good launch cannot hide a race.
+      for (int rep = 0; rep < reps && stream_ok; ++rep) {
+        stream_ok = run(stA, 0, d_outA + rep * I) && run(stB, 1, d_outB + rep * I);
+      }
+      stream_ok = stream_ok && cudaStreamSynchronize(stA) == cudaSuccess &&
+                  cudaStreamSynchronize(stB) == cudaSuccess &&
+                  cudaMemcpy(outA.data(), d_outA, reps * row_bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                  cudaMemcpy(outB.data(), d_outB, reps * row_bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+      for (int rep = 0; rep < reps && stream_ok; ++rep) {
+        const bool exactA = std::memcmp(refA.data(), outA.data() + rep * I, row_bytes) == 0;
+        const bool exactB = std::memcmp(refB.data(), outB.data() + rep * I, row_bytes) == 0;
+        stream_ok = exactA && exactB;
+        if (!stream_ok) std::fprintf(stderr, "INT4 stream mismatch rep=%d exactA=%d exactB=%d\n", rep, exactA, exactB);
       }
       cudaFree(d_outA);
       cudaFree(d_outB);
@@ -585,11 +641,16 @@ bool test_int4_gemm_and_moe_parity(const LoomExtHy4Ops* hy4) {
 
 int main() {
   const LoomExtHy4Ops* hy4 = loom_dev_get_ext_hy4();
-  if (!hy4) {
-    std::fprintf(stderr, "FAIL: loom_dev_get_ext_hy4 returned NULL\n");
+  if (!hy4 || hy4->struct_size < sizeof(LoomExtHy4Ops) ||
+      !hy4->engram_lookup_norm_bf16 || !hy4->gemm_fp8_block128_bf16 || !hy4->gemm_fp8_block128_f32out ||
+      !hy4->dequant_fp8_block128_to_bf16 || !hy4->dequant_int4_g128_to_bf16 ||
+      !hy4->int4_g128_gemm_bf16 || !hy4->int4_g128_gemm_f32out || !hy4->int4_g128_decode_moe_f64 ||
+      !hy4->int4_g128_decode_moe_set_f64 || !hy4->int4_g128_decode_layer_f64) {
+    std::fprintf(stderr, "FAIL: incomplete Hy4.1 extension table\n");
     return 1;
   }
   bool ok = true;
+  ok &= test_dequant_callbacks(hy4);
   ok &= test_engram_lookup_norm_bf16(hy4);
   ok &= test_fp8_block128(hy4);
   for (int k : {1024, 3072, 8192, 16384}) ok &= test_fp8_decode_invariance(hy4, k);

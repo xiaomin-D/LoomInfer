@@ -75,7 +75,7 @@ LoomStatus Hy4FlashModel::load(const LoomEngineConfig& cfg) {
     return LOOM_ERR_UNSUPPORTED_MODEL;
   }
   const auto tc = runtime::current_tuning_config();
-  /* Default ON so Path C CPU AVX-512 matches Path A SM120 CUTLASS W4A4 bit-for-bit (opt-out: =0). */
+  // INT4 uses the same W4A8 activation policy on both tiers, including explicit opt-out.
   cpu_emulate_w4a4_ = tc.cpu_emulate_w4a4;
   use_f32_lm_head_ = tc.lm_head_f32;
   use_fp8_backbone_ = tc.backbone_fp8;
@@ -258,7 +258,13 @@ LoomStatus Hy4FlashModel::load(const LoomEngineConfig& cfg) {
                  static_cast<int>(st), loader_.last_error().c_str());
     return st;
   }
+  st = cfg_.validate_routed_experts(loader_);
+  if (st != LOOM_OK) return st;
   is_int4_moe_ = (loader_.stats().expert_quant_format == blocks::ExpertQuantFormat::kInt4G128);
+  if (is_int4_moe_ && (hy4_ops_->struct_size < LOOM_EXT_HY4_V2_INT4_SIZE || !hy4_ops_->int4_g128_gemm_bf16)) {
+    std::fprintf(stderr, "[Loom][Hy4Flash] INT4-g128 MoE requires Hy4.1 extension callbacks in libloom_device_ops\n");
+    return LOOM_ERR_UNSUPPORTED_MODEL;
+  }
 
   const uint64_t t_gpu0 = pal::monotonic_ns();
   st = init_engram_hasher();
@@ -403,20 +409,6 @@ LoomStatus Hy4FlashModel::load(const LoomEngineConfig& cfg) {
                    : ((!loader_.packed_experts().empty() && loader_.packed_experts()[0].total_bytes > 0)
                           ? loader_.packed_experts()[0].total_bytes
                           : 3974144ULL));
-    if (is_int4_moe_ && hy4_ops_->struct_size < LOOM_EXT_HY4_V2_INT4_SIZE) {
-      std::fprintf(stderr, "[Loom][Hy4Flash] INT4-g128 MoE requires Hy4.1 extension callbacks in libloom_device_ops\n");
-      return LOOM_ERR_UNSUPPORTED_MODEL;
-    }
-    for (const auto& ex : loader_.packed_experts()) {
-      if (ex.gate_proj.in_features != cfg_.routed_expert_hidden_size ||
-          ex.gate_proj.out_features != cfg_.moe_intermediate_size) {
-        std::fprintf(stderr,
-                     "[Loom][Hy4Flash] Routed expert L%u E%u shape mismatch: got [%d, %d], expected [%d, %d]\n",
-                     ex.layer_id, ex.expert_id, ex.gate_proj.out_features, ex.gate_proj.in_features,
-                     cfg_.moe_intermediate_size, cfg_.routed_expert_hidden_size);
-        return LOOM_ERR_IO;
-      }
-    }
     const int32_t vm_slots =
         shuttle_.compute_initial_expert_l1_slots(vram_used_bytes_, est_slot_bytes, total_moe_experts);
     if (!expert_cache_.init(active_num_layers_, static_cast<uint32_t>(cfg_.n_routed_experts),
@@ -426,6 +418,13 @@ LoomStatus Hy4FlashModel::load(const LoomEngineConfig& cfg) {
       std::fprintf(stderr, "[Loom][Hy4Flash] WARNING: GpuExpertCache init failed; falling back to CPU-only MoE\n");
     } else {
       initial_expert_slots_ = expert_cache_.capacity_slots();
+      // Reserve both DMA halves once. A failed wide allocation must never evict a usable narrow buffer.
+      if (dualbus_pct_ > 0 && copy_stream_ && expert_cache_.slot_bytes() > 0) {
+        const size_t pair_bytes = 2u * expert_cache_.slot_bytes();
+        if (!is_int4_moe_ || !d_l2_dualbus_buf_.alloc(kHy4Int4Wave * pair_bytes, &vram_used_bytes_)) {
+          d_l2_dualbus_buf_.alloc(kHy4DualBusWave * pair_bytes, &vram_used_bytes_);
+        }
+      }
       /* Wire Lazy-Exclusive Clean Shadow L2 callbacks between GpuExpertCache and Loom Shuttle! */
       shuttle_.set_l1_score_provider([this](uint32_t lid, uint32_t eid) -> float {
         return expert_cache_.expert_score(lid, eid);
@@ -773,19 +772,19 @@ LoomStatus Hy4FlashModel::parse_config_json(const std::string& model_dir) {
     const auto* v = get_root_or_text(key);
     dst = v && v->is_bool() && v->boolean();
   };
-  auto dfly_int = [&](const char* key, int32_t& dst, int32_t fallback = 0) {
+  auto dfly_int = [&](const char* key, int32_t& dst) {
     const auto* v = get_root_or_text(key);
     if (v && v->is_num() && std::isfinite(v->num()) &&
         v->num() >= static_cast<double>(std::numeric_limits<int32_t>::min()) &&
         v->num() <= static_cast<double>(std::numeric_limits<int32_t>::max())) {
       dst = static_cast<int32_t>(v->num());
     } else {
-      dst = fallback;
+      dst = 0;
     }
   };
   dfly_bool("dfly_enable_logit_correction", cfg_.dfly_enable_logit_correction);
   dfly_int("dfly_logit_correction_rank", cfg_.dfly_logit_correction_rank);
-  dfly_int("dfly_logit_correction_intermediate_size", cfg_.dfly_logit_correction_intermediate_size, 3072);
+  dfly_int("dfly_logit_correction_intermediate_size", cfg_.dfly_logit_correction_intermediate_size);
   dfly_int("dfly_logit_correction_num_slots", cfg_.dfly_logit_correction_num_slots);
   dfly_int("dfly_block_size", cfg_.dfly_block_size);
   dfly_bool("dfly_sample_from_anchor", cfg_.dfly_sample_from_anchor);

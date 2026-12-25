@@ -25,6 +25,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -198,7 +199,7 @@ struct Hy4Config {
   bool dfly_enable_hidden_correction = true;
   bool dfly_enable_logit_correction = false;
   int32_t dfly_logit_correction_rank = 0;
-  int32_t dfly_logit_correction_intermediate_size = 3072;
+  int32_t dfly_logit_correction_intermediate_size = 0;
   int32_t dfly_logit_correction_num_slots = 0;
   int32_t dfly_block_size = 0;
   bool dfly_sample_from_anchor = false;
@@ -213,6 +214,26 @@ struct Hy4Config {
 
   std::vector<bool> is_swa_layer;
   std::vector<bool> is_dense_mlp_layer;
+
+  LoomStatus validate_routed_experts(const blocks::SafetensorsLoader& loader) const {
+    const auto format = loader.stats().expert_quant_format;
+    if (format != blocks::ExpertQuantFormat::kNvfp4 && format != blocks::ExpertQuantFormat::kInt4G128) {
+      std::fprintf(stderr, "[Loom][Hy4Flash] Routed experts require NVFP4 or INT4-g128 (got format %u)\n",
+                   static_cast<unsigned>(format));
+      return LOOM_ERR_UNSUPPORTED_MODEL;
+    }
+    // Both tiers retain these descriptors. The loader already checked gate/up/down consistency.
+    for (const auto& ex : loader.expert_l3_sources()) {
+      if (ex.gate_proj.in_features != routed_expert_hidden_size || ex.gate_proj.out_features != moe_intermediate_size) {
+        std::fprintf(stderr,
+                     "[Loom][Hy4Flash] Routed expert L%u E%u shape mismatch: got [%d, %d], expected [%d, %d]\n",
+                     ex.layer_id, ex.expert_id, ex.gate_proj.out_features, ex.gate_proj.in_features,
+                     moe_intermediate_size, routed_expert_hidden_size);
+        return LOOM_ERR_IO;
+      }
+    }
+    return LOOM_OK;
+  }
 };
 
 struct LayerGraphEntry {
@@ -609,6 +630,8 @@ class Hy4FlashModel final : public ILoomModel {
   LoomStatus upload_stacked_bf16(const std::vector<std::string>& names, DevBuf& dst);
   LoomStatus upload_dense_linear(const std::string& name, DenseLinearWeight& dst, DevBuf& tmp_stage);
   LoomStatus upload_stacked_dense_linear(const std::vector<std::string>& names,
+                                         int32_t rows_per_matrix,
+                                         int32_t common_k,
                                          DenseLinearWeight& dst,
                                          DevBuf& tmp_stage);
   LoomStatus upload_kv_b_proj(const std::string& name,
@@ -1074,7 +1097,6 @@ class Hy4FlashModel final : public ILoomModel {
   blocks::EngramHasher engram_hasher_{};
   blocks::AsyncEngramPrefetcher engram_prefetcher_{};
   blocks::DFly2Drafter dfly_drafter_{};
-  int32_t int4_gemm_max_rows_ = 0;
   blocks::GpuExpertCache expert_cache_{};
   blocks::KvPrefixCache prefix_cache_{};
   memory::ShuttlePager shuttle_{};

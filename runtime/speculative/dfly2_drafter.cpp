@@ -270,27 +270,6 @@ LoomStatus DFly2Drafter::load(const SafetensorsLoader& loader,
     return LOOM_ERR_OOM_VRAM;
   }
 
-  // Prime the backend's lazy W4A8 activation scratch before any graph capture.
-  if (cfg_.enable_logit_correction) {
-    const Int4Weight* widest = &lc_gate_proj_;
-    void* input = d_cat_.ptr;
-    if (lc_down_proj_.k > widest->k) {
-      widest = &lc_down_proj_;
-      input = d_hc_mid_.ptr;
-    }
-    if (lc_out_proj_.k > widest->k) {
-      widest = &lc_out_proj_;
-      input = d_lc_low_.ptr;
-    }
-    if (loom_cuda_memset(nullptr, input, 0, static_cast<size_t>(widest->k) * 2) != 0 ||
-        hy4_ops_->int4_g128_gemm_bf16(nullptr, input, widest->packed.ptr, widest->scales.ptr,
-                                      1, 1, widest->k, true, 1.0f, 0.0f, d_hc_g_.ptr, nullptr) != 0 ||
-        loom_cuda_stream_sync(nullptr) != 0) {
-      reset();
-      return LOOM_ERR_CUDA;
-    }
-  }
-
   /* Pinned host tiny I/O buffers for single-DMA H2D and in-graph D2H ([toks | probs]). */
   if (!alloc_host_buf(h_ctrl_, ctrl_bytes) ||
       !alloc_host_buf(h_draft_tokens_, static_cast<size_t>(cfg_.num_speculative_tokens) * (sizeof(int32_t) + sizeof(float))) ||
@@ -1134,19 +1113,7 @@ LoomStatus DFly2Drafter::upload_int4_weight(const SafetensorsLoader& loader,
       scales->shape != std::vector<int64_t>{n, k / 128}) return LOOM_ERR_IO;
 
   if (const auto* shape = loader.find_tensor(prefix + ".weight_shape")) {
-    const void* raw = loader.tensor_mmap_ptr(shape->name);
-    if (!raw || shape->shape != std::vector<int64_t>{2}) return LOOM_ERR_IO;
-    if (shape->dtype == SafetensorDType::kI64) {
-      int64_t dims[2];
-      std::memcpy(dims, raw, sizeof(dims));
-      if (dims[0] != n || dims[1] != k) return LOOM_ERR_IO;
-    } else if (shape->dtype == SafetensorDType::kI32) {
-      int32_t dims[2];
-      std::memcpy(dims, raw, sizeof(dims));
-      if (dims[0] != n || dims[1] != k) return LOOM_ERR_IO;
-    } else {
-      return LOOM_ERR_IO;
-    }
+    if (!loader.matches_weight_shape(*shape, n, k)) return LOOM_ERR_IO;
   }
   LoomStatus st = upload_tensor(loader, packed->name, dst.packed);
   if (st != LOOM_OK) return st;
@@ -1297,27 +1264,29 @@ LoomStatus DFly2Drafter::upload_linear_weight(const SafetensorsLoader& loader,
     dst.is_fp8 = false;
     return LOOM_OK;
   }
-  if (use_fp8 && meta->dtype == SafetensorDType::kBF16 && meta->shape.size() == 2) {
+  if (!meta->is_bf16_matrix()) {
+    std::fprintf(stderr, "[Loom][DFly2] Expected BF16 matrix for %s\n", name.c_str());
+    return LOOM_ERR_IO;
+  }
+  if (use_fp8) {
     const int32_t n = static_cast<int32_t>(meta->shape[0]);
     const int32_t k = static_cast<int32_t>(meta->shape[1]);
     const size_t bf16_bytes = static_cast<size_t>(n) * static_cast<size_t>(k) * 2ULL;
-    if (n > 0 && k > 0 && static_cast<size_t>(meta->nbytes) == bf16_bytes) {
-      if (!staging.ensure(bf16_bytes) ||
-          !alloc_buf(dst.fp8.data, static_cast<size_t>(n) * static_cast<size_t>(k)) ||
-          !alloc_buf(dst.fp8.scales, static_cast<size_t>(n) * sizeof(float))) {
-        free_linear_weight(dst);
-        return LOOM_ERR_OOM_VRAM;
-      }
-      if (loom_cuda_memcpy_h2d(nullptr, staging.ptr, ptr, bf16_bytes) != 0 ||
-          hy4_ops_->quantize_bf16_to_fp8_rowwise(nullptr, staging.ptr, n, k, dst.fp8.data.ptr, static_cast<float*>(dst.fp8.scales.ptr)) != 0) {
-        free_linear_weight(dst);
-        return LOOM_ERR_CUDA;
-      }
-      dst.fp8.n = n;
-      dst.fp8.k = k;
-      dst.is_fp8 = true;
-      return LOOM_OK;
+    if (!staging.ensure(bf16_bytes) ||
+        !alloc_buf(dst.fp8.data, static_cast<size_t>(n) * static_cast<size_t>(k)) ||
+        !alloc_buf(dst.fp8.scales, static_cast<size_t>(n) * sizeof(float))) {
+      free_linear_weight(dst);
+      return LOOM_ERR_OOM_VRAM;
     }
+    if (loom_cuda_memcpy_h2d(nullptr, staging.ptr, ptr, bf16_bytes) != 0 ||
+        hy4_ops_->quantize_bf16_to_fp8_rowwise(nullptr, staging.ptr, n, k, dst.fp8.data.ptr, static_cast<float*>(dst.fp8.scales.ptr)) != 0) {
+      free_linear_weight(dst);
+      return LOOM_ERR_CUDA;
+    }
+    dst.fp8.n = n;
+    dst.fp8.k = k;
+    dst.is_fp8 = true;
+    return LOOM_OK;
   }
   dst.is_fp8 = false;
   return upload_tensor(loader, name, dst.bf16);
@@ -1340,9 +1309,11 @@ LoomStatus DFly2Drafter::upload_kv_b_proj(const SafetensorsLoader& loader,
   }
   const size_t expected_elems =
       static_cast<size_t>(num_heads) * static_cast<size_t>(qk_nope_dim + v_head_dim) * static_cast<size_t>(kv_rank);
+  if (meta->dtype != SafetensorDType::kBF16 || meta->nbytes != expected_elems * sizeof(uint16_t)) {
+    std::fprintf(stderr, "[Loom][DFly2] Invalid BF16 KV projection: %s\n", name.c_str());
+    return LOOM_ERR_IO;
+  }
   const bool can_fp8 = quantize_fp8 &&
-                       meta->dtype == SafetensorDType::kBF16 &&
-                       meta->nbytes == expected_elems * sizeof(uint16_t) &&
                        ((qk_nope_dim & 15) == 0) && ((kv_rank & 15) == 0);
   if (!can_fp8) {
     return upload_tensor(loader, name, dst.kv_b_proj);

@@ -54,6 +54,12 @@ struct TensorMeta {
   uint64_t data_offset_end = 0;
   uint64_t file_offset = 0; /* 8 + header_len + data_offset_begin */
   uint64_t nbytes = 0;
+
+  bool is_bf16_matrix() const {
+    return dtype == SafetensorDType::kBF16 && shape.size() == 2 &&
+           shape[0] > 0 && shape[0] <= INT32_MAX && shape[1] > 0 && shape[1] <= INT32_MAX &&
+           nbytes == static_cast<uint64_t>(shape[0]) * shape[1] * sizeof(uint16_t);
+  }
 };
 
 struct EngramShardView {
@@ -209,6 +215,7 @@ class SafetensorsLoader {
 
   /* Zero-copy mmap pointer for any tensor whose shard remains mapped (Engram, Attn, Norms, etc.). */
   const void* tensor_mmap_ptr(const std::string& name) const;
+  bool matches_weight_shape(const TensorMeta& meta, int64_t n, int64_t k) const;
 
   /* Zero-copy mmap views for Engram multi-head embedding tables. */
   const std::vector<EngramShardView>& engram_shards() const { return engram_shards_; }

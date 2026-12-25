@@ -83,7 +83,7 @@ bool parse_u32_strict(std::string_view sv, uint32_t& out) {
 using loom::runtime::JsonCursor;
 
 enum class ExpertProjKind : uint8_t { kNone = 0, kGate, kUp, kDown };
-enum class ExpertLeafKind : uint8_t { kNone = 0, kWeight, kWeightScale, kWeightScale2, kInputScale };
+enum class ExpertLeafKind : uint8_t { kNone = 0, kWeight, kWeightScale, kWeightScale2, kInputScale, kWeightShape };
 
 struct ParsedExpertTensor {
   uint32_t layer_id = 0;
@@ -130,6 +130,7 @@ bool parse_routed_expert_name(std::string_view name, uint32_t mtp_layer_base, Pa
   else if (proj_sv == "down_proj" || proj_sv == "w2") out.proj = ExpertProjKind::kDown;
   else return false;
   if (leaf_sv == "weight" || leaf_sv == "weight_packed") out.leaf = ExpertLeafKind::kWeight;
+  else if (leaf_sv == "weight_shape") out.leaf = ExpertLeafKind::kWeightShape;
   else if (leaf_sv == "weight_scale" || leaf_sv == "weight_scale_inv" || leaf_sv == "scale") out.leaf = ExpertLeafKind::kWeightScale;
   else if (leaf_sv == "weight_scale_2") out.leaf = ExpertLeafKind::kWeightScale2;
   else if (leaf_sv == "input_scale") out.leaf = ExpertLeafKind::kInputScale;
@@ -622,12 +623,31 @@ bool SafetensorsLoader::read_int4_scales_as_bf16(uint32_t shard_id, uint64_t off
   return true;
 }
 
+bool SafetensorsLoader::matches_weight_shape(const TensorMeta& meta, int64_t n, int64_t k) const {
+  if (meta.shape.size() != 1 || meta.shape[0] != 2) return false;
+  const void* raw = tensor_mmap_ptr(meta.name);
+  if (!raw) return false;
+  // Safetensors offsets need not be naturally aligned.
+  if (meta.dtype == SafetensorDType::kI64 && meta.nbytes == 2 * sizeof(int64_t)) {
+    int64_t dims[2];
+    std::memcpy(dims, raw, sizeof(dims));
+    return dims[0] == n && dims[1] == k;
+  }
+  if (meta.dtype == SafetensorDType::kI32 && meta.nbytes == 2 * sizeof(int32_t)) {
+    int32_t dims[2];
+    std::memcpy(dims, raw, sizeof(dims));
+    return dims[0] == n && dims[1] == k;
+  }
+  return false;
+}
+
 LoomStatus SafetensorsLoader::pack_routed_experts(const LoaderOptions& opts) {
   struct PendingProj {
     const TensorMeta* weight = nullptr;
     const TensorMeta* weight_scale = nullptr;
     const TensorMeta* weight_scale_2 = nullptr;
     const TensorMeta* input_scale = nullptr;
+    const TensorMeta* weight_shape = nullptr;
     /* Optional byte-slice overrides for stacked 3D expert tensors [E, M, stored K]. */
     bool sliced = false;
     uint64_t w_file_offset = 0;
@@ -675,6 +695,12 @@ LoomStatus SafetensorsLoader::pack_routed_experts(const LoaderOptions& opts) {
           return LOOM_ERR_IO;
         }
         proj->weight = &meta;
+      } else if (parsed.leaf == ExpertLeafKind::kWeightShape) {
+        if (proj->weight_shape) {
+          last_error_ = "Duplicate expert weight_shape: " + name;
+          return LOOM_ERR_IO;
+        }
+        proj->weight_shape = &meta;
       } else if (parsed.leaf == ExpertLeafKind::kWeightScale) proj->weight_scale = &meta;
       else if (parsed.leaf == ExpertLeafKind::kWeightScale2) proj->weight_scale_2 = &meta;
       else if (parsed.leaf == ExpertLeafKind::kInputScale) proj->input_scale = &meta;
@@ -734,7 +760,7 @@ LoomStatus SafetensorsLoader::pack_routed_experts(const LoaderOptions& opts) {
     auto slice = [experts](const TensorMeta* w, const TensorMeta* s, uint64_t index, int parts) {
       const uint64_t wb = w->nbytes / experts / parts;
       const uint64_t sb = s->nbytes / experts / parts;
-      return PendingProj{w, s, nullptr, nullptr, true,
+      return PendingProj{w, s, nullptr, nullptr, nullptr, true,
                          w->file_offset + index * wb, wb, w->shape[1] / parts, w->shape[2],
                          s->file_offset + index * sb, sb, s->shape[1] / parts, s->shape[2]};
     };
@@ -779,8 +805,8 @@ LoomStatus SafetensorsLoader::pack_routed_experts(const LoaderOptions& opts) {
   auto plan_proj = [&](size_t expert_idx, uint8_t proj_idx, uint64_t slot_start, const PendingProj& src,
                        PackedProjView& dst, ExpertProjL3& dst_l3) -> LoomStatus {
     if (!src.weight && !src.weight_scale) {
-      if (src.weight_scale_2 || src.input_scale) {
-        last_error_ = "Incomplete expert projection (orphaned scalar scale without weight/weight_scale)";
+      if (src.weight_scale_2 || src.input_scale || src.weight_shape) {
+        last_error_ = "Incomplete expert projection (orphaned metadata without weight/weight_scale)";
         return LOOM_ERR_IO;
       }
       dst.present = false;
@@ -895,6 +921,11 @@ LoomStatus SafetensorsLoader::pack_routed_experts(const LoaderOptions& opts) {
       } else {
         qfmt = is_mxfp4 ? ExpertQuantFormat::kMxfp4 : ExpertQuantFormat::kNvfp4;
       }
+    }
+
+    if (src.weight_shape && !matches_weight_shape(*src.weight_shape, out_n, in_k)) {
+      last_error_ = "Invalid or mismatched expert weight_shape: " + src.weight_shape->name;
+      return LOOM_ERR_IO;
     }
 
     dst.present = true;

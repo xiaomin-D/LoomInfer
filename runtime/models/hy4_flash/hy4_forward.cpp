@@ -760,10 +760,9 @@ LoomStatus Hy4FlashModel::forward_seq_multi(SeqState& seq,
   if (!is_prefill && is_int4_moe_ && decode_regrow_pending_) {
     decode_regrow_pending_ = false;
     const auto& hw = shuttle_.hw();
-    if (!hw.unified_memory && !hw.simulated_vram_cap && hw.l1_budget_bytes >= (24ULL << 30) &&
+    if (!hw.unified_memory && !hw.simulated_vram_cap && hw.l1_total_bytes >= memory::ShuttleProfile::kLargeVramThreshold &&
         expert_cache_.capacity_slots() < initial_expert_slots_) {
-      /* Keep persistent Path B prefill staging allocated across consecutive requests so the next
-       * request's prefill does not re-allocate 222.8 MiB and trigger Elastic L1 Reclaim churn. */
+      // Restore up to the initial expert capacity after accounting for retained Path B staging.
       shuttle_.reclaim_idle_l1_to_experts(expert_cache_, vram_used_bytes_, initial_expert_slots_,
                                          /*active_decode=*/true);
     }

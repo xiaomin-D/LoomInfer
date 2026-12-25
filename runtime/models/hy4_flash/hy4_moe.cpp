@@ -19,6 +19,7 @@ void Hy4FlashModel::reserve_moe_host_scratch() {
   /* Pre-reserve run_gpu_grouped_experts descriptor, fallback pointer/scale, and MoE wave host
    * vectors to upper bound E so they perform 0 reallocations even on first larger group count G. */
   moe_grouped_scratch_.reserve_groups(max_groups);
+  if (is_int4_moe_) moe_grouped_scratch_.reserve_int4_decode(max_groups, decode_rows);
 
   moe_hit_pack_.views.reserve(max_groups);
   moe_hit_pack_.offsets.reserve(max_groups + 1u);
@@ -181,12 +182,6 @@ LoomStatus Hy4FlashModel::run_gpu_grouped_experts(void* stream,
   }
 
   if (is_int4_moe_) {
-    if (!hy4_ops_->int4_g128_gemm_bf16) return LOOM_ERR_UNSUPPORTED_MODEL;
-    // W4A8 GEMMs share lazy activation scratch with the logit correction head.
-    // A larger expert batch can replace the pointer captured by the drafter.
-    if (cpu_emulate_w4a4_ && max_me > int4_gemm_max_rows_ && dfly_drafter_.uses_logit_correction()) {
-      dfly_drafter_.invalidate_graphs();
-    }
     void* deq_scratch = nullptr;
     if (max_me > 8) {
       const size_t need_deq = static_cast<size_t>(I_DIM) * static_cast<size_t>(L_DIM) * sizeof(uint16_t);
@@ -231,7 +226,6 @@ LoomStatus Hy4FlashModel::run_gpu_grouped_experts(void* stream,
         return LOOM_ERR_CUDA;
       }
     }
-    int4_gemm_max_rows_ = std::max(int4_gemm_max_rows_, max_me);
   } else {
     const bool same_gate_up_in = moe_grouped_scratch_.populate_grouped(views);
 
@@ -597,6 +591,10 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
   std::sort(misses.begin(), misses.end(), by_eid);
 
   const size_t total_active_experts = gpu_hits.size() + misses.size();
+  if (is_int4_moe_ && T > 8) {
+    // Cover every pack before launching CPU workers, including split prefill experts.
+    moe_grouped_scratch_.reserve_int4_decode(static_cast<size_t>(cfg_.n_routed_experts), topk_cnt);
+  }
   const double avg_toks_per_exp =
       (total_active_experts > 0) ? (static_cast<double>(topk_cnt) / static_cast<double>(total_active_experts)) : 0.0;
   const bool want_path_b = !misses.empty() && ((avg_toks_per_exp > 8.0) || (T >= path_b_min_t_));
@@ -881,18 +879,9 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
         hy4_ops_->struct_size >= sizeof(LoomExtHy4Ops) && hy4_ops_->int4_g128_decode_layer_f64 &&
         hy4_ops_->int4_g128_decode_moe_f64 && hy4_ops_->int4_g128_decode_moe_set_f64;
     const int32_t layer_tokens = layer_w4a8 ? T : 0;
-    size_t k_wave = layer_w4a8 ? kHy4Int4Wave : kHy4DualBusWave;
-    const auto reserve_waves = [&]() {
-      const size_t bytes = 2u * expert_cache_.slot_bytes();
-      if (d_l2_dualbus_buf_.alloc(k_wave * bytes, &vram_used_bytes_)) return true;
-      if (k_wave == kHy4DualBusWave) return false;
-      // Keep the calibrated split usable on devices that only fit 2x4.
-      k_wave = kHy4DualBusWave;
-      return d_l2_dualbus_buf_.alloc(k_wave * bytes, &vram_used_bytes_);
-    };
-    const bool allow_dualbus =
-        has_l2_hits && (moe_l2_hit_idxs_.size() >= 2u) && (copy_stream_ != nullptr) &&
-        (dualbus_pct_ > 0) && (expert_cache_.slot_bytes() > 0ULL) && reserve_waves();
+    const bool wide_wave = layer_w4a8 && d_l2_dualbus_buf_.bytes >= 2u * kHy4Int4Wave * expert_cache_.slot_bytes();
+    const size_t k_wave = wide_wave ? kHy4Int4Wave : kHy4DualBusWave;
+    const bool allow_dualbus = has_l2_hits && moe_l2_hit_idxs_.size() >= 2u && d_l2_dualbus_buf_.ptr;
     if (allow_dualbus) {
       const size_t n_l2 = moe_l2_hit_idxs_.size();
       auto& order = moe_dualbus_order_;
@@ -966,10 +955,6 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
     }
     const size_t n_waves = (n_gpu_l2 + k_wave - 1u) / k_wave;
     moe_gpu_l2_views_.resize(n_gpu_l2);
-    moe_dualbus_swizzles_[0].reserve(k_wave);
-    moe_dualbus_swizzles_[1].reserve(k_wave);
-    moe_wave_pack_.views.reserve(k_wave);
-    moe_wave_pack_.offsets.reserve(k_wave + 1u);
     moe_wave_pack_.row_to_tok.reserve(topk_cnt);
     moe_wave_pack_.row_weights.reserve(topk_cnt);
     if (has_gpu_hits || !la_hit_views.empty() || has_gpu_l2) {

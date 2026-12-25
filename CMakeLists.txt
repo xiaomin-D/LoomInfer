@@ -313,7 +313,7 @@ if(LOOM_BUILD_TESTS)
       add_test(NAME cuda_int4_fp8block COMMAND test_cuda_int4_fp8block)
       set_tests_properties(cuda_int4_fp8block PROPERTIES LABELS "gpu")
     else()
-      message(STATUS "[Loom] Skipping CUDA-compiled test_cuda_nvfp4_gemm.cu (no nvcc; C++ CUDA runtime tests remain enabled)")
+      message(STATUS "[Loom] Skipping test_cuda_nvfp4_gemm.cu and test_cuda_int4_fp8block.cu (no nvcc, C++ CUDA runtime tests remain enabled)")
     endif()
 
     add_executable(test_cuda_layer_ops tests/test_cuda_layer_ops.cpp)

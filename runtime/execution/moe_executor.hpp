@@ -486,11 +486,16 @@ struct GroupedNvfp4HostScratch {
     }
   }
 
+  void reserve_int4_decode(size_t groups, size_t rows) {
+    // Each expert needs at most one partial descriptor plus its full eight-row chunks.
+    int4_decode_descs.reserve(std::min(rows, groups + rows / 8u));
+  }
+
   void populate_int4_decode(const std::vector<blocks::GpuExpertView>& views,
                             const std::vector<int32_t>& offsets) {
     const size_t G = views.size();
     int4_decode_descs.clear();
-    if (int4_decode_descs.capacity() < G) int4_decode_descs.reserve(G);
+    if (G) reserve_int4_decode(G, static_cast<size_t>(offsets[G]));
     for (size_t g = 0; g < G; ++g) {
       const auto& v = views[g];
       const int32_t r0 = offsets[g];

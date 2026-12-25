@@ -137,7 +137,7 @@ typedef struct LoomInt4DecodeMoeDesc {
   const int32_t* h_row_to_tok;
   const float* h_row_weights;
   int32_t total_rows;
-  int32_t num_tokens;          /* Used by int4_g128_decode_moe_set_f64 */
+  int32_t num_tokens;          /* When > 0, both set and add validate every token index against this bound. */
   int32_t hidden_dim;
   int32_t inter_dim;
   float swiglu_limit;
@@ -222,10 +222,13 @@ typedef struct LoomExtHy4Ops {
   int32_t (*int4_g128_decode_moe_set_f64)(void* stream, const LoomInt4DecodeMoeDesc* desc);
   int32_t (*dfly_confidence_sigmoid_bf16)(void* stream, const void* hidden_bf16, const void* lc_low_bf16_opt, const void* proj_w_bf16, const void* proj_b_bf16_opt, int32_t hidden_dim, int32_t lc_rank, float* out_prob_f32);
   /* Optional W4A8 layer sequence on one stream. First group quantizes all
-   * num_tokens (1..8), clears completion_counts[96] and sets the output.
-   * Subsequent groups reuse the unchanged x scratch and counts and add.
-   * split_row > 0 retains two separately accumulated FP64 partials in
-   * one inline wave. Use 0 for a single partial. */
+   * num_tokens (1..8), clears LOOM_HY4_INT4_COMPLETION_COUNT uint32_t
+   * counters in completion_counts and sets the output. Subsequent groups
+   * reuse the unchanged x scratch and counters and add to the output.
+   * total_rows <= 0 or split_row outside [0, total_rows) returns -1.
+   * Use split_row = 0 for one FP64 partial. A nonzero split retains two
+   * separately accumulated partials and requires the inline limits of
+   * <= LOOM_HY4_INT4_COMPLETION_COUNT experts and <= 128 rows, else -1. */
   int32_t (*int4_g128_decode_layer_f64)(void* stream, const LoomInt4DecodeMoeDesc* desc, bool first_group, uint32_t* completion_counts, int32_t split_row);
 } LoomExtHy4Ops;
 
