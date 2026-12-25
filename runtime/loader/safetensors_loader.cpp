@@ -1,6 +1,7 @@
 #include "loader/safetensors_loader.hpp"
 
 #include "execution/workspace.hpp"
+#include "runtime/gpu_types.hpp"
 #include "runtime/json_cursor.hpp"
 #include "runtime/tuning_config.hpp"
 #include "loom_device_ops.h"
@@ -82,7 +83,7 @@ bool parse_u32_strict(std::string_view sv, uint32_t& out) {
 using loom::runtime::JsonCursor;
 
 enum class ExpertProjKind : uint8_t { kNone = 0, kGate, kUp, kDown };
-enum class ExpertLeafKind : uint8_t { kNone = 0, kWeight, kWeightScale, kWeightScale2, kInputScale };
+enum class ExpertLeafKind : uint8_t { kNone = 0, kWeight, kWeightScale, kWeightScale2, kInputScale, kWeightShape };
 
 struct ParsedExpertTensor {
   uint32_t layer_id = 0;
@@ -128,7 +129,8 @@ bool parse_routed_expert_name(std::string_view name, uint32_t mtp_layer_base, Pa
   else if (proj_sv == "up_proj" || proj_sv == "w3") out.proj = ExpertProjKind::kUp;
   else if (proj_sv == "down_proj" || proj_sv == "w2") out.proj = ExpertProjKind::kDown;
   else return false;
-  if (leaf_sv == "weight") out.leaf = ExpertLeafKind::kWeight;
+  if (leaf_sv == "weight" || leaf_sv == "weight_packed") out.leaf = ExpertLeafKind::kWeight;
+  else if (leaf_sv == "weight_shape") out.leaf = ExpertLeafKind::kWeightShape;
   else if (leaf_sv == "weight_scale" || leaf_sv == "weight_scale_inv" || leaf_sv == "scale") out.leaf = ExpertLeafKind::kWeightScale;
   else if (leaf_sv == "weight_scale_2") out.leaf = ExpertLeafKind::kWeightScale2;
   else if (leaf_sv == "input_scale") out.leaf = ExpertLeafKind::kInputScale;
@@ -145,10 +147,14 @@ struct ParsedStackedExpertTensor {
 bool parse_stacked_expert_name(std::string_view name, uint32_t mtp_layer_base, ParsedStackedExpertTensor& out) {
   std::string_view rest;
   if (!strip_layer_prefix(name, mtp_layer_base, out.layer_id, rest) || !strip_experts_mid(rest)) return false;
-  if (rest == "gate_up_proj" || rest == "gate_up_proj.weight") { out.is_down = false; out.is_scale = false; return true; }
+  if (rest == "gate_up_proj_packed" || rest == "gate_up_proj" || rest == "gate_up_proj.weight") {
+    out.is_down = false; out.is_scale = false; return true;
+  }
   if (rest == "gate_up_proj_scale_inv" || rest == "gate_up_proj.weight_scale_inv" ||
       rest == "gate_up_proj_scale" || rest == "gate_up_proj.weight_scale") { out.is_down = false; out.is_scale = true; return true; }
-  if (rest == "down_proj" || rest == "down_proj.weight") { out.is_down = true; out.is_scale = false; return true; }
+  if (rest == "down_proj_packed" || rest == "down_proj" || rest == "down_proj.weight") {
+    out.is_down = true; out.is_scale = false; return true;
+  }
   if (rest == "down_proj_scale_inv" || rest == "down_proj.weight_scale_inv" ||
       rest == "down_proj_scale" || rest == "down_proj.weight_scale") { out.is_down = true; out.is_scale = true; return true; }
   return false;
@@ -594,13 +600,55 @@ LoomStatus SafetensorsLoader::build_engram_views() {
   return LOOM_OK;
 }
 
+bool SafetensorsLoader::read_int4_scales_as_bf16(uint32_t shard_id, uint64_t offset, uint64_t raw_bytes,
+                                                 SafetensorDType dtype, uint8_t* dst,
+                                                 uint8_t* bounce, size_t bounce_cap) const {
+  /* F32 may be wider than the destination. Never read it directly into a BF16 frame. */
+  uint8_t buf[16384];
+  const size_t width = safetensor_dtype_size(dtype);
+  if (!dst || (dtype != SafetensorDType::kF16 && dtype != SafetensorDType::kF32) || raw_bytes % width) return false;
+  auto* out = reinterpret_cast<uint16_t*>(dst);
+  while (raw_bytes) {
+    const size_t n = std::min<uint64_t>(sizeof(buf), raw_bytes);
+    if (!pal::pread_direct_unaligned(shard_direct_fd(shard_id), shard_fd(shard_id), buf, n, offset,
+                                     bounce, bounce_cap)) return false;
+    for (size_t i = 0; i < n; i += width) {
+      const float value = dtype == SafetensorDType::kF32 ? read_le_f32(buf + i)
+                          : decode_f16_u16_le(buf[i] | (buf[i + 1] << 8));
+      *out++ = runtime::f32_to_bf16_rn_host(value);
+    }
+    offset += n;
+    raw_bytes -= n;
+  }
+  return true;
+}
+
+bool SafetensorsLoader::matches_weight_shape(const TensorMeta& meta, int64_t n, int64_t k) const {
+  if (meta.shape.size() != 1 || meta.shape[0] != 2) return false;
+  const void* raw = tensor_mmap_ptr(meta.name);
+  if (!raw) return false;
+  // Safetensors offsets need not be naturally aligned.
+  if (meta.dtype == SafetensorDType::kI64 && meta.nbytes == 2 * sizeof(int64_t)) {
+    int64_t dims[2];
+    std::memcpy(dims, raw, sizeof(dims));
+    return dims[0] == n && dims[1] == k;
+  }
+  if (meta.dtype == SafetensorDType::kI32 && meta.nbytes == 2 * sizeof(int32_t)) {
+    int32_t dims[2];
+    std::memcpy(dims, raw, sizeof(dims));
+    return dims[0] == n && dims[1] == k;
+  }
+  return false;
+}
+
 LoomStatus SafetensorsLoader::pack_routed_experts(const LoaderOptions& opts) {
   struct PendingProj {
     const TensorMeta* weight = nullptr;
     const TensorMeta* weight_scale = nullptr;
     const TensorMeta* weight_scale_2 = nullptr;
     const TensorMeta* input_scale = nullptr;
-    /* Optional byte-slice overrides for stacked 3D FP8 expert tensors [E, M, K]. */
+    const TensorMeta* weight_shape = nullptr;
+    /* Optional byte-slice overrides for stacked 3D expert tensors [E, M, stored K]. */
     bool sliced = false;
     uint64_t w_file_offset = 0;
     uint64_t w_nbytes = 0;
@@ -627,7 +675,6 @@ LoomStatus SafetensorsLoader::pack_routed_experts(const LoaderOptions& opts) {
 
   std::map<uint64_t, PendingExpert> pending;
   std::map<uint32_t, PendingStackedLayer> stacked_layers;
-  std::unordered_set<std::string_view> packed_tensor_names;
 
   for (const auto& [name, meta] : tensors_) {
     ParsedExpertTensor parsed{};
@@ -642,77 +689,93 @@ LoomStatus SafetensorsLoader::pack_routed_experts(const LoaderOptions& opts) {
       else if (parsed.proj == ExpertProjKind::kUp) proj = &pe.up;
       else if (parsed.proj == ExpertProjKind::kDown) proj = &pe.down;
 
-      if (parsed.leaf == ExpertLeafKind::kWeight) proj->weight = &meta;
-      else if (parsed.leaf == ExpertLeafKind::kWeightScale) proj->weight_scale = &meta;
+      if (parsed.leaf == ExpertLeafKind::kWeight) {
+        if (proj->weight || (name.ends_with(".weight_packed") && meta.dtype != SafetensorDType::kI32)) {
+          last_error_ = "Duplicate or invalid packed expert weight: " + name;
+          return LOOM_ERR_IO;
+        }
+        proj->weight = &meta;
+      } else if (parsed.leaf == ExpertLeafKind::kWeightShape) {
+        if (proj->weight_shape) {
+          last_error_ = "Duplicate expert weight_shape: " + name;
+          return LOOM_ERR_IO;
+        }
+        proj->weight_shape = &meta;
+      } else if (parsed.leaf == ExpertLeafKind::kWeightScale) proj->weight_scale = &meta;
       else if (parsed.leaf == ExpertLeafKind::kWeightScale2) proj->weight_scale_2 = &meta;
       else if (parsed.leaf == ExpertLeafKind::kInputScale) proj->input_scale = &meta;
 
-      packed_tensor_names.insert(name);
       continue;
     }
 
     ParsedStackedExpertTensor st_parsed{};
     if (parse_stacked_expert_name(name, opts.mtp_expert_layer_base, st_parsed) &&
-        ((!st_parsed.is_scale && meta.dtype == SafetensorDType::kF8_E4M3 && meta.shape.size() == 3) ||
-         (st_parsed.is_scale && (meta.dtype == SafetensorDType::kF32 || meta.dtype == SafetensorDType::kBF16 ||
-                                 meta.dtype == SafetensorDType::kF16) && meta.shape.size() == 3))) {
+        (name.ends_with("_packed") ||
+         (meta.shape.size() == 3 && (st_parsed.is_scale || meta.dtype == SafetensorDType::kF8_E4M3)))) {
+      if (name.ends_with("_packed") && (meta.dtype != SafetensorDType::kI32 || meta.shape.size() != 3)) {
+        last_error_ = "Expected stacked I32 [E, N, K/8] for " + name;
+        return LOOM_ERR_IO;
+      }
       auto& sl = stacked_layers[st_parsed.layer_id];
-      if (!st_parsed.is_down && !st_parsed.is_scale) sl.gu_w = &meta;
-      else if (!st_parsed.is_down && st_parsed.is_scale) sl.gu_s = &meta;
-      else if (st_parsed.is_down && !st_parsed.is_scale) sl.dn_w = &meta;
-      else sl.dn_s = &meta;
-      packed_tensor_names.insert(name);
+      auto& target = st_parsed.is_down ? (st_parsed.is_scale ? sl.dn_s : sl.dn_w)
+                                       : (st_parsed.is_scale ? sl.gu_s : sl.gu_w);
+      if (target) {
+        last_error_ = "Duplicate stacked expert tensor: " + name;
+        return LOOM_ERR_IO;
+      }
+      target = &meta;
       continue;
     }
 
     shards_[meta.shard_id].has_non_packed_tensors = true;
   }
 
-  /* Expand stacked 3D FP8 layers into per-expert byte slices (compatible with Full-Slab AND L3 O_DIRECT!). */
-  if (pending.empty() && !stacked_layers.empty()) {
-    for (const auto& [layer_id, sl] : stacked_layers) {
-      if (!sl.gu_w || !sl.gu_s || !sl.dn_w || !sl.dn_s) continue;
-      const int64_t E = sl.gu_w->shape[0];
-      const int64_t two_I = sl.gu_w->shape[1];
-      const int64_t D = sl.gu_w->shape[2];
-      if (E <= 0 || (two_I & 1) != 0 || D <= 0 || sl.dn_w->shape[0] != E ||
-          sl.dn_w->shape[1] != D || sl.dn_w->shape[2] != (two_I / 2)) {
-        last_error_ = "Invalid stacked 3D FP8 expert shape in layer " + std::to_string(layer_id);
-        return LOOM_ERR_IO;
-      }
-      const int64_t I = two_I / 2;
-      if (sl.gu_s->shape[0] != E || sl.dn_s->shape[0] != E || (sl.gu_s->shape[1] & 1) != 0) {
-        last_error_ = "Invalid stacked 3D FP8 expert scale shape in layer " + std::to_string(layer_id);
-        return LOOM_ERR_IO;
-      }
-      const int64_t sI = sl.gu_s->shape[1] / 2;
-      const int64_t sD_gu = sl.gu_s->shape[2];
-      const int64_t sD_dn = sl.dn_s->shape[1];
-      const int64_t sI_dn = sl.dn_s->shape[2];
-      const uint64_t s_elem_gu = safetensor_dtype_size(sl.gu_s->dtype);
-      const uint64_t s_elem_dn = safetensor_dtype_size(sl.dn_s->dtype);
-      const uint64_t w_gu_slice = static_cast<uint64_t>(I * D);
-      const uint64_t s_gu_slice = static_cast<uint64_t>(sI * sD_gu) * s_elem_gu;
-      const uint64_t w_dn_slice = static_cast<uint64_t>(D * I);
-      const uint64_t s_dn_slice = static_cast<uint64_t>(sD_dn * sI_dn) * s_elem_dn;
+  /* Keep stored K in each slice. Only shape validation and plan_proj use logical K. */
+  for (const auto& [layer_id, sl] : stacked_layers) {
+    const bool int4 = (sl.gu_w && sl.gu_w->dtype == SafetensorDType::kI32) ||
+                      (sl.dn_w && sl.dn_w->dtype == SafetensorDType::kI32);
+    if (!sl.gu_w || !sl.gu_s || !sl.dn_w || !sl.dn_s) {
+      if (!int4) continue;
+      last_error_ = "Incomplete stacked INT4 experts in layer " + std::to_string(layer_id);
+      return LOOM_ERR_IO;
+    }
+    const int64_t pack = int4 ? 8 : 1;
+    const int64_t experts = sl.gu_w->shape[0];
+    const int64_t rows = sl.gu_w->shape[1];
+    const int64_t hidden = sl.dn_w->shape[1];
+    if (sl.gu_w->dtype != sl.dn_w->dtype || experts <= 0 || experts > UINT32_MAX ||
+        rows <= 0 || rows % (2 * pack) != 0 || hidden <= 0 || hidden % pack != 0 ||
+        sl.gu_w->shape[2] != hidden / pack || sl.dn_w->shape[0] != experts ||
+        sl.dn_w->shape[2] != rows / (2 * pack)) {
+      last_error_ = "Invalid stacked expert shape in layer " + std::to_string(layer_id);
+      return LOOM_ERR_IO;
+    }
+    /* plan_proj checks the group dimensions for both stacked and unfused projections. */
+    if (sl.gu_s->shape[0] != experts || sl.dn_s->shape[0] != experts || sl.gu_s->shape[1] % 2 != 0) {
+      last_error_ = "Invalid stacked expert scale shape in layer " + std::to_string(layer_id);
+      return LOOM_ERR_IO;
+    }
 
-      auto set_slice = [](PendingProj& p, const TensorMeta* wm, const TensorMeta* sm,
-                          uint64_t w_off, uint64_t w_nb, int64_t w0, int64_t w1,
-                          uint64_t s_off, uint64_t s_nb, int64_t s0, int64_t s1) {
-        p = {wm, sm, nullptr, nullptr, true, w_off, w_nb, w0, w1, s_off, s_nb, s0, s1};
-      };
-      for (int64_t e = 0; e < E; ++e) {
-        const auto eu = static_cast<uint64_t>(e);
-        auto& pe = pending[expert_key(layer_id, static_cast<uint32_t>(e))];
-        pe.layer_id = layer_id;
-        pe.expert_id = static_cast<uint32_t>(e);
-        const uint64_t gw_off = sl.gu_w->file_offset + eu * (2u * w_gu_slice);
-        const uint64_t gs_off = sl.gu_s->file_offset + eu * (2u * s_gu_slice);
-        set_slice(pe.gate, sl.gu_w, sl.gu_s, gw_off, w_gu_slice, I, D, gs_off, s_gu_slice, sI, sD_gu);
-        set_slice(pe.up, sl.gu_w, sl.gu_s, gw_off + w_gu_slice, w_gu_slice, I, D, gs_off + s_gu_slice, s_gu_slice, sI, sD_gu);
-        set_slice(pe.down, sl.dn_w, sl.dn_s, sl.dn_w->file_offset + eu * w_dn_slice, w_dn_slice, D, I,
-                  sl.dn_s->file_offset + eu * s_dn_slice, s_dn_slice, sD_dn, sI_dn);
+    /* The header parser already checked each tensor's byte count against its dtype and shape. */
+    auto slice = [experts](const TensorMeta* w, const TensorMeta* s, uint64_t index, int parts) {
+      const uint64_t wb = w->nbytes / experts / parts;
+      const uint64_t sb = s->nbytes / experts / parts;
+      return PendingProj{w, s, nullptr, nullptr, nullptr, true,
+                         w->file_offset + index * wb, wb, w->shape[1] / parts, w->shape[2],
+                         s->file_offset + index * sb, sb, s->shape[1] / parts, s->shape[2]};
+    };
+    for (uint32_t e = 0; e < experts; ++e) {
+      auto [it, inserted] = pending.try_emplace(expert_key(layer_id, e));
+      if (!inserted) {
+        last_error_ = "Duplicate stacked and unfused experts in layer " + std::to_string(layer_id);
+        return LOOM_ERR_IO;
       }
+      auto& pe = it->second;
+      pe.layer_id = layer_id;
+      pe.expert_id = e;
+      pe.gate = slice(sl.gu_w, sl.gu_s, 2ULL * e, 2);
+      pe.up = slice(sl.gu_w, sl.gu_s, 2ULL * e + 1, 2);
+      pe.down = slice(sl.dn_w, sl.dn_s, e, 1);
     }
   }
 
@@ -729,6 +792,7 @@ LoomStatus SafetensorsLoader::pack_routed_experts(const LoaderOptions& opts) {
     uint8_t scalar_proj_idx = 0;  /* 0=gate, 1=up, 2=down */
     uint8_t scalar_kind = 0;      /* 0=slab tensor, 1=weight_scale_2, 2=input_scale */
     SafetensorDType expand_to_f32_dtype = SafetensorDType::kUnknown;
+    SafetensorDType convert_to_bf16_dtype = SafetensorDType::kUnknown;
   };
   std::vector<CopyOp> copy_ops;
   copy_ops.reserve(pending.size() * 12);
@@ -741,8 +805,8 @@ LoomStatus SafetensorsLoader::pack_routed_experts(const LoaderOptions& opts) {
   auto plan_proj = [&](size_t expert_idx, uint8_t proj_idx, uint64_t slot_start, const PendingProj& src,
                        PackedProjView& dst, ExpertProjL3& dst_l3) -> LoomStatus {
     if (!src.weight && !src.weight_scale) {
-      if (src.weight_scale_2 || src.input_scale) {
-        last_error_ = "Incomplete expert projection (orphaned scalar scale without weight/weight_scale)";
+      if (src.weight_scale_2 || src.input_scale || src.weight_shape) {
+        last_error_ = "Incomplete expert projection (orphaned metadata without weight/weight_scale)";
         return LOOM_ERR_IO;
       }
       dst.present = false;
@@ -757,13 +821,13 @@ LoomStatus SafetensorsLoader::pack_routed_experts(const LoaderOptions& opts) {
                            src.weight_scale->dtype == SafetensorDType::kF8_E4M3);
     const bool is_mxfp4 = ((src.weight->dtype == SafetensorDType::kI8 || src.weight->dtype == SafetensorDType::kU8) &&
                            src.weight_scale->dtype == SafetensorDType::kF8_E8M0);
-    const bool is_fp8 = (src.weight->dtype == SafetensorDType::kF8_E4M3 &&
-                         (src.weight_scale->dtype == SafetensorDType::kF32 ||
-                          src.weight_scale->dtype == SafetensorDType::kBF16 ||
-                          src.weight_scale->dtype == SafetensorDType::kF16));
-    if (!is_nvfp4 && !is_mxfp4 && !is_fp8) {
-      last_error_ = "Unsupported expert dtype (expected NVFP4 U8+E4M3, MXFP4 I8/U8+E8M0, or FP8 E4M3+F32/BF16/F16): " +
-                    src.weight->name;
+    const auto scale_dtype = src.weight_scale->dtype;
+    const bool float_scale = scale_dtype == SafetensorDType::kF32 || scale_dtype == SafetensorDType::kBF16 ||
+                             scale_dtype == SafetensorDType::kF16;
+    const bool is_fp8 = src.weight->dtype == SafetensorDType::kF8_E4M3 && float_scale;
+    const bool is_int4 = src.weight->dtype == SafetensorDType::kI32 && float_scale;
+    if (!is_nvfp4 && !is_mxfp4 && !is_fp8 && !is_int4) {
+      last_error_ = "Unsupported expert dtype (expected NVFP4, MXFP4, FP8 or INT4-g128): " + src.weight->name;
       return LOOM_ERR_UNSUPPORTED_MODEL;
     }
 
@@ -832,28 +896,36 @@ LoomStatus SafetensorsLoader::pack_routed_experts(const LoaderOptions& opts) {
         expand_dt = src.weight_scale->dtype;
       }
     } else {
-      if (src.weight->shape.size() != 2 || src.weight_scale->shape.size() != 2) {
-        last_error_ = "Expected 2D tensors for FP4 expert projection: " + src.weight->name;
+      if (!src.sliced && (src.weight->shape.size() != 2 || src.weight_scale->shape.size() != 2)) {
+        last_error_ = "Expected 2D tensors for packed expert projection: " + src.weight->name;
         return LOOM_ERR_IO;
       }
-      out_n = src.weight->shape[0];
-      const int64_t packed_k = src.weight->shape[1];
-      if (out_n <= 0 || packed_k <= 0 ||
-          out_n > std::numeric_limits<int32_t>::max() ||
-          packed_k > std::numeric_limits<int32_t>::max() / 2) {
-        last_error_ = "Invalid FP4 weight dimensions for " + src.weight->name;
+      out_n = src.sliced ? src.w_shape0 : src.weight->shape[0];
+      const int64_t packed_k = src.sliced ? src.w_shape1 : src.weight->shape[1];
+      const int64_t s_n = src.sliced ? src.s_shape0 : src.weight_scale->shape[0];
+      const int64_t s_k = src.sliced ? src.s_shape1 : src.weight_scale->shape[1];
+      const int64_t pack = is_int4 ? 8 : 2;
+      if (out_n <= 0 || packed_k <= 0 || out_n > INT32_MAX || packed_k > INT32_MAX / pack) {
+        last_error_ = "Invalid packed expert dimensions for " + src.weight->name;
         return LOOM_ERR_IO;
       }
-      in_k = packed_k * 2;
-      const int64_t group_sz = is_mxfp4 ? 32 : 16;
-      if ((in_k % group_sz) != 0 ||
-          src.weight_scale->shape[0] != out_n || src.weight_scale->shape[1] != (in_k / group_sz)) {
-        last_error_ = "Mismatched FP4 weight/scale shapes for " + src.weight->name;
+      in_k = packed_k * pack;
+      scale_bk = is_int4 ? 128 : (is_mxfp4 ? 32 : 16);
+      if (in_k % scale_bk != 0 || s_n != out_n || s_k != in_k / scale_bk) {
+        last_error_ = "Mismatched packed weight/scale shapes for " + src.weight->name;
         return LOOM_ERR_IO;
       }
-      scale_bm = 1;
-      scale_bk = static_cast<int32_t>(group_sz);
-      qfmt = is_mxfp4 ? ExpertQuantFormat::kMxfp4 : ExpertQuantFormat::kNvfp4;
+      if (is_int4) {
+        qfmt = ExpertQuantFormat::kInt4G128;
+        s_slab_bytes = static_cast<uint64_t>(s_n * s_k) * sizeof(uint16_t);
+      } else {
+        qfmt = is_mxfp4 ? ExpertQuantFormat::kMxfp4 : ExpertQuantFormat::kNvfp4;
+      }
+    }
+
+    if (src.weight_shape && !matches_weight_shape(*src.weight_shape, out_n, in_k)) {
+      last_error_ = "Invalid or mismatched expert weight_shape: " + src.weight_shape->name;
+      return LOOM_ERR_IO;
     }
 
     dst.present = true;
@@ -890,7 +962,8 @@ LoomStatus SafetensorsLoader::pack_routed_experts(const LoaderOptions& opts) {
     dst_l3.s_slab_bytes = s_slab_bytes;
     dst_l3.rel_scale_offset = cursor - slot_start;
     copy_ops.push_back({src.weight_scale->shard_id, s_file_off, dst.scale_offset,
-                        s_raw_bytes, 0, 0, 0, expand_dt});
+                        s_raw_bytes, 0, 0, 0, expand_dt,
+                        is_int4 && scale_dtype != SafetensorDType::kBF16 ? scale_dtype : SafetensorDType::kUnknown});
     cursor += dst.scale_bytes;
 
     if (src.weight_scale_2) {
@@ -922,6 +995,9 @@ LoomStatus SafetensorsLoader::pack_routed_experts(const LoaderOptions& opts) {
       if (p.weight && p.weight->dtype == SafetensorDType::kF8_E4M3 && p.weight_scale &&
           (p.weight_scale->dtype == SafetensorDType::kBF16 || p.weight_scale->dtype == SafetensorDType::kF16)) {
         sb *= 2u;
+      } else if (p.weight && p.weight->dtype == SafetensorDType::kI32 && p.weight_scale &&
+                 p.weight_scale->dtype == SafetensorDType::kF32) {
+        sb /= 2u;
       }
       if (wb > 0) s = align_up(s + wb, kExpertAlign);
       if (sb > 0) s = align_up(s + sb, kExpertAlign);
@@ -954,7 +1030,26 @@ LoomStatus SafetensorsLoader::pack_routed_experts(const LoaderOptions& opts) {
 
     cursor = align_up(cursor, kExpertAlign);
     slot.total_bytes = cursor - slot.slab_offset;
-    slot.quant_format = slot.gate_proj.present ? slot.gate_proj.quant_format : ExpertQuantFormat::kNvfp4;
+    if (!slot.gate_proj.present || !slot.up_proj.present || !slot.down_proj.present) {
+      last_error_ = "Incomplete routed expert (missing gate, up, or down projection)";
+      return LOOM_ERR_IO;
+    }
+    if (slot.gate_proj.out_features != slot.up_proj.out_features ||
+        slot.gate_proj.in_features != slot.up_proj.in_features ||
+        slot.down_proj.in_features != slot.gate_proj.out_features ||
+        slot.down_proj.out_features != slot.gate_proj.in_features) {
+      last_error_ = "Inconsistent gate/up/down projection dimensions within a routed expert";
+      return LOOM_ERR_IO;
+    }
+    slot.quant_format = slot.gate_proj.quant_format;
+    if (slot.up_proj.quant_format != slot.quant_format || slot.down_proj.quant_format != slot.quant_format) {
+      last_error_ = "Mixed quantization formats within a routed expert";
+      return LOOM_ERR_IO;
+    }
+    if (!packed_experts_.empty() && slot.quant_format != stats_.expert_quant_format) {
+      last_error_ = "Mixed expert quantization formats across checkpoint";
+      return LOOM_ERR_IO;
+    }
     l3src.total_bytes = slot.total_bytes;
     l3src.quant_format = slot.quant_format;
     stats_.expert_quant_format = slot.quant_format;
@@ -1056,17 +1151,20 @@ LoomStatus SafetensorsLoader::pack_routed_experts(const LoaderOptions& opts) {
         const CopyOp& op = copy_ops[idx];
         if (op.scalar_kind == 0) {
           uint8_t* dst = dst_base + op.dst_slab_offset;
-          if (loom::pal::is_valid_file(fd)) {
-            if (!loom::pal::pread_exact(fd, dst, static_cast<size_t>(op.nbytes), op.src_file_offset)) {
-              io_failed.store(true, std::memory_order_relaxed);
-              std::lock_guard<std::mutex> lk(err_mu);
-              if (worker_err.empty()) {
-                worker_err = "pread() failed while packing expert from shard " + shard.filename;
-              }
-              return;
-            }
+          bool ok = false;
+          if (op.convert_to_bf16_dtype != SafetensorDType::kUnknown) {
+            ok = read_int4_scales_as_bf16(op.shard_id, op.src_file_offset, op.nbytes, op.convert_to_bf16_dtype, dst);
+          } else if (loom::pal::is_valid_file(fd)) {
+            ok = loom::pal::pread_exact(fd, dst, static_cast<size_t>(op.nbytes), op.src_file_offset);
           } else if (mmap_base) {
             std::memcpy(dst, mmap_base + op.src_file_offset, static_cast<size_t>(op.nbytes));
+            ok = true;
+          }
+          if (!ok) {
+            io_failed.store(true, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lk(err_mu);
+            if (worker_err.empty()) worker_err = "Failed to pack expert from shard " + shard.filename;
+            return;
           }
           if (op.expand_to_f32_dtype == SafetensorDType::kBF16 ||
               op.expand_to_f32_dtype == SafetensorDType::kF16) {
@@ -1147,7 +1245,7 @@ LoomStatus SafetensorsLoader::pack_routed_experts(const LoaderOptions& opts) {
       }
     }
     for (size_t sid = 0; sid < shards_.size(); ++sid) {
-      if (shard_has_expert[sid]) {
+      if (shard_has_expert[sid] && !pal::is_valid_file(shards_[sid].direct_fd)) {
         shards_[sid].direct_fd = loom::pal::open_readonly_direct(shards_[sid].full_path);
       }
       if (!shards_[sid].is_engram_shard && !shards_[sid].has_non_packed_tensors) {

@@ -485,6 +485,17 @@ const LoomExtHy4Ops kCudaHy4Ops = {
     .nvfp4_mlp_small_m = wrap_nvfp4_mlp_small_m,
     .nvfp4_decode_moe_f64 = wrap_nvfp4_decode_moe_f64,
     .nvfp4_decode_moe_set_f64 = wrap_nvfp4_decode_moe_set_f64,
+    .engram_lookup_norm_bf16 = loom_cuda_engram_lookup_norm_bf16,
+    .dequant_fp8_block128_to_bf16 = loom_cuda_dequant_fp8_block128_to_bf16,
+    .gemm_fp8_block128_bf16 = loom_cuda_gemm_fp8_block128_bf16,
+    .gemm_fp8_block128_f32out = loom_cuda_gemm_fp8_block128_f32out,
+    .dequant_int4_g128_to_bf16 = loom_cuda_dequant_int4_g128_to_bf16,
+    .int4_g128_gemm_bf16 = loom_cuda_int4_g128_gemm_bf16,
+    .int4_g128_gemm_f32out = loom_cuda_int4_g128_gemm_f32out,
+    .int4_g128_decode_moe_f64 = loom_cuda_int4_g128_decode_moe_f64,
+    .int4_g128_decode_moe_set_f64 = loom_cuda_int4_g128_decode_moe_set_f64,
+    .dfly_confidence_sigmoid_bf16 = loom_cuda_dfly_confidence_sigmoid_bf16,
+    .int4_g128_decode_layer_f64 = loom_cuda_int4_g128_decode_layer_f64,
 };
 
 const LoomExtDsv41Ops kCudaDsv41Ops = {

@@ -25,6 +25,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -120,10 +121,13 @@ struct Hy4LayerGpu {
   DevBuf post_proj_norm;
   CompressedIndexerGpuWeights indexer{};
 
-  /* Dense MLP (Layer 0) */
+  /* Dense MLP (Layer 0): NVFP4 (Hy4.0) or BF16/FP8 DenseLinearWeight (Hy4.1) */
   Nvfp4GpuWeight dense_gate{};
   Nvfp4GpuWeight dense_up{};
   Nvfp4GpuWeight dense_down{};
+  DenseLinearWeight dense_gate_lin{};
+  DenseLinearWeight dense_up_lin{};
+  DenseLinearWeight dense_down_lin{};
   DevBuf post_fc2_norm;
 
   /* LatentMoE (Layers 1..41) */
@@ -134,6 +138,9 @@ struct Hy4LayerGpu {
   Nvfp4GpuWeight shared_gate{};
   Nvfp4GpuWeight shared_up{};
   Nvfp4GpuWeight shared_down{};
+  DenseLinearWeight shared_gate_lin{};
+  DenseLinearWeight shared_up_lin{};
+  DenseLinearWeight shared_down_lin{};
   DevBuf combine_output_norm;
 };
 
@@ -190,12 +197,43 @@ struct Hy4Config {
   int32_t dfly_num_speculative_tokens = 5;
   int32_t dfly_mask_token_id = 120009;
   bool dfly_enable_hidden_correction = true;
+  bool dfly_enable_logit_correction = false;
+  int32_t dfly_logit_correction_rank = 0;
+  int32_t dfly_logit_correction_intermediate_size = 0;
+  int32_t dfly_logit_correction_num_slots = 0;
+  int32_t dfly_block_size = 0;
+  bool dfly_sample_from_anchor = false;
+  bool dfly_has_own_lm_head = false;
+  bool dfly_use_mtp_fuse012 = false;
+  bool dfly_enable_confidence_head = false;
+  bool dfly_confidence_head_with_lc = false;
+  int32_t dfly_intermediate_size = 0;
   std::string dfly_method;
   std::vector<uint32_t> dfly_target_kv_layers;
   std::vector<uint32_t> dfly_target_index_layers;
 
   std::vector<bool> is_swa_layer;
   std::vector<bool> is_dense_mlp_layer;
+
+  LoomStatus validate_routed_experts(const blocks::SafetensorsLoader& loader) const {
+    const auto format = loader.stats().expert_quant_format;
+    if (format != blocks::ExpertQuantFormat::kNvfp4 && format != blocks::ExpertQuantFormat::kInt4G128) {
+      std::fprintf(stderr, "[Loom][Hy4Flash] Routed experts require NVFP4 or INT4-g128 (got format %u)\n",
+                   static_cast<unsigned>(format));
+      return LOOM_ERR_UNSUPPORTED_MODEL;
+    }
+    // Both tiers retain these descriptors. The loader already checked gate/up/down consistency.
+    for (const auto& ex : loader.expert_l3_sources()) {
+      if (ex.gate_proj.in_features != routed_expert_hidden_size || ex.gate_proj.out_features != moe_intermediate_size) {
+        std::fprintf(stderr,
+                     "[Loom][Hy4Flash] Routed expert L%u E%u shape mismatch: got [%d, %d], expected [%d, %d]\n",
+                     ex.layer_id, ex.expert_id, ex.gate_proj.out_features, ex.gate_proj.in_features,
+                     moe_intermediate_size, routed_expert_hidden_size);
+        return LOOM_ERR_IO;
+      }
+    }
+    return LOOM_OK;
+  }
 };
 
 struct LayerGraphEntry {
@@ -358,6 +396,8 @@ struct ForwardScratch {
   DevBuf d_moe_down;
   DevBuf d_moe_q;
   DevBuf d_moe_sf;
+  DevBuf d_moe_x_scales;
+  DevBuf d_moe_mid_scales;
 
   /* Final head + MXFP8 decode scratch */
   DevBuf d_head_out;
@@ -380,6 +420,7 @@ struct ForwardScratch {
   /* Reusable host buffers */
   std::vector<int32_t> h_buckets;
   std::vector<uint8_t> h_eng_fp8;
+  std::vector<uint16_t> h_eng_bf16;
   std::vector<uint16_t> h_eng_scale;
   std::vector<uint8_t> h_eng_lmask;
   std::vector<uint8_t> h_eng_tlive;
@@ -406,6 +447,14 @@ struct StepProfile {
   double d2h_wait_ms = 0.0;
   double part_ms = 0.0;
   double gpu_moe_enq_ms = 0.0;
+  double int4_launch_ms = 0.0;
+  double dualbus_prestage_ms = 0.0;
+  double query_ms = 0.0;
+  double lookahead_ms = 0.0;
+  double cpu_wave1_wait_ms = 0.0;
+  double l3_wait_ms = 0.0;
+  uint32_t cpu_l2 = 0, gpu_l2 = 0, l3 = 0, int4_groups = 0;
+  uint32_t graph_builds = 0, graph_launches = 0, aux_layers = 0;
   double cpu_prep_ms = 0.0;
   double cpu_moe_ms = 0.0;
   double cpu_red_h2d_ms = 0.0;
@@ -574,9 +623,15 @@ class Hy4FlashModel final : public ILoomModel {
   /* hy4_weights.cpp */
   LoomStatus upload_tensor(const std::string& name, DevBuf& dst, bool required = true);
   LoomStatus upload_nvfp4_proj(const std::string& prefix, Nvfp4GpuWeight& dst);
+  LoomStatus upload_mlp_proj(const std::string& prefix,
+                             Nvfp4GpuWeight& nvfp4_dst,
+                             DenseLinearWeight& lin_dst,
+                             DevBuf& tmp_stage);
   LoomStatus upload_stacked_bf16(const std::vector<std::string>& names, DevBuf& dst);
   LoomStatus upload_dense_linear(const std::string& name, DenseLinearWeight& dst, DevBuf& tmp_stage);
   LoomStatus upload_stacked_dense_linear(const std::vector<std::string>& names,
+                                         int32_t rows_per_matrix,
+                                         int32_t common_k,
                                          DenseLinearWeight& dst,
                                          DevBuf& tmp_stage);
   LoomStatus upload_kv_b_proj(const std::string& name,
@@ -699,6 +754,17 @@ class Hy4FlashModel final : public ILoomModel {
                                const Nvfp4GpuWeight& down,
                                float swiglu_limit,
                                void* out_bf16);
+  LoomStatus run_mlp_gpu(void* stream,
+                         const void* x_bf16,
+                         int32_t m,
+                         const Nvfp4GpuWeight& gate_nv,
+                         const Nvfp4GpuWeight& up_nv,
+                         const Nvfp4GpuWeight& down_nv,
+                         const DenseLinearWeight& gate_lin,
+                         const DenseLinearWeight& up_lin,
+                         const DenseLinearWeight& down_lin,
+                         float swiglu_limit,
+                         void* out_bf16);
 
   /* Deduplicated shared sub-block ops used across forward_seq_multi / prefill_layer_major / batch_unified */
   template <typename Fn>
@@ -721,9 +787,11 @@ class Hy4FlashModel final : public ILoomModel {
       ge.mapped_flag_ptr = mflag;
       ge.graph_flags = gflags;
       ++target_graph_captures_;
+      if (profile_enabled_) ++step_prof_.graph_builds;
     }
     if (loom_cuda_graph_launch(ge.graph.exec, compute_stream_) != 0) return LOOM_ERR_CUDA;
     ++target_graph_replays_;
+    if (profile_enabled_) ++step_prof_.graph_launches;
     return LOOM_OK;
   }
   LoomStatus run_mla_q_path(void* stream, const Hy4LayerGpu& lg, int32_t T);
@@ -813,14 +881,15 @@ class Hy4FlashModel final : public ILoomModel {
   void update_legacy_adaptive_k(SeqState& seq, int32_t K, int32_t K_max, uint32_t accepted) const;
   LoomStatus run_engram_gpu_update(const Hy4LayerGpu& lg,
                                    int32_t T,
-                                   const void* fp8_src,
-                                   size_t fp8_bytes,
+                                   const void* data_src,
+                                   size_t data_bytes,
                                    const void* scale_src,
                                    size_t scale_bytes,
                                    const void* lmask_src,
                                    size_t lmask_bytes,
                                    const void* tlive_src,
-                                   size_t tlive_bytes);
+                                   size_t tlive_bytes,
+                                   bool is_bf16 = false);
   LoomStatus run_engram_layer(const Hy4LayerGpu& lg,
                               const SeqState& seq,
                               const int32_t* token_ids,
@@ -850,7 +919,9 @@ class Hy4FlashModel final : public ILoomModel {
                                      const float* h_row_weights,
                                      int32_t total_rows,
                                      bool use_f64_acc = false,
-                                     int32_t zero_init_num_tokens = 0);
+                                     int32_t zero_init_num_tokens = 0,
+                                     int32_t layer_tokens = 0,
+                                     int32_t split_row = 0);
   LoomStatus run_latent_moe_layer(uint32_t layer_idx,
                                   const Hy4LayerGpu& lg,
                                   int32_t T,
@@ -922,6 +993,10 @@ class Hy4FlashModel final : public ILoomModel {
 
   /* Runtime configuration & state */
   bool cpu_emulate_w4a4_ = true;
+  bool is_int4_moe_ = false;
+  uint32_t initial_expert_slots_ = 0;
+  bool decode_regrow_pending_ = true;
+  bool dualbus_pins_pending_ = false;
   bool use_f32_lm_head_ = false;
   bool use_fp8_backbone_ = true;
   bool use_kv_b_fp8_ = true;
@@ -970,7 +1045,7 @@ class Hy4FlashModel final : public ILoomModel {
   std::string layer_major_prefill_;
 
   static constexpr int kHy4DualBusWave = 4;
-  static constexpr int kHy4DualBusSlots = 2 * kHy4DualBusWave; /* Double-buffered 2x4 wave ring (~30 MiB) */
+  static constexpr int kHy4Int4Wave = 2 * kHy4DualBusWave;
   void* compute_stream_ = nullptr;
   void* copy_stream_ = nullptr;
   void* aux_stream_ = nullptr;
@@ -1061,6 +1136,7 @@ class Hy4FlashModel final : public ILoomModel {
   std::vector<int32_t> moe_assign_tok_ids_;
   std::vector<float> moe_assign_weights_;
   std::vector<LoomCpuRoutedExpertTask> moe_cpu_tasks_;
+  std::vector<LoomCpuInt4RoutedExpertTask> moe_cpu_int4_tasks_;
   std::vector<int32_t> moe_miss_eids_;
   std::vector<size_t> moe_l2_hit_idxs_;
   std::vector<memory::L2ExpertHandle> moe_l2_handles_;

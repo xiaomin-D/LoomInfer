@@ -70,6 +70,9 @@ enum class HorizonKind : uint8_t {
 };
 
 struct ShuttleProfile {
+  // Nominal 24 GiB devices can report less physical VRAM even before the driver margin.
+  static constexpr uint64_t kLargeVramThreshold = 22ULL << 30;
+
   uint64_t l1_total_bytes = 0;         /* Physical GPU VRAM */
   uint64_t l1_budget_bytes = 0;        /* Effective L1 cap (auto WDDM-safe or LOOM_VRAM_BUDGET_GIB) */
   uint64_t l1_safety_reserve = 768ULL * 1024 * 1024;
@@ -407,7 +410,8 @@ class ShuttlePager {
 
   uint32_t reclaim_idle_l1_to_experts(blocks::GpuExpertCache& expert_cache,
                                       uint64_t vram_used_bytes,
-                                      uint32_t max_total_experts);
+                                      uint32_t max_total_experts,
+                                      bool active_decode = false);
 
 #ifdef LOOM_ENABLE_TEST_HOOKS
   using IoTestHookFn = void (*)(void*);

@@ -399,7 +399,7 @@ LoomStatus MuseGlimmerModel::load(const LoomEngineConfig& cfg) {
   qwen4_ops_ = loom_dev_get_ext_qwen4();
   hy4_ops_ = loom_dev_get_ext_hy4();
   if (hy4_ops_ && (hy4_ops_->abi_version != LOOM_KERNEL_ABI_VERSION ||
-                   hy4_ops_->struct_size < sizeof(LoomExtHy4Ops))) {
+                   hy4_ops_->struct_size < LOOM_EXT_HY4_V2_LEGACY_SIZE)) {
     hy4_ops_ = nullptr;
   }
   muse_ops_ = loom_dev_get_ext_muse();

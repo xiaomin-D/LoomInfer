@@ -47,6 +47,39 @@ __global__ void engram_lookup_norm_kernel(
   }
 }
 
+__global__ void engram_lookup_norm_bf16_kernel(
+    const __nv_bfloat16* __restrict__ gathered_bf16,
+    const uint8_t* __restrict__ live_head_mask,
+    const __nv_bfloat16* __restrict__ lookup_norm_bf16,
+    int32_t num_tokens,
+    int32_t num_heads,
+    int32_t head_dim,
+    __nv_bfloat16* __restrict__ out_bf16) {
+  const int32_t row_id = blockIdx.x;
+  if (row_id >= num_tokens * num_heads) return;
+  const int32_t h = row_id % num_heads;
+  const bool live = live_head_mask ? (live_head_mask[row_id] != 0) : true;
+
+  __shared__ float smem[32];
+  const __nv_bfloat16* src = gathered_bf16 + static_cast<size_t>(row_id) * head_dim;
+  const __nv_bfloat16* gamma = lookup_norm_bf16 + static_cast<size_t>(h) * head_dim;
+  __nv_bfloat16* dst = out_bf16 + static_cast<size_t>(row_id) * head_dim;
+
+  float sum_sq = 0.0f;
+  for (int32_t d = threadIdx.x; d < head_dim; d += blockDim.x) {
+    const float v = live ? __bfloat162float(src[d]) : 0.0f;
+    sum_sq += v * v;
+  }
+  const float total_sq = block_reduce_sum(sum_sq, smem);
+  const float rstd = rsqrtf(total_sq / static_cast<float>(head_dim) + FLT_EPSILON);
+
+  for (int32_t d = threadIdx.x; d < head_dim; d += blockDim.x) {
+    const float v = live ? __bfloat162float(src[d]) : 0.0f;
+    const float out_v = v * rstd * __bfloat162float(gamma[d]);
+    dst[d] = __float2bfloat16_rn(out_v);
+  }
+}
+
 
 __global__ void engram_gated_update_kernel(
     const __nv_bfloat16* __restrict__ hidden_bf16,
@@ -1372,6 +1405,33 @@ __global__ void gated_residual_add_bf16_kernel(
 
 
 __launch_bounds__(256)
+__global__ void dfly_confidence_sigmoid_bf16_kernel(
+    const __nv_bfloat16* __restrict__ hidden_bf16,
+    const __nv_bfloat16* __restrict__ lc_low_bf16_opt,
+    const __nv_bfloat16* __restrict__ proj_w_bf16,
+    const __nv_bfloat16* __restrict__ proj_b_bf16_opt,
+    int32_t hidden_dim,
+    int32_t lc_rank,
+    float* __restrict__ out_prob_f32) {
+  __shared__ float smem[32];
+  float dot = 0.0f;
+  for (int32_t i = static_cast<int32_t>(threadIdx.x); i < hidden_dim; i += 256) {
+    dot = fmaf(__bfloat162float(hidden_bf16[i]), __bfloat162float(proj_w_bf16[i]), dot);
+  }
+  if (lc_low_bf16_opt && lc_rank > 0) {
+    const __nv_bfloat16* w_lc = proj_w_bf16 + hidden_dim;
+    for (int32_t i = static_cast<int32_t>(threadIdx.x); i < lc_rank; i += 256) {
+      dot = fmaf(__bfloat162float(lc_low_bf16_opt[i]), __bfloat162float(w_lc[i]), dot);
+    }
+  }
+  const float total = block_reduce_sum(dot, smem);
+  if (threadIdx.x == 0) {
+    const float bias = proj_b_bf16_opt ? __bfloat162float(proj_b_bf16_opt[0]) : 0.0f;
+    out_prob_f32[0] = 1.0f / (1.0f + expf(-(total + bias)));
+  }
+}
+
+__launch_bounds__(256)
 __global__ void broadcast_rows_ihc_vec_kernel(
     const __nv_bfloat16* __restrict__ src_rows,
     int32_t num_tokens,
@@ -1472,6 +1532,22 @@ int32_t loom_cuda_engram_lookup_norm(
                               static_cast<cudaStream_t>(stream)>>>(
       static_cast<const uint8_t*>(gathered_fp8), static_cast<const __nv_bfloat16*>(gathered_scale_bf16),
       live_head_mask, static_cast<const __nv_bfloat16*>(lookup_norm_bf16),
+      num_tokens, num_heads, head_dim, static_cast<__nv_bfloat16*>(out_bf16));
+  return norm_rope_last_err();
+}
+
+int32_t loom_cuda_engram_lookup_norm_bf16(
+    void* stream, const void* gathered_bf16, const uint8_t* live_head_mask,
+    const void* lookup_norm_bf16, int32_t num_tokens, int32_t num_heads, int32_t head_dim,
+    void* out_bf16) {
+  if (num_tokens < 0 || num_heads <= 0 || head_dim <= 0) return -1;
+  if (num_tokens == 0) return 0;
+  if (!gathered_bf16 || !lookup_norm_bf16 || !out_bf16) return -1;
+  engram_lookup_norm_bf16_kernel<<<static_cast<uint32_t>(num_tokens * num_heads),
+                                   (head_dim <= 128) ? 128u : 256u, 0,
+                                   static_cast<cudaStream_t>(stream)>>>(
+      static_cast<const __nv_bfloat16*>(gathered_bf16), live_head_mask,
+      static_cast<const __nv_bfloat16*>(lookup_norm_bf16),
       num_tokens, num_heads, head_dim, static_cast<__nv_bfloat16*>(out_bf16));
   return norm_rope_last_err();
 }
@@ -1734,6 +1810,22 @@ int32_t loom_cuda_broadcast_rows_ihc(
         static_cast<const __nv_bfloat16*>(src_rows_bf16), num_tokens, hidden_dim, hc_mult,
         static_cast<__nv_bfloat16*>(out_residual_bf16));
   }
+  return norm_rope_last_err();
+}
+
+int32_t loom_cuda_dfly_confidence_sigmoid_bf16(
+    void* stream, const void* hidden_bf16, const void* lc_low_bf16_opt,
+    const void* proj_w_bf16, const void* proj_b_bf16_opt,
+    int32_t hidden_dim, int32_t lc_rank, float* out_prob_f32) {
+  if (hidden_dim <= 0 || lc_rank < 0) return -1;
+  if (!hidden_bf16 || !proj_w_bf16 || !out_prob_f32) return -1;
+  if (lc_rank > 0 && !lc_low_bf16_opt) return -1;
+  dfly_confidence_sigmoid_bf16_kernel<<<1, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+      static_cast<const __nv_bfloat16*>(hidden_bf16),
+      static_cast<const __nv_bfloat16*>(lc_low_bf16_opt),
+      static_cast<const __nv_bfloat16*>(proj_w_bf16),
+      static_cast<const __nv_bfloat16*>(proj_b_bf16_opt),
+      hidden_dim, lc_rank, out_prob_f32);
   return norm_rope_last_err();
 }
 

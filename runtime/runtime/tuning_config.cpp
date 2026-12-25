@@ -781,7 +781,7 @@ constexpr InternalOverrideMeta kInternalOverrides[] = {
     {"backbone_fp8", "bool", "1", "hy4", "Use FP8 weights for Hy4-Flash dense backbone projections."},
     {"batch_adaptive_k", "bool", "1", "hy4", "Enable batch-size-aware adaptive draft length in Hy4-Flash."},
     {"conf_adaptive_k", "bool", "1", "hy4", "Use drafter token confidence to prune speculative tree depth."},
-    {"cpu_emulate_w4a4", "bool", "1", "hy4", "Emulate GPU W4A4 quantization on CPU AVX-512 MoE path."},
+    {"cpu_emulate_w4a4", "bool", "1", "hy4", "For NVFP4, emulate GPU W4A4 on CPU. For Hy4.1 INT4 routed experts, use W4A8 on both CPU and GPU. Disabling it keeps BF16 activations on both tiers to preserve parity."},
     {"decode_nvfp4_moe", "bool", "1", "hy4", "Enable fused SM120 NVFP4 small-M decode MoE kernel in Hy4-Flash."},
     {"dfly2_fp8", "bool", "1", "speculative", "Enable FP8 dense projections in DFly2 speculative drafter."},
     {"dfly2_lm_head_nvfp4", "bool", "1", "speculative", "Enable NVFP4 draft LM head for DFly2 speculative drafter."},

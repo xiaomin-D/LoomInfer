@@ -11,7 +11,8 @@ int32_t select_optimal_linear_k(int32_t k_draft,
                                 double d_eff,
                                 const OnlineVerifyCostModel& cost_model,
                                 const auto& prob_at,
-                                double& out_pred_matched) {
+                                double& out_pred_matched,
+                                bool confidence_head = false) {
   double best_rate = 1.0 / (d_eff + cost_model.predict_verify_ms(1));
   int32_t best_k = 0;
   double cum_p = 1.0;
@@ -20,7 +21,8 @@ int32_t select_optimal_linear_k(int32_t k_draft,
   for (int32_t k = 1; k <= k_draft; ++k) {
     const double raw_p = prob_at(k - 1);
     if (raw_p < 0.0) break;
-    const double pk = std::clamp(raw_p * cost_model.conf_cal(), 0.0, 1.0);
+    const double pk = confidence_head ? cost_model.confidence_head_probability(raw_p)
+                                      : std::clamp(raw_p * cost_model.conf_cal(), 0.0, 1.0);
     cum_p *= pk;
     exp_acc += cum_p;
     const double rate = exp_acc / (d_eff + cost_model.predict_verify_ms(std::min<int32_t>(k + 1, 8)));
@@ -35,6 +37,28 @@ int32_t select_optimal_linear_k(int32_t k_draft,
 }
 
 }  // namespace
+
+// Calibrate sigmoid scores in log-odds space independently of DFly2's
+// softmax multiplier. No change to the target logits or acceptance test.
+double OnlineVerifyCostModel::confidence_head_probability(double p) const {
+  if (!std::isfinite(p) || p <= 0.0) return 0.0;
+  if (p >= 1.0) return 1.0;
+  return p / (p + (1.0 - p) * std::exp(-head_logit_bias_));
+}
+
+void OnlineVerifyCostModel::observe_confidence_head(
+    const float* probs, const int32_t* drafts, const int32_t* targets, int32_t count) {
+  // Bernoulli log-likelihood gradient on the reachable prefix only.
+  double gradient = 0.0;
+  for (int32_t j = 0; j < count; ++j) {
+    const bool matched = drafts[j] == targets[j];
+    if (std::isfinite(probs[j])) {
+      gradient += static_cast<double>(matched) - confidence_head_probability(probs[j]);
+    }
+    if (!matched) break;
+  }
+  head_logit_bias_ = std::clamp(head_logit_bias_ + 0.08 * gradient, -1.5, 1.5);
+}
 
 void OnlineVerifyCostModel::configure_priors(bool is_l3_tiered, uint32_t expert_cache_slots) {
   if (!is_l3_tiered && expert_cache_slots >= 4000u) {
@@ -202,7 +226,8 @@ SpecVerifyPlan build_linear_verify_plan(int32_t last_tok,
                                         bool confidence_gated,
                                         const int32_t* draft_toks,
                                         const float* draft_probs,
-                                        const OnlineVerifyCostModel& cost_model) {
+                                        const OnlineVerifyCostModel& cost_model,
+                                        bool confidence_head) {
   SpecVerifyPlan plan{};
   int32_t k = k_draft;
   if (confidence_gated && k_draft >= 1 && draft_probs) {
@@ -210,7 +235,7 @@ SpecVerifyPlan build_linear_verify_plan(int32_t last_tok,
     k = select_optimal_linear_k(
         k_draft, d_eff, cost_model,
         [&](int32_t idx) -> double { return static_cast<double>(draft_probs[idx]); },
-        plan.pred_matched);
+        plan.pred_matched, confidence_head);
   }
   plan.K = k;
   plan.T_verify = k + 1;

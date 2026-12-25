@@ -194,6 +194,7 @@ void release_nvfp4_decode_moe_scratch();
 void release_router_combine_scratch();
 void release_lowbit_kv_scratch();
 void release_dsv41_quant_scratch();
+void release_int4_g128_moe_scratch();
 
 }  // namespace loom_kernel_cuda
 

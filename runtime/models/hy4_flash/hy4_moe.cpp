@@ -11,7 +11,7 @@ namespace loom {
 void Hy4FlashModel::reserve_moe_host_scratch() {
   const size_t max_groups = static_cast<size_t>(
       std::max<int32_t>(1, std::max<int32_t>(cfg_.n_routed_experts, cfg_.num_experts_per_tok)));
-  const size_t k_wave = static_cast<size_t>(kHy4DualBusWave);
+  const size_t k_wave = is_int4_moe_ ? kHy4Int4Wave : kHy4DualBusWave;
   const size_t max_la = static_cast<size_t>(
       std::max<uint32_t>(4u, std::max<uint32_t>(lookahead_k_shallow_, lookahead_k_deep_)));
   const size_t decode_rows = static_cast<size_t>(std::max<int32_t>(1, cfg_.num_experts_per_tok)) * 8u;
@@ -19,6 +19,7 @@ void Hy4FlashModel::reserve_moe_host_scratch() {
   /* Pre-reserve run_gpu_grouped_experts descriptor, fallback pointer/scale, and MoE wave host
    * vectors to upper bound E so they perform 0 reallocations even on first larger group count G. */
   moe_grouped_scratch_.reserve_groups(max_groups);
+  if (is_int4_moe_) moe_grouped_scratch_.reserve_int4_decode(max_groups, decode_rows);
 
   moe_hit_pack_.views.reserve(max_groups);
   moe_hit_pack_.offsets.reserve(max_groups + 1u);
@@ -37,6 +38,7 @@ void Hy4FlashModel::reserve_moe_host_scratch() {
 
   moe_dualbus_order_.reserve(max_groups);
   moe_cpu_tasks_.reserve(max_groups);
+  moe_cpu_int4_tasks_.reserve(max_groups);
   moe_miss_eids_.reserve(max_groups);
   moe_l2_hit_idxs_.reserve(max_groups);
   moe_l2_handles_.reserve(max_groups);
@@ -67,7 +69,9 @@ LoomStatus Hy4FlashModel::run_gpu_grouped_experts(void* stream,
                                    const float* h_row_weights,
                                    int32_t total_rows,
                                    bool use_f64_acc,
-                                   int32_t zero_init_num_tokens) {
+                                   int32_t zero_init_num_tokens,
+                                   int32_t layer_tokens,
+                                   int32_t split_row) {
   const int32_t G = static_cast<int32_t>(views.size());
   if (G == 0 || total_rows == 0) return LOOM_OK;
 
@@ -78,24 +82,81 @@ LoomStatus Hy4FlashModel::run_gpu_grouped_experts(void* stream,
   for (int32_t g = 0; g < G; ++g) {
     const int32_t me = offsets[static_cast<size_t>(g + 1)] - offsets[static_cast<size_t>(g)];
     if (me > max_me) max_me = me;
-    need_sf += std::max(loom_cuda_nvfp4_sf_bytes(me, L_DIM), loom_cuda_nvfp4_sf_bytes(me, I_DIM));
+    if (!is_int4_moe_) {
+      need_sf += std::max(loom_cuda_nvfp4_sf_bytes(me, L_DIM), loom_cuda_nvfp4_sf_bytes(me, I_DIM));
+    }
   }
-  LoomStatus st = ensure_moe_gpu_scratch(total_rows, need_sf);
+  // Decode already knows the full token extent, including empty tokens.
+  // Only independent add calls need to infer it from the row map.
+  int32_t input_tokens = std::max(layer_tokens, zero_init_num_tokens);
+  if (is_int4_moe_ && input_tokens == 0) {
+    input_tokens = *std::max_element(h_row_to_tok, h_row_to_tok + total_rows) + 1;
+  }
+  const int32_t scratch_rows = is_int4_moe_ ? std::max(total_rows, input_tokens) : total_rows;
+  LoomStatus st = ensure_moe_gpu_scratch(scratch_rows, need_sf);
   if (st != LOOM_OK) return st;
 
   auto& s = scratch_;
-  const size_t x_q_bytes = static_cast<size_t>(total_rows) * static_cast<size_t>(L_DIM) * sizeof(uint16_t);
-  if (use_decode_nvfp4_moe_ && use_f64_acc && max_me >= 1 && max_me <= 8 &&
-      ((L_DIM & 15) == 0) && ((I_DIM & 15) == 0) &&
-      s.d_moe_x.bytes >= x_q_bytes && s.d_moe_g.bytes >= x_q_bytes) {
-    moe_grouped_scratch_.populate_decode(views, offsets);
-    const int32_t moe_rc = (zero_init_num_tokens > 0)
-        ? loom::runtime::call_desc(hy4_ops_->nvfp4_decode_moe_set_f64, stream, LoomNvfp4DecodeMoeDesc{.x_lat_bf16 = d_x_lat_ptr, .h_experts = moe_grouped_scratch_.decode_descs.data(), .num_experts = G, .h_row_to_tok = h_row_to_tok, .h_row_weights = h_row_weights, .total_rows = total_rows, .num_tokens = zero_init_num_tokens, .hidden_dim = L_DIM, .inter_dim = I_DIM, .swiglu_limit = cfg_.swiglu_limit, .scratch_x_q_bf16 = s.d_moe_x.ptr, .scratch_x_q_up_bf16 = s.d_moe_g.ptr, .scratch_mid_bf16 = s.d_moe_mid.ptr, .scratch_down_bf16 = s.d_moe_down.ptr, .out_acc_f64 = static_cast<double*>(s.d_routed_lat_f64.ptr)})
-        : loom::runtime::call_desc(hy4_ops_->nvfp4_decode_moe_f64, stream, LoomNvfp4DecodeMoeDesc{.x_lat_bf16 = d_x_lat_ptr, .h_experts = moe_grouped_scratch_.decode_descs.data(), .num_experts = G, .h_row_to_tok = h_row_to_tok, .h_row_weights = h_row_weights, .total_rows = total_rows, .hidden_dim = L_DIM, .inter_dim = I_DIM, .swiglu_limit = cfg_.swiglu_limit, .scratch_x_q_bf16 = s.d_moe_x.ptr, .scratch_x_q_up_bf16 = s.d_moe_g.ptr, .scratch_mid_bf16 = s.d_moe_mid.ptr, .scratch_down_bf16 = s.d_moe_down.ptr, .out_acc_f64 = static_cast<double*>(s.d_routed_lat_f64.ptr)});
-    if (moe_rc != 0) {
-      return LOOM_ERR_CUDA;
+  if (is_int4_moe_) {
+    if (use_f64_acc && max_me >= 1 &&
+        ((L_DIM & 127) == 0) && ((I_DIM & 127) == 0) &&
+        hy4_ops_->struct_size >= LOOM_EXT_HY4_V2_INT4_SIZE &&
+        hy4_ops_->int4_g128_decode_moe_f64 && hy4_ops_->int4_g128_decode_moe_set_f64) {
+      moe_grouped_scratch_.populate_int4_decode(views, offsets);
+      if (moe_grouped_scratch_.int4_decode_descs.size() <= 65535u) {
+        const LoomInt4DecodeMoeDesc desc{
+            .x_lat_bf16 = d_x_lat_ptr,
+            .h_experts = moe_grouped_scratch_.int4_decode_descs.data(),
+            .num_experts = static_cast<int32_t>(moe_grouped_scratch_.int4_decode_descs.size()),
+            .h_row_to_tok = h_row_to_tok,
+            .h_row_weights = h_row_weights,
+            .total_rows = total_rows,
+            .num_tokens = input_tokens,
+            .hidden_dim = L_DIM,
+            .inter_dim = I_DIM,
+            .swiglu_limit = cfg_.swiglu_limit,
+            .emulate_w4a8 = cpu_emulate_w4a4_,
+            .scratch_x_bf16 = s.d_moe_x.ptr,
+            .scratch_x_scales_f32 = static_cast<float*>(s.d_moe_x_scales.ptr),
+            .scratch_mid_bf16 = s.d_moe_mid.ptr,
+            .scratch_mid_scales_f32 = static_cast<float*>(s.d_moe_mid_scales.ptr),
+            .scratch_down_bf16 = s.d_moe_down.ptr,
+            .out_acc_f64 = static_cast<double*>(s.d_routed_lat_f64.ptr),
+        };
+        // The grouped path never materializes separate gate/up matrices.
+        // Scratch was reserved for every group before starting the layer.
+        if (layer_tokens > 0 && s.d_moe_g.bytes < LOOM_HY4_INT4_COMPLETION_COUNT * sizeof(uint32_t)) {
+          return LOOM_ERR_OOM_VRAM;
+        }
+        const uint64_t launch_start = profile_enabled_ ? pal::monotonic_ns() : 0;
+        const bool first = zero_init_num_tokens > 0;
+        const int32_t moe_rc = layer_tokens > 0
+            ? hy4_ops_->int4_g128_decode_layer_f64(stream, &desc, first,
+                  static_cast<uint32_t*>(s.d_moe_g.ptr), split_row)
+            : loom::runtime::call_desc(first ? hy4_ops_->int4_g128_decode_moe_set_f64
+                                             : hy4_ops_->int4_g128_decode_moe_f64, stream, desc);
+        if (profile_enabled_) {
+          ++step_prof_.int4_groups;
+          step_prof_.int4_launch_ms += static_cast<double>(pal::monotonic_ns() - launch_start) / 1e6;
+        }
+        if (moe_rc != 0) return LOOM_ERR_CUDA;
+        return LOOM_OK;
+      }
     }
-    return LOOM_OK;
+  } else {
+    const size_t x_q_bytes = static_cast<size_t>(total_rows) * static_cast<size_t>(L_DIM) * sizeof(uint16_t);
+    if (use_decode_nvfp4_moe_ && use_f64_acc && max_me >= 1 && max_me <= 8 &&
+        ((L_DIM & 15) == 0) && ((I_DIM & 15) == 0) &&
+        s.d_moe_x.bytes >= x_q_bytes && s.d_moe_g.bytes >= x_q_bytes) {
+      moe_grouped_scratch_.populate_decode(views, offsets);
+      const int32_t moe_rc = (zero_init_num_tokens > 0)
+          ? loom::runtime::call_desc(hy4_ops_->nvfp4_decode_moe_set_f64, stream, LoomNvfp4DecodeMoeDesc{.x_lat_bf16 = d_x_lat_ptr, .h_experts = moe_grouped_scratch_.decode_descs.data(), .num_experts = G, .h_row_to_tok = h_row_to_tok, .h_row_weights = h_row_weights, .total_rows = total_rows, .num_tokens = zero_init_num_tokens, .hidden_dim = L_DIM, .inter_dim = I_DIM, .swiglu_limit = cfg_.swiglu_limit, .scratch_x_q_bf16 = s.d_moe_x.ptr, .scratch_x_q_up_bf16 = s.d_moe_g.ptr, .scratch_mid_bf16 = s.d_moe_mid.ptr, .scratch_down_bf16 = s.d_moe_down.ptr, .out_acc_f64 = static_cast<double*>(s.d_routed_lat_f64.ptr)})
+          : loom::runtime::call_desc(hy4_ops_->nvfp4_decode_moe_f64, stream, LoomNvfp4DecodeMoeDesc{.x_lat_bf16 = d_x_lat_ptr, .h_experts = moe_grouped_scratch_.decode_descs.data(), .num_experts = G, .h_row_to_tok = h_row_to_tok, .h_row_weights = h_row_weights, .total_rows = total_rows, .num_tokens = 0, .hidden_dim = L_DIM, .inter_dim = I_DIM, .swiglu_limit = cfg_.swiglu_limit, .scratch_x_q_bf16 = s.d_moe_x.ptr, .scratch_x_q_up_bf16 = s.d_moe_g.ptr, .scratch_mid_bf16 = s.d_moe_mid.ptr, .scratch_down_bf16 = s.d_moe_down.ptr, .out_acc_f64 = static_cast<double*>(s.d_routed_lat_f64.ptr)});
+      if (moe_rc != 0) {
+        return LOOM_ERR_CUDA;
+      }
+      return LOOM_OK;
+    }
   }
 
   if (zero_init_num_tokens > 0 && use_f64_acc) {
@@ -120,24 +181,71 @@ LoomStatus Hy4FlashModel::run_gpu_grouped_experts(void* stream,
     return LOOM_ERR_CUDA;
   }
 
-  const bool same_gate_up_in = moe_grouped_scratch_.populate_grouped(views);
-
-  if (hy4_ops_->quantize_bf16_to_nvfp4_grouped(stream, s.d_moe_x.ptr, offsets.data(), moe_grouped_scratch_.gate_in.data(), G, L_DIM, s.d_moe_q.ptr, s.d_moe_sf.ptr) != 0 ||
-      hy4_ops_->nvfp4_grouped_gemm_ptrs(stream, s.d_moe_q.ptr, s.d_moe_sf.ptr, moe_grouped_scratch_.gate_w.data(), moe_grouped_scratch_.gate_sf.data(), moe_grouped_scratch_.gate_alpha.data(), offsets.data(), G, I_DIM, L_DIM, s.d_moe_g.ptr) != 0) {
-    return LOOM_ERR_CUDA;
-  }
-
-  if (!same_gate_up_in) {
-    if (hy4_ops_->quantize_bf16_to_nvfp4_grouped(stream, s.d_moe_x.ptr, offsets.data(), moe_grouped_scratch_.up_in.data(), G, L_DIM, s.d_moe_q.ptr, s.d_moe_sf.ptr) != 0) {
+  if (is_int4_moe_) {
+    void* deq_scratch = nullptr;
+    if (max_me > 8) {
+      const size_t need_deq = static_cast<size_t>(I_DIM) * static_cast<size_t>(L_DIM) * sizeof(uint16_t);
+      if (s.d_fp8_dequant.bytes < need_deq) {
+        if (!s.d_fp8_dequant.alloc(need_deq, &vram_used_bytes_)) return LOOM_ERR_OOM_VRAM;
+      }
+      deq_scratch = s.d_fp8_dequant.ptr;
+    }
+    const auto* x_base = static_cast<const uint8_t*>(s.d_moe_x.ptr);
+    auto* g_base = static_cast<uint8_t*>(s.d_moe_g.ptr);
+    auto* u_base = static_cast<uint8_t*>(s.d_moe_u.ptr);
+    const auto* mid_base = static_cast<const uint8_t*>(s.d_moe_mid.ptr);
+    auto* dn_base = static_cast<uint8_t*>(s.d_moe_down.ptr);
+    const size_t x_row_b = static_cast<size_t>(L_DIM) * sizeof(uint16_t);
+    const size_t mid_row_b = static_cast<size_t>(I_DIM) * sizeof(uint16_t);
+    for (int32_t g = 0; g < G; ++g) {
+      const int32_t row0 = offsets[static_cast<size_t>(g)];
+      const int32_t me = offsets[static_cast<size_t>(g + 1)] - row0;
+      if (me <= 0) continue;
+      const auto& v = views[static_cast<size_t>(g)];
+      if (hy4_ops_->int4_g128_gemm_bf16(stream, x_base + static_cast<size_t>(row0) * x_row_b,
+                                        v.gate_w, v.gate_sf, me, I_DIM, L_DIM, cpu_emulate_w4a4_,
+                                        1.0f, 0.0f, g_base + static_cast<size_t>(row0) * mid_row_b, deq_scratch) != 0 ||
+          hy4_ops_->int4_g128_gemm_bf16(stream, x_base + static_cast<size_t>(row0) * x_row_b,
+                                        v.up_w, v.up_sf, me, I_DIM, L_DIM, cpu_emulate_w4a4_,
+                                        1.0f, 0.0f, u_base + static_cast<size_t>(row0) * mid_row_b, deq_scratch) != 0) {
+        return LOOM_ERR_CUDA;
+      }
+    }
+    if (loom_cuda_swiglu_bf16(stream, s.d_moe_g.ptr, s.d_moe_u.ptr,
+                              static_cast<int64_t>(total_rows) * I_DIM, cfg_.swiglu_limit, s.d_moe_mid.ptr) != 0) {
       return LOOM_ERR_CUDA;
     }
-  }
-  if (hy4_ops_->nvfp4_grouped_gemm_ptrs(stream, s.d_moe_q.ptr, s.d_moe_sf.ptr, moe_grouped_scratch_.up_w.data(), moe_grouped_scratch_.up_sf.data(), moe_grouped_scratch_.up_alpha.data(), offsets.data(), G, I_DIM, L_DIM, s.d_moe_u.ptr) != 0 ||
-      loom_cuda_swiglu_bf16(stream, s.d_moe_g.ptr, s.d_moe_u.ptr,
-                            static_cast<int64_t>(total_rows) * I_DIM, cfg_.swiglu_limit, s.d_moe_mid.ptr) != 0 ||
-      hy4_ops_->quantize_bf16_to_nvfp4_grouped(stream, s.d_moe_mid.ptr, offsets.data(), moe_grouped_scratch_.down_in.data(), G, I_DIM, s.d_moe_q.ptr, s.d_moe_sf.ptr) != 0 ||
-      hy4_ops_->nvfp4_grouped_gemm_ptrs(stream, s.d_moe_q.ptr, s.d_moe_sf.ptr, moe_grouped_scratch_.down_w.data(), moe_grouped_scratch_.down_sf.data(), moe_grouped_scratch_.down_alpha.data(), offsets.data(), G, L_DIM, I_DIM, s.d_moe_down.ptr) != 0) {
-    return LOOM_ERR_CUDA;
+    for (int32_t g = 0; g < G; ++g) {
+      const int32_t row0 = offsets[static_cast<size_t>(g)];
+      const int32_t me = offsets[static_cast<size_t>(g + 1)] - row0;
+      if (me <= 0) continue;
+      const auto& v = views[static_cast<size_t>(g)];
+      if (hy4_ops_->int4_g128_gemm_bf16(stream, mid_base + static_cast<size_t>(row0) * mid_row_b,
+                                        v.down_w, v.down_sf, me, L_DIM, I_DIM, cpu_emulate_w4a4_,
+                                        1.0f, 0.0f, dn_base + static_cast<size_t>(row0) * x_row_b, deq_scratch) != 0) {
+        return LOOM_ERR_CUDA;
+      }
+    }
+  } else {
+    const bool same_gate_up_in = moe_grouped_scratch_.populate_grouped(views);
+
+    if (hy4_ops_->quantize_bf16_to_nvfp4_grouped(stream, s.d_moe_x.ptr, offsets.data(), moe_grouped_scratch_.gate_in.data(), G, L_DIM, s.d_moe_q.ptr, s.d_moe_sf.ptr) != 0 ||
+        hy4_ops_->nvfp4_grouped_gemm_ptrs(stream, s.d_moe_q.ptr, s.d_moe_sf.ptr, moe_grouped_scratch_.gate_w.data(), moe_grouped_scratch_.gate_sf.data(), moe_grouped_scratch_.gate_alpha.data(), offsets.data(), G, I_DIM, L_DIM, s.d_moe_g.ptr) != 0) {
+      return LOOM_ERR_CUDA;
+    }
+
+    if (!same_gate_up_in) {
+      if (hy4_ops_->quantize_bf16_to_nvfp4_grouped(stream, s.d_moe_x.ptr, offsets.data(), moe_grouped_scratch_.up_in.data(), G, L_DIM, s.d_moe_q.ptr, s.d_moe_sf.ptr) != 0) {
+        return LOOM_ERR_CUDA;
+      }
+    }
+    if (hy4_ops_->nvfp4_grouped_gemm_ptrs(stream, s.d_moe_q.ptr, s.d_moe_sf.ptr, moe_grouped_scratch_.up_w.data(), moe_grouped_scratch_.up_sf.data(), moe_grouped_scratch_.up_alpha.data(), offsets.data(), G, I_DIM, L_DIM, s.d_moe_u.ptr) != 0 ||
+        loom_cuda_swiglu_bf16(stream, s.d_moe_g.ptr, s.d_moe_u.ptr,
+                              static_cast<int64_t>(total_rows) * I_DIM, cfg_.swiglu_limit, s.d_moe_mid.ptr) != 0 ||
+        hy4_ops_->quantize_bf16_to_nvfp4_grouped(stream, s.d_moe_mid.ptr, offsets.data(), moe_grouped_scratch_.down_in.data(), G, I_DIM, s.d_moe_q.ptr, s.d_moe_sf.ptr) != 0 ||
+        hy4_ops_->nvfp4_grouped_gemm_ptrs(stream, s.d_moe_q.ptr, s.d_moe_sf.ptr, moe_grouped_scratch_.down_w.data(), moe_grouped_scratch_.down_sf.data(), moe_grouped_scratch_.down_alpha.data(), offsets.data(), G, L_DIM, I_DIM, s.d_moe_down.ptr) != 0) {
+      return LOOM_ERR_CUDA;
+    }
   }
   if (use_f64_acc) {
     if (hy4_ops_->scatter_weighted_add_bf16_to_f64(stream, s.d_moe_down.ptr, static_cast<const int32_t*>(s.d_moe_row_to_tok[b].ptr), static_cast<const float*>(s.d_moe_row_weights[b].ptr), total_rows, L_DIM, static_cast<double*>(s.d_routed_lat_f64.ptr)) != 0) {
@@ -271,7 +379,7 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
     return LOOM_ERR_CUDA;
   }
 
-  const uint64_t tp_d2h0 = profile_enabled_ ? pal::monotonic_ns() : 0;
+  const uint64_t tp_d2h0 = (profile_enabled_ || profile_layers_) ? pal::monotonic_ns() : 0;
   if (profile_enabled_) step_prof_.router_enq_ms += static_cast<double>(tp_d2h0 - tp_r0) / 1e6;
 
   /* 3. Wait IMMEDIATELY for router packet (mapped spin-wait when in-graph, else ev_d2h_done_ sync). */
@@ -284,7 +392,13 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
   } else {
     if (loom_cuda_event_sync(ev_d2h_done_) != 0) return LOOM_ERR_CUDA;
   }
-  const uint64_t tp_part0 = profile_enabled_ ? pal::monotonic_ns() : 0;
+  // The router packet follows all preceding compute-stream waits on
+  // ev_l2_copy_done_. It is now safe to recycle the previous layer's frames.
+  if (dualbus_pins_pending_) {
+    shuttle_.finish_dualbus_dma_batch(0);
+    dualbus_pins_pending_ = false;
+  }
+  const uint64_t tp_part0 = (profile_enabled_ || profile_layers_) ? pal::monotonic_ns() : 0;
   const double layer_d2h_ms = (profile_enabled_ || profile_layers_)
                                   ? (static_cast<double>(tp_part0 - tp_d2h0) / 1e6)
                                   : 0.0;
@@ -295,9 +409,10 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
   }
 
   auto enqueue_shared_experts = [&]() -> LoomStatus {
-    return run_nvfp4_mlp_gpu(compute_stream_, s.d_normed.ptr, T,
-                             lg.shared_gate, lg.shared_up, lg.shared_down,
-                             0.0f, s.d_shared_out.ptr);
+    return run_mlp_gpu(compute_stream_, s.d_normed.ptr, T,
+                       lg.shared_gate, lg.shared_up, lg.shared_down,
+                       lg.shared_gate_lin, lg.shared_up_lin, lg.shared_down_lin,
+                       0.0f, s.d_shared_out.ptr);
   };
 
   const uint8_t* pkt_base =
@@ -476,6 +591,10 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
   std::sort(misses.begin(), misses.end(), by_eid);
 
   const size_t total_active_experts = gpu_hits.size() + misses.size();
+  if (is_int4_moe_ && T > 8) {
+    // Cover every pack before launching CPU workers, including split prefill experts.
+    moe_grouped_scratch_.reserve_int4_decode(static_cast<size_t>(cfg_.n_routed_experts), topk_cnt);
+  }
   const double avg_toks_per_exp =
       (total_active_experts > 0) ? (static_cast<double>(topk_cnt) / static_cast<double>(total_active_experts)) : 0.0;
   const bool want_path_b = !misses.empty() && ((avg_toks_per_exp > 8.0) || (T >= path_b_min_t_));
@@ -489,8 +608,7 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
     if (expert_cache_.staging_half_capacity() < stage_cap) {
       drain_pending_promote();
       const uint32_t cap_before = expert_cache_.capacity_slots();
-      const uint64_t stage_need =
-          2ULL * static_cast<uint64_t>(stage_cap) * std::max<uint64_t>(expert_cache_.slot_bytes(), 3974144ULL);
+      const uint64_t stage_need = expert_cache_.prefill_staging_growth_bytes(stage_cap);
       shuttle_.ensure_l1_capacity(stage_need, memory::ObjectClass::kScratch,
                                   expert_cache_, compute_stream_, &vram_used_bytes_);
       /* If elastic shrink relocated/evicted L1 expert chunks, re-resolve gpu_hits pointers cleanly! */
@@ -630,8 +748,13 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
       moe_expert_outs_.resize(total_assigns * L_DIM);
       moe_assign_tok_ids_.resize(total_assigns);
       moe_assign_weights_.resize(total_assigns);
-      moe_cpu_tasks_.clear();
-      moe_cpu_tasks_.reserve(miss_idxs.size());
+      if (is_int4_moe_) {
+        moe_cpu_int4_tasks_.clear();
+        moe_cpu_int4_tasks_.reserve(miss_idxs.size());
+      } else {
+        moe_cpu_tasks_.clear();
+        moe_cpu_tasks_.reserve(miss_idxs.size());
+      }
 
       size_t cursor = 0;
       size_t gather_cur = 0;
@@ -662,29 +785,49 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
           task_x_bf16 = moe_gathered_x_.data() + g_start * L_DIM;
           gather_cur += static_cast<size_t>(me);
         }
-        LoomCpuRoutedExpertTask rt{};
-        rt.gate_w = e_slab + slot.gate_proj.weight_offset;
-        rt.gate_s = e_slab + slot.gate_proj.scale_offset;
-        rt.gate_scale_2 = slot.gate_proj.weight_scale_2;
-        rt.gate_input_scale = slot.gate_proj.input_scale;
-        rt.up_w = e_slab + slot.up_proj.weight_offset;
-        rt.up_s = e_slab + slot.up_proj.scale_offset;
-        rt.up_scale_2 = slot.up_proj.weight_scale_2;
-        rt.up_input_scale = slot.up_proj.input_scale;
-        rt.down_w = e_slab + slot.down_proj.weight_offset;
-        rt.down_s = e_slab + slot.down_proj.scale_offset;
-        rt.down_scale_2 = slot.down_proj.weight_scale_2;
-        rt.down_input_scale = slot.down_proj.input_scale;
-        rt.x_bf16 = task_x_bf16;
-        rt.routing_weights = nullptr;
-        rt.out_fp32 = moe_expert_outs_.data() + cursor * L_DIM;
-        rt.m_tokens = me;
-        rt.hidden_dim = L_DIM;
-        rt.inter_dim = I_DIM;
-        rt.swiglu_limit = cfg_.swiglu_limit;
-        rt.accumulate_out = false;
-        rt.emulate_w4a4 = cpu_emulate_w4a4_;
-        moe_cpu_tasks_.push_back(rt);
+        if (is_int4_moe_) {
+          LoomCpuInt4RoutedExpertTask rt{};
+          rt.gate_w = reinterpret_cast<const uint32_t*>(e_slab + slot.gate_proj.weight_offset);
+          rt.gate_s = reinterpret_cast<const uint16_t*>(e_slab + slot.gate_proj.scale_offset);
+          rt.up_w = reinterpret_cast<const uint32_t*>(e_slab + slot.up_proj.weight_offset);
+          rt.up_s = reinterpret_cast<const uint16_t*>(e_slab + slot.up_proj.scale_offset);
+          rt.down_w = reinterpret_cast<const uint32_t*>(e_slab + slot.down_proj.weight_offset);
+          rt.down_s = reinterpret_cast<const uint16_t*>(e_slab + slot.down_proj.scale_offset);
+          rt.x_bf16 = task_x_bf16;
+          rt.routing_weights = nullptr;
+          rt.out_fp32 = moe_expert_outs_.data() + cursor * L_DIM;
+          rt.m_tokens = me;
+          rt.hidden_dim = L_DIM;
+          rt.inter_dim = I_DIM;
+          rt.swiglu_limit = cfg_.swiglu_limit;
+          rt.accumulate_out = false;
+          rt.emulate_w4a8 = cpu_emulate_w4a4_;
+          moe_cpu_int4_tasks_.push_back(rt);
+        } else {
+          LoomCpuRoutedExpertTask rt{};
+          rt.gate_w = e_slab + slot.gate_proj.weight_offset;
+          rt.gate_s = e_slab + slot.gate_proj.scale_offset;
+          rt.gate_scale_2 = slot.gate_proj.weight_scale_2;
+          rt.gate_input_scale = slot.gate_proj.input_scale;
+          rt.up_w = e_slab + slot.up_proj.weight_offset;
+          rt.up_s = e_slab + slot.up_proj.scale_offset;
+          rt.up_scale_2 = slot.up_proj.weight_scale_2;
+          rt.up_input_scale = slot.up_proj.input_scale;
+          rt.down_w = e_slab + slot.down_proj.weight_offset;
+          rt.down_s = e_slab + slot.down_proj.scale_offset;
+          rt.down_scale_2 = slot.down_proj.weight_scale_2;
+          rt.down_input_scale = slot.down_proj.input_scale;
+          rt.x_bf16 = task_x_bf16;
+          rt.routing_weights = nullptr;
+          rt.out_fp32 = moe_expert_outs_.data() + cursor * L_DIM;
+          rt.m_tokens = me;
+          rt.hidden_dim = L_DIM;
+          rt.inter_dim = I_DIM;
+          rt.swiglu_limit = cfg_.swiglu_limit;
+          rt.accumulate_out = false;
+          rt.emulate_w4a4 = cpu_emulate_w4a4_;
+          moe_cpu_tasks_.push_back(rt);
+        }
         cursor += static_cast<size_t>(me);
       }
 
@@ -696,9 +839,14 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
       out_desc.hidden_dim = L_DIM;
       out_desc.out_tokens_f64 = dst_f64;
 
-      if (cpu_batch_guard.begin(moe_cpu_tasks_.data(),
-                                static_cast<uint32_t>(moe_cpu_tasks_.size()),
-                                &out_desc) != 0) {
+      const int begin_rc = is_int4_moe_
+                               ? cpu_batch_guard.begin_int4(moe_cpu_int4_tasks_.data(),
+                                                            static_cast<uint32_t>(moe_cpu_int4_tasks_.size()),
+                                                            &out_desc)
+                               : cpu_batch_guard.begin(moe_cpu_tasks_.data(),
+                                                       static_cast<uint32_t>(moe_cpu_tasks_.size()),
+                                                       &out_desc);
+      if (begin_rc != 0) {
         return LOOM_ERR_INVALID_ARG;
       }
       return LOOM_OK;
@@ -724,11 +872,16 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
     moe_cpu_l2_idxs_.clear();
     moe_gpu_l2_handles_.clear();
     moe_cpu_l2_handles_.clear();
-    const bool allow_dualbus =
-        has_l2_hits && (moe_l2_hit_idxs_.size() >= 2u) && (copy_stream_ != nullptr) &&
-        (dualbus_pct_ > 0) && (expert_cache_.slot_bytes() > 0ULL) &&
-        d_l2_dualbus_buf_.alloc(static_cast<size_t>(kHy4DualBusSlots) * expert_cache_.slot_bytes(),
-                                &vram_used_bytes_);
+    // Path B and older v2 tables retain independent quantization. Only
+    // batch waves when the backend also preserves their FP64 boundaries.
+    const bool layer_w4a8 = is_int4_moe_ && cpu_emulate_w4a4_ && T > 0 && T <= 8 &&
+        (L_DIM & 127) == 0 && (I_DIM & 127) == 0 &&
+        hy4_ops_->struct_size >= sizeof(LoomExtHy4Ops) && hy4_ops_->int4_g128_decode_layer_f64 &&
+        hy4_ops_->int4_g128_decode_moe_f64 && hy4_ops_->int4_g128_decode_moe_set_f64;
+    const int32_t layer_tokens = layer_w4a8 ? T : 0;
+    const bool wide_wave = layer_w4a8 && d_l2_dualbus_buf_.bytes >= 2u * kHy4Int4Wave * expert_cache_.slot_bytes();
+    const size_t k_wave = wide_wave ? kHy4Int4Wave : kHy4DualBusWave;
+    const bool allow_dualbus = has_l2_hits && moe_l2_hit_idxs_.size() >= 2u && d_l2_dualbus_buf_.ptr;
     if (allow_dualbus) {
       const size_t n_l2 = moe_l2_hit_idxs_.size();
       auto& order = moe_dualbus_order_;
@@ -795,27 +948,29 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
      * host vectors are pre-reserved to E at init (`reserve_moe_host_scratch()`), so no wave,
      * descriptor, grouped-pointer, or row-map scratch vectors grow while Zen 5 CPU workers run. */
     const size_t n_gpu_l2 = moe_gpu_l2_idxs_.size();
-    const size_t k_wave = static_cast<size_t>(kHy4DualBusWave);
+    if (profile_enabled_) {
+      step_prof_.cpu_l2 += static_cast<uint32_t>(moe_cpu_l2_idxs_.size());
+      step_prof_.gpu_l2 += static_cast<uint32_t>(n_gpu_l2);
+      step_prof_.l3 += static_cast<uint32_t>(moe_l3_miss_idxs_.size());
+    }
     const size_t n_waves = (n_gpu_l2 + k_wave - 1u) / k_wave;
     moe_gpu_l2_views_.resize(n_gpu_l2);
-    moe_dualbus_swizzles_[0].reserve(k_wave);
-    moe_dualbus_swizzles_[1].reserve(k_wave);
-    moe_wave_pack_.views.reserve(k_wave);
-    moe_wave_pack_.offsets.reserve(k_wave + 1u);
     moe_wave_pack_.row_to_tok.reserve(topk_cnt);
     moe_wave_pack_.row_weights.reserve(topk_cnt);
     if (has_gpu_hits || !la_hit_views.empty() || has_gpu_l2) {
-      int32_t pre_rows = 0;
+      int32_t pre_rows = is_int4_moe_ ? T : 0;
       size_t pre_sf = 0u;
       auto acc_pack = [&](const std::vector<int32_t>& offs) {
         if (offs.size() < 2u) return;
         pre_rows = std::max(pre_rows, offs.back());
-        size_t sf = 0u;
-        for (size_t g = 0; g + 1u < offs.size(); ++g) {
-          const int32_t me = offs[g + 1u] - offs[g];
-          sf += std::max(loom_cuda_nvfp4_sf_bytes(me, L_DIM), loom_cuda_nvfp4_sf_bytes(me, I_DIM));
+        if (!is_int4_moe_) {
+          size_t sf = 0u;
+          for (size_t g = 0; g + 1u < offs.size(); ++g) {
+            const int32_t me = offs[g + 1u] - offs[g];
+            sf += std::max(loom_cuda_nvfp4_sf_bytes(me, L_DIM), loom_cuda_nvfp4_sf_bytes(me, I_DIM));
+          }
+          pre_sf = std::max(pre_sf, sf);
         }
-        pre_sf = std::max(pre_sf, sf);
       };
       acc_pack(hit_offsets);
       acc_pack(la_hit_offsets);
@@ -827,7 +982,9 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
         for (size_t j = j_beg; j < j_end; ++j) {
           const int32_t me = static_cast<int32_t>(misses[moe_gpu_l2_idxs_[j]].assigns.size());
           w_rows += me;
-          w_sf += std::max(loom_cuda_nvfp4_sf_bytes(me, L_DIM), loom_cuda_nvfp4_sf_bytes(me, I_DIM));
+          if (!is_int4_moe_) {
+            w_sf += std::max(loom_cuda_nvfp4_sf_bytes(me, L_DIM), loom_cuda_nvfp4_sf_bytes(me, I_DIM));
+          }
         }
         pre_rows = std::max(pre_rows, w_rows);
         pre_sf = std::max(pre_sf, w_sf);
@@ -850,7 +1007,7 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
       cpu_wave1_started = true;
     }
 
-    /* Helper: Stage 1 double-buffered Dual-Bus wave (up to 4 NVFP4 experts -> 1 event, 1 batched swizzle, 1 launch!). */
+    /* Double-buffer up to eight W4A8 or four NVFP4 experts per wave. */
     auto stage_gpu_l2_wave = [&](size_t w) -> bool {
       const int half = static_cast<int>(w & 1u);
       if (w >= 2u) {
@@ -870,7 +1027,7 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
             mh.slab_base, mh.slot_desc, copy_stream_, view,
             /*protect_layer_begin=*/active_num_layers_, &moe_dualbus_swizzles_[half]);
         if (!promoted) {
-          const int slot = half * kHy4DualBusWave + static_cast<int>(j - j_beg);
+          const int slot = half * static_cast<int>(k_wave) + static_cast<int>(j - j_beg);
           void* dst = static_cast<uint8_t*>(d_l2_dualbus_buf_.ptr) +
                       static_cast<size_t>(slot) * expert_cache_.slot_bytes();
           if (!expert_cache_.upload_expert_to_dev_ptr(mh.slab_base, mh.slot_desc, dst, slot,
@@ -887,6 +1044,7 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
     size_t last_copied_wave = 0;
     bool gpu_l2_copied = false;
     LoomStatus gpu_st = LOOM_OK;
+    const uint64_t pre_start = profile_enabled_ ? pal::monotonic_ns() : 0;
     if (has_gpu_l2) {
       const size_t init_waves = std::min<size_t>(n_waves, 2u);
       for (size_t w = 0; w < init_waves; ++w) {
@@ -902,6 +1060,9 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
 
     /* Concurrently enqueue Shared NVFP4 Expert (if not already in CUDA Graph!) + promote/LA flush + L1 GPU Hits! */
     const uint64_t tp_g0 = profile_enabled_ ? pal::monotonic_ns() : 0;
+    if (profile_enabled_ && has_gpu_l2) {
+      step_prof_.dualbus_prestage_ms += static_cast<double>(tp_g0 - pre_start) / 1e6;
+    }
     if (gpu_st == LOOM_OK && !shared_already_launched) gpu_st = enqueue_shared_experts();
     if (gpu_st == LOOM_OK && promote_in_flight_) {
       if (loom_cuda_stream_wait_event(compute_stream_, ev_promote_done_) != 0 ||
@@ -926,7 +1087,9 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
     }
     bool gpu_acc_inited = false;
     bool host_buf_busy[2] = {false, false};
-    const bool decode_moe_dims_ok = use_decode_nvfp4_moe_ && ((L_DIM & 15) == 0) && ((I_DIM & 15) == 0);
+    const bool decode_moe_dims_ok =
+        is_int4_moe_ ? (((L_DIM & 127) == 0) && ((I_DIM & 127) == 0))
+                     : (use_decode_nvfp4_moe_ && ((L_DIM & 15) == 0) && ((I_DIM & 15) == 0));
     if (gpu_st == LOOM_OK && has_gpu_hits) {
       int32_t hit_max_me = 0;
       for (size_t g = 0; g + 1 < hit_offsets.size(); ++g) {
@@ -934,7 +1097,7 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
       }
       gpu_st = run_gpu_grouped_experts(compute_stream_, 0, d_xlat_ptr, hit_views, hit_offsets,
                                        hit_row_to_tok.data(), hit_row_weights.data(), hit_offsets.back(),
-                                       /*use_f64_acc=*/true, /*zero_init_num_tokens=*/T);
+                                       /*use_f64_acc=*/true, /*zero_init_num_tokens=*/T, layer_tokens);
       gpu_acc_inited = (gpu_st == LOOM_OK);
       if (gpu_st == LOOM_OK && (!decode_moe_dims_ok || hit_max_me > 8)) {
         if (loom_cuda_event_record(ev_l2_compute_done_[0], compute_stream_) != 0) {
@@ -963,7 +1126,7 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
         gpu_st = run_gpu_grouped_experts(compute_stream_, 1, d_xlat_ptr, la_hit_views, la_hit_offsets,
                                          la_hit_row_to_tok.data(), la_hit_row_weights.data(),
                                          la_hit_offsets.back(), /*use_f64_acc=*/true,
-                                         /*zero_init_num_tokens=*/gpu_acc_inited ? 0 : T);
+                                         /*zero_init_num_tokens=*/gpu_acc_inited ? 0 : T, layer_tokens);
         if (gpu_st == LOOM_OK) {
           gpu_acc_inited = true;
           if (!decode_moe_dims_ok || la_max_me > 8) {
@@ -990,13 +1153,18 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
     lookahead_used_transient_ = false;
     lookahead_transient_views_.clear();
 
+    auto flush_compute = [&]() {
+      const uint64_t start = profile_enabled_ ? pal::monotonic_ns() : 0;
+      loom_cuda_stream_query(compute_stream_);
+      if (profile_enabled_) step_prof_.query_ms += static_cast<double>(pal::monotonic_ns() - start) / 1e6;
+    };
     /* Non-blocking WSL2 WDDM command-buffer flush ONLY when CPU MoE will actually run and no Dual-Bus waves follow
      * (otherwise Dual-Bus tail or next-layer event_sync flushes in ONE WDDM packet -> saves ~40-80 WDDM thunks/step!). */
     if (gpu_st == LOOM_OK && !has_gpu_l2 && (cpu_wave1_started || has_l3_misses)) {
-      loom_cuda_stream_query(compute_stream_);
+      flush_compute();
     }
 
-    /* Pipelined Batched Dual-Bus GPU L2 Execution (1 batched swizzle + 1 SM120 NVFP4 TC launch per <=4 experts!). */
+    /* Consume each half only after its copy event. Only NVFP4 needs a swizzle. */
     if (gpu_st == LOOM_OK && has_gpu_l2) {
       for (size_t w = 0; w < n_waves; ++w) {
         const int half = static_cast<int>(w & 1u);
@@ -1027,9 +1195,13 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
                                          moe_wave_pack_.views, moe_wave_pack_.offsets,
                                          moe_wave_pack_.row_to_tok.data(), moe_wave_pack_.row_weights.data(),
                                          cur_row, /*use_f64_acc=*/true,
-                                         /*zero_init_num_tokens=*/gpu_acc_inited ? 0 : T);
+                                         /*zero_init_num_tokens=*/gpu_acc_inited ? 0 : T, layer_tokens,
+                                         j_end - j_beg > kHy4DualBusWave
+                                             ? moe_wave_pack_.offsets[kHy4DualBusWave] : 0);
+        // The last two halves are protected across layers by the next router wait.
+        const bool need_reuse_event = !is_int4_moe_ || wave_uses_host_buf || w + 2u < n_waves;
         if (gpu_st != LOOM_OK ||
-            loom_cuda_event_record(ev_l2_compute_done_[half], compute_stream_) != 0) {
+            (need_reuse_event && loom_cuda_event_record(ev_l2_compute_done_[half], compute_stream_) != 0)) {
           if (gpu_st == LOOM_OK) gpu_st = LOOM_ERR_CUDA;
           break;
         }
@@ -1046,7 +1218,7 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
         }
       }
       if (gpu_st == LOOM_OK && (cpu_wave1_started || has_l3_misses)) {
-        loom_cuda_stream_query(compute_stream_);
+        flush_compute();
       }
     }
 
@@ -1054,7 +1226,9 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
      * RIGHT NOW so PCIe 5.0 overlaps Layer l's CPU MoE tail + Layer l+1 Attention with ZERO bubble! */
     if (gpu_st == LOOM_OK && step_lookahead_active_ &&
         pending_lookahead_layer_ == layer_idx + 1 && !pending_lookahead_eids_.empty()) {
+      const uint64_t start = profile_enabled_ ? pal::monotonic_ns() : 0;
       launch_pending_lookahead_for_layer(layer_idx + 1);
+      if (profile_enabled_) step_prof_.lookahead_ms += static_cast<double>(pal::monotonic_ns() - start) / 1e6;
     }
 
     /* M13 1-Layer-Ahead DSA Top-K KV Indexer Lookahead (runs on IDLE GPU during SWA Layer `l` cpu_moe!). */
@@ -1095,12 +1269,21 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
         return LOOM_ERR_INVALID_ARG;
       }
     }
+    if (profile_enabled_ && cpu_wave1_started) {
+      step_prof_.cpu_wave1_wait_ms += static_cast<double>(pal::monotonic_ns() - tp_cwait0) / 1e6;
+    }
     /* Keep pinned L2 frames alive until copy_stream_ finishes reading them in 3-tier tight-RAM mode!
      * Only clear l2_pin_guard.sync_stream when gpu_st == LOOM_OK: if a later Dual-Bus wave failed
      * partway after queuing async H2D on copy_stream_ without recording ev_l2_copy_done_, keep
      * sync_stream = copy_stream_ so ~L2PinGuard() syncs the full copy_stream_ before unpinning! */
     if (gpu_l2_copied && shuttle_.is_experts_l3_tiered() && gpu_st == LOOM_OK) {
-      if (loom_cuda_event_sync(ev_l2_copy_done_[last_copied_wave & 1u]) != 0) {
+      if (is_int4_moe_ && !is_prefill_step && router_mapped_signal && T <= 8) {
+        // Transfer ownership while the layer pin still protects every frame.
+        // Only the single-sequence graph path has a guaranteed router/head
+        // fence. Error cleanup drains compute_stream_ before releasing pins.
+        shuttle_.pin_frames_for_dualbus_dma(0, moe_gpu_l2_handles_);
+        dualbus_pins_pending_ = true;
+      } else if (loom_cuda_event_sync(ev_l2_copy_done_[last_copied_wave & 1u]) != 0) {
         return LOOM_ERR_CUDA;
       }
       l2_pin_guard.sync_stream = nullptr;
@@ -1119,7 +1302,9 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
 
     /* Wave 2 (ONLY active in 3-tier tight-RAM mode): wait for overlapped L3 O_DIRECT experts & fold in FP64! */
     if (has_l3_misses) {
+      const uint64_t start = profile_enabled_ ? pal::monotonic_ns() : 0;
       if (!shuttle_.wait_layer_l3_experts(moe_l3_handles_)) return LOOM_ERR_IO;
+      if (profile_enabled_) step_prof_.l3_wait_ms += static_cast<double>(pal::monotonic_ns() - start) / 1e6;
       /* ShuttlePaging L3->L2 Lane (Spot 2): Demand I/O finished -> immediately fire Layer `layer_idx + 1`
        * L3->L2 NVMe prefetch to overlap with Wave 2 CPU MoE + Layer `layer_idx + 1` GPU Attention! */
       if (pending_l3_lookahead_layer_ == layer_idx + 1 && !pending_l3_lookahead_eids_.empty()) {
@@ -1301,6 +1486,10 @@ void Hy4FlashModel::drain_pending_promote() {
     loom_cuda_stream_sync(compute_stream_);
   }
   shuttle_.finish_l1_promote_batch();
+  if (dualbus_pins_pending_) {
+    shuttle_.finish_dualbus_dma_batch(0);
+    dualbus_pins_pending_ = false;
+  }
   shuttle_.finish_lookahead_batch();
   shuttle_.drain_l3_prefetch();
   expert_cache_.mark_async_promote_drained();

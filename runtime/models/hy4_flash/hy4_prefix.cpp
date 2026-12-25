@@ -223,7 +223,8 @@ void Hy4FlashModel::release_sequence(uint64_t seq_id, bool keep_as_prefix) {
       const auto& ls = loader_.stats();
       const uint32_t max_exp = static_cast<uint32_t>(
           ls.experts_l3_tiered ? ls.l3_tiered_experts_count : ls.packed_experts_count);
-      shuttle_.reclaim_idle_l1_to_experts(expert_cache_, vram_used_bytes_, max_exp);
+      shuttle_.reclaim_idle_l1_to_experts(expert_cache_, vram_used_bytes_,
+                                           is_int4_moe_ ? std::min(max_exp, initial_expert_slots_) : max_exp);
     }
   }
 }

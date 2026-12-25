@@ -99,6 +99,7 @@ int32_t loom_cuda_release_scratch(void) {
   loom_kernel_cuda::release_router_combine_scratch();
   loom_kernel_cuda::release_lowbit_kv_scratch();
   loom_kernel_cuda::release_dsv41_quant_scratch();
+  loom_kernel_cuda::release_int4_g128_moe_scratch();
   clear_cuda_err();
   return 0;
 }

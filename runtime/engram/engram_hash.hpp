@@ -523,6 +523,56 @@ class EngramHasher {
     finalize_token_live(out_live_head_mask, num_tokens, num_hash_cols, out_token_live);
   }
 
+  /* Full-batch pread() gather for native BF16 Engram tables (Hy4.1-Flash, no scale_inv). */
+  static bool gather_bf16_rows_pread(const EngramShardView& view,
+                                     const int32_t* buckets,
+                                     int32_t num_tokens,
+                                     int32_t num_hash_cols,
+                                     uint16_t* out_bf16,
+                                     uint8_t* out_live_head_mask,
+                                     uint8_t* out_token_live) {
+    const size_t total_items =
+        static_cast<size_t>(std::max<int32_t>(0, num_tokens)) *
+        static_cast<size_t>(std::max<int32_t>(0, num_hash_cols));
+    const size_t row_bytes = static_cast<size_t>(view.embed_dim) * sizeof(uint16_t);
+    const int64_t num_rows = view.num_rows;
+    const bool use_file = pal::is_valid_file(view.direct_fd) || pal::is_valid_file(view.fd);
+    const auto* mapped = static_cast<const uint8_t*>(view.weight_ptr);
+    constexpr size_t kBounceBytes = 16384ULL;
+    uint8_t* bounce = nullptr;
+    if (pal::is_valid_file(view.direct_fd)) {
+      bounce = static_cast<uint8_t*>(pal::alloc_aligned_4k(kBounceBytes));
+    }
+    struct BounceGuard {
+      uint8_t* ptr;
+      ~BounceGuard() { pal::free_aligned_4k(ptr); }
+    } guard{bounce};
+    bool ok = true;
+    for (size_t idx = 0; idx < total_items; ++idx) {
+      const int32_t b = buckets[idx];
+      auto* dst = reinterpret_cast<uint8_t*>(out_bf16) + idx * row_bytes;
+      bool live = false;
+      if (b >= 0 && static_cast<int64_t>(b) < num_rows) {
+        const uint64_t off = static_cast<uint64_t>(b) * row_bytes;
+        if (use_file) {
+          live = pal::pread_direct_unaligned(view.direct_fd, view.fd, dst, row_bytes,
+                                             view.emb_file_offset + off, bounce, bounce ? kBounceBytes : 0ULL);
+        }
+        if (!live && mapped) {
+          std::memcpy(dst, mapped + off, row_bytes);
+          live = true;
+        }
+        if (!live) {
+          ok = false;
+        }
+      }
+      if (!live) std::memset(dst, 0, row_bytes);
+      out_live_head_mask[idx] = live ? 1u : 0u;
+    }
+    finalize_token_live(out_live_head_mask, num_tokens, num_hash_cols, out_token_live);
+    return ok;
+  }
+
  private:
   bool initialized_ = false;
   int32_t vocab_size_ = 0;

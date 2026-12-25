@@ -122,6 +122,7 @@ alignas(64) float g_fp8_e4m3_lut[256];
 alignas(64) uint16_t g_fp8_e4m3_to_bf16_lut[256];
 alignas(64) float g_ue8m0_lut[256];
 alignas(64) double g_ue8m0_f64_lut[256];
+alignas(64) double g_int4_silu_f64_lut[65536];
 std::once_flag g_lut_once;
 
 inline uint16_t f32_to_bf16_rn_early(float f) {
@@ -159,6 +160,14 @@ void init_ue4m3_lut() {
     const float sval = sgn ? -mag : mag;
     g_fp8_e4m3_lut[i] = sval;
     g_fp8_e4m3_to_bf16_lut[i] = f32_to_bf16_rn_early(sval);
+  }
+  /* Exact 65,536-entry BF16 -> FP64 SiLU LUT (bit-identical to GPU Int4SiluF64Lut and std::exp). */
+  for (uint32_t b = 0; b < 65536u; ++b) {
+    const uint32_t u = b << 16;
+    float gf = 0.0f;
+    std::memcpy(&gf, &u, sizeof(float));
+    const double gd = static_cast<double>(gf);
+    g_int4_silu_f64_lut[b] = gd / (1.0 + std::exp(-gd));
   }
 }
 
@@ -325,6 +334,17 @@ inline float dsv41_clamped_swiglu_f64(float g, float u, float limit) {
   const double gd = static_cast<double>(g);
   const double ud = static_cast<double>(u);
   return static_cast<float>((gd / (1.0 + std::exp(-gd))) * ud);
+}
+
+inline float int4_clamped_swiglu_f64_lut(uint16_t g_bits, float u_bf16, float limit, double silu_at_limit) {
+  if (limit > 0.0f) {
+    if (u_bf16 > limit) u_bf16 = limit;
+    if (u_bf16 < -limit) u_bf16 = -limit;
+    if (bf16_to_f32(g_bits) > limit) {
+      return static_cast<float>(silu_at_limit * static_cast<double>(u_bf16));
+    }
+  }
+  return static_cast<float>(g_int4_silu_f64_lut[g_bits] * static_cast<double>(u_bf16));
 }
 
 void compute_nvfp4_rows(
@@ -622,6 +642,95 @@ void compute_mxfp4_gate_up_rows(
   compute_mxfp4_rows(w3_fp4, w3_ue8m0, x_q_bf16, x_ue8m0, u_fp32, m_tokens, n_dim, k_dim, row_begin, row_end);
 }
 
+/* ============================================================================
+ * Native Packed uint4b8 INT4 Group-128 (Hy4.1-Flash W4A8) CPU Compute Helpers
+ * ============================================================================ */
+void quantize_per_token_fp8_bf16(
+    const uint16_t* x_bf16,
+    int32_t m_tokens,
+    int32_t k_dim,
+    uint16_t* out_q_bf16,
+    float* out_scales_f32) {
+  if (m_tokens <= 0 || k_dim <= 0) return;
+#if defined(LOOM_CPU_RUNTIME_AVX512) && defined(__x86_64__)
+  if (cpu_use_avx512_bf16() && (k_dim % 128) == 0) {
+    loom_cpu_avx512::pack_int4_w4a8_activations(
+        x_bf16, m_tokens, k_dim, out_q_bf16, out_scales_f32, g_fp8_e4m3_to_bf16_lut);
+    return;
+  }
+#endif
+  for (int32_t m = 0; m < m_tokens; ++m) {
+    const uint16_t* xr = x_bf16 + static_cast<size_t>(m) * k_dim;
+    uint16_t* yr = out_q_bf16 + static_cast<size_t>(m) * k_dim;
+    float amax = 0.0f;
+    for (int32_t k = 0; k < k_dim; ++k) {
+      const float raw = bf16_to_f32(xr[k]);
+      const float v = std::isfinite(raw) ? std::fabs(raw) : 0.0f;
+      if (v > amax) amax = v;
+    }
+    const bool nz = (amax > 1e-30f);
+    out_scales_f32[m] = nz ? (amax / 448.0f) : 1.0f;
+    const float inv_s = nz ? (448.0f / amax) : 0.0f;
+    for (int32_t k = 0; k < k_dim; ++k) {
+      const float raw = bf16_to_f32(xr[k]);
+      const float vf = std::isfinite(raw) ? raw : 0.0f;
+      const float p = vf * inv_s;
+      const float pf = std::isfinite(p) ? p : 0.0f;
+      const float sc = std::fmax(-448.0f, std::fmin(448.0f, pf));
+      const uint8_t q = encode_fp8_e4m3_rn(sc);
+      yr[k] = g_fp8_e4m3_to_bf16_lut[q];
+    }
+  }
+}
+
+void compute_int4_g128_rows(
+    const uint32_t* w_packed,
+    const uint16_t* s_bf16,
+    const uint16_t* x_bf16,
+    const float* x_scales_opt,
+    float* y_fp32,
+    int32_t m_tokens,
+    int32_t n_dim,
+    int32_t k_dim,
+    int32_t row_begin,
+    int32_t row_end) {
+  if (row_begin >= row_end || m_tokens <= 0) return;
+#if defined(LOOM_CPU_RUNTIME_AVX512) && defined(__x86_64__)
+  if (cpu_use_avx512_bf16()) {
+    loom_cpu_avx512::compute_int4_g128_rows(
+        w_packed, s_bf16, x_bf16, x_scales_opt, y_fp32,
+        m_tokens, n_dim, k_dim, row_begin, row_end);
+    return;
+  }
+#endif
+  const int32_t k_words = k_dim / 8;
+  const int32_t k_groups = k_dim / 128;
+  for (int32_t n = row_begin; n < row_end; ++n) {
+    const uint32_t* w_row = w_packed + static_cast<size_t>(n) * k_words;
+    const uint16_t* s_row = s_bf16 + static_cast<size_t>(n) * k_groups;
+    for (int32_t m = 0; m < m_tokens; ++m) {
+      const uint16_t* x_row = x_bf16 + static_cast<size_t>(m) * k_dim;
+      const double xsc = x_scales_opt ? static_cast<double>(x_scales_opt[m]) : 1.0;
+      double acc = 0.0;
+      for (int32_t g = 0; g < k_groups; ++g) {
+        const double ws = static_cast<double>(bf16_to_f32(s_row[g]));
+        const uint32_t* wg = w_row + g * 16;
+        const uint16_t* xg = x_row + g * 128;
+        double gsum = 0.0;
+        for (int32_t w = 0; w < 16; ++w) {
+          const uint32_t word = wg[w];
+          for (int j = 0; j < 8; ++j) {
+            const double wv = static_cast<double>(static_cast<int32_t>((word >> (4 * j)) & 0xFu) - 8);
+            gsum += static_cast<double>(bf16_to_f32(xg[w * 8 + j])) * wv;
+          }
+        }
+        acc = std::fma(gsum, ws, acc);
+      }
+      y_fp32[static_cast<size_t>(m) * n_dim + n] = static_cast<float>(acc * xsc);
+    }
+  }
+}
+
 int32_t validate_reduce_desc(const LoomCpuRoutedReduceDesc* d) {
   if (!d) return -1;
   if (d->num_tokens < 0 || d->hidden_dim <= 0) return -2;
@@ -642,6 +751,7 @@ struct LoomCpuPool {
     kRoutedPipeline = 3,
     kReduceF64 = 4,
     kMxfp4RoutedPipeline = 5,
+    kInt4RoutedPipeline = 6,
   };
 
   std::mutex api_mu;
@@ -657,8 +767,8 @@ struct LoomCpuPool {
   alignas(64) std::atomic<bool> stop_flag{false};
 
   /* Cache-line-isolated per-stage work cursors and arrival barriers for autonomous multi-stage execution. */
-  AlignedAtomicU32 stage_next[5];
-  AlignedAtomicU32 stage_arrived[4];
+  AlignedAtomicU32 stage_next[6];
+  AlignedAtomicU32 stage_arrived[5];
 
   bool in_flight = false;
   bool routed_async_in_flight = false;
@@ -679,6 +789,15 @@ struct LoomCpuPool {
   std::vector<uint8_t> mxfp4_mid_ue8m0;
   std::vector<size_t> mxfp4_mid_offsets;
   std::vector<size_t> mxfp4_mid_sc_offsets;
+
+  /* Native packed uint4b8 INT4-g128 routed expert pipeline state (Hy4.1-Flash) */
+  std::vector<LoomCpuInt4RoutedExpertTask> int4_tasks_buf;
+  std::vector<float> int4_x_scales;
+  std::vector<size_t> int4_x_sc_offsets;
+  std::vector<float> int4_mid_scales;
+  std::vector<size_t> int4_mid_sc_offsets;
+  std::vector<WorkItem> stage1b_items;
+  bool pipe_has_stage1b = false;
   std::vector<uint16_t> routed_x_q;          /* Optional W4A4-matched gate input scratch */
   std::vector<uint16_t> routed_x_q_up;       /* Optional W4A4-matched up input scratch (when scale differs) */
   std::vector<size_t> routed_x_offsets;
@@ -1111,6 +1230,187 @@ struct LoomCpuPool {
               }
             }
           }
+        }
+      } else if (current_op == OpKind::kInt4RoutedPipeline) {
+        /* Stage 0 (optional): Parallel per-token FP8 quantization of x_bf16. */
+        if (pipe_has_stage0) {
+          const uint32_t total0 = static_cast<uint32_t>(stage0_items.size());
+          while (true) {
+            const uint32_t idx = stage_next[0].v.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= total0) break;
+            const WorkItem wi = stage0_items[idx];
+            const auto& it = int4_tasks_buf[wi.task_idx];
+            const int32_t m_cnt = wi.row_end - wi.row_begin;
+            const size_t row_off = static_cast<size_t>(wi.row_begin) * it.hidden_dim;
+            quantize_per_token_fp8_bf16(
+                it.x_bf16 + row_off, m_cnt, it.hidden_dim,
+                routed_x_q.data() + routed_x_offsets[wi.task_idx] + row_off,
+                int4_x_scales.data() + int4_x_sc_offsets[wi.task_idx] + wi.row_begin);
+          }
+          worker_stage_barrier(0);
+        }
+
+        /* Stage 1: Gate + Up + BF16-rounded Clamped SwiGLU -> routed_mid_bf16. */
+        if (pipe_has_stage1) {
+          const uint32_t total1 = stage1_uniform ? stage1_total_items : static_cast<uint32_t>(stage1_items.size());
+          while (true) {
+            const uint32_t idx = stage_next[1].v.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= total1) break;
+            uint32_t task_idx;
+            int32_t row_begin;
+            int32_t row_end;
+            if (stage1_uniform) {
+              task_idx = idx / stage1_tiles_per_task;
+              const uint32_t tile = idx - task_idx * stage1_tiles_per_task;
+              row_begin = static_cast<int32_t>(tile) * pipe_row_tile;
+              row_end = std::min(stage1_uniform_dim, row_begin + pipe_row_tile);
+            } else {
+              const WorkItem wi = stage1_items[idx];
+              task_idx = wi.task_idx;
+              row_begin = wi.row_begin;
+              row_end = wi.row_end;
+            }
+            const auto& it = int4_tasks_buf[task_idx];
+            const int32_t rows = row_end - row_begin;
+            const size_t tile_elems = static_cast<size_t>(it.m_tokens) * rows;
+            if (g_buf.size() < tile_elems) g_buf.resize(tile_elems);
+            if (u_buf.size() < tile_elems) u_buf.resize(tile_elems);
+
+            const uint16_t* x_in = it.emulate_w4a8
+                ? (routed_x_q.data() + routed_x_offsets[task_idx])
+                : it.x_bf16;
+            const float* x_sc = it.emulate_w4a8
+                ? (int4_x_scales.data() + int4_x_sc_offsets[task_idx])
+                : nullptr;
+            const size_t w_off = static_cast<size_t>(row_begin) * (it.hidden_dim / 8);
+            const size_t s_off = static_cast<size_t>(row_begin) * (it.hidden_dim / 128);
+
+            compute_int4_g128_rows(
+                it.gate_w + w_off, it.gate_s + s_off, x_in, x_sc,
+                g_buf.data(), it.m_tokens, rows, it.hidden_dim, 0, rows);
+            compute_int4_g128_rows(
+                it.up_w + w_off, it.up_s + s_off, x_in, x_sc,
+                u_buf.data(), it.m_tokens, rows, it.hidden_dim, 0, rows);
+
+            uint16_t* mid_base = routed_mid_bf16.data() + routed_mid_offsets[task_idx];
+            const double silu_at_limit =
+                (it.swiglu_limit > 0.0f)
+                    ? (static_cast<double>(it.swiglu_limit) / (1.0 + std::exp(-static_cast<double>(it.swiglu_limit))))
+                    : 0.0;
+            for (int32_t m = 0; m < it.m_tokens; ++m) {
+              const float* gr = g_buf.data() + static_cast<size_t>(m) * rows;
+              const float* ur = u_buf.data() + static_cast<size_t>(m) * rows;
+              uint16_t* mr = mid_base + static_cast<size_t>(m) * it.inter_dim + row_begin;
+              for (int32_t r = 0; r < rows; ++r) {
+                const uint16_t gb_bits = f32_to_bf16_rn(gr[r]);
+                const float ub = bf16_to_f32(f32_to_bf16_rn(ur[r]));
+                mr[r] = f32_to_bf16_rn(int4_clamped_swiglu_f64_lut(gb_bits, ub, it.swiglu_limit, silu_at_limit));
+              }
+            }
+          }
+          worker_stage_barrier(1);
+        }
+
+        /* Stage 1b (optional): Parallel full-row per-token FP8 quantization of routed_mid_bf16. */
+        if (pipe_has_stage1b) {
+          const uint32_t total1b = static_cast<uint32_t>(stage1b_items.size());
+          while (true) {
+            const uint32_t idx = stage_next[2].v.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= total1b) break;
+            const WorkItem wi = stage1b_items[idx];
+            const auto& it = int4_tasks_buf[wi.task_idx];
+            const int32_t m_cnt = wi.row_end - wi.row_begin;
+            uint16_t* mid_row = routed_mid_bf16.data() + routed_mid_offsets[wi.task_idx] +
+                                static_cast<size_t>(wi.row_begin) * it.inter_dim;
+            float* mid_sc = int4_mid_scales.data() + int4_mid_sc_offsets[wi.task_idx] + wi.row_begin;
+            quantize_per_token_fp8_bf16(mid_row, m_cnt, it.inter_dim, mid_row, mid_sc);
+          }
+          worker_stage_barrier(2);
+        }
+
+        /* Stage 2: Down projection + BF16 rounding + optional routing weight scaling. */
+        if (pipe_has_stage2) {
+          const uint32_t total2 = stage2_uniform ? stage2_total_items : static_cast<uint32_t>(stage2_items.size());
+          while (true) {
+            const uint32_t idx = stage_next[3].v.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= total2) break;
+            uint32_t task_idx;
+            int32_t row_begin;
+            int32_t row_end;
+            if (stage2_uniform) {
+              task_idx = idx / stage2_tiles_per_task;
+              const uint32_t tile = idx - task_idx * stage2_tiles_per_task;
+              row_begin = static_cast<int32_t>(tile) * pipe_row_tile;
+              row_end = std::min(stage2_uniform_dim, row_begin + pipe_row_tile);
+            } else {
+              const WorkItem wi = stage2_items[idx];
+              task_idx = wi.task_idx;
+              row_begin = wi.row_begin;
+              row_end = wi.row_end;
+            }
+            const auto& it = int4_tasks_buf[task_idx];
+            const uint16_t* mid_in = routed_mid_bf16.data() + routed_mid_offsets[task_idx];
+            const float* mid_sc = it.emulate_w4a8
+                ? (int4_mid_scales.data() + int4_mid_sc_offsets[task_idx])
+                : nullptr;
+            float* dst = it.accumulate_out
+                ? (routed_down_tmp.data() + routed_down_offsets[task_idx])
+                : it.out_fp32;
+            compute_int4_g128_rows(
+                it.down_w, it.down_s, mid_in, mid_sc, dst,
+                it.m_tokens, it.hidden_dim, it.inter_dim, row_begin, row_end);
+            if (it.accumulate_out) {
+              apply_down_epilogue_tile(dst, it.m_tokens, it.hidden_dim, row_begin, row_end,
+                                       /*round_bf16=*/true, /*routing_weights=*/nullptr);
+            } else {
+              apply_down_epilogue_tile(dst, it.m_tokens, it.hidden_dim, row_begin, row_end,
+                                       /*round_bf16=*/true, it.routing_weights);
+            }
+          }
+          if (pipe_has_accum || pipe_has_reduce) {
+            worker_stage_barrier(3);
+          }
+        }
+
+        /* Stage 3a (optional): Parallel deterministic FP32 task accumulation in ascending task order. */
+        if (pipe_has_accum) {
+          const uint32_t total3a = pipe_accum_stripes;
+          while (true) {
+            const uint32_t stripe = stage_next[4].v.fetch_add(1, std::memory_order_relaxed);
+            if (stripe >= total3a) break;
+            const int32_t d_begin = static_cast<int32_t>(stripe) * pipe_accum_col_tile;
+            const int32_t d_end = std::min(pipe_accum_max_hidden, d_begin + pipe_accum_col_tile);
+            const uint32_t n_tasks = static_cast<uint32_t>(int4_tasks_buf.size());
+            for (uint32_t i = 0; i < n_tasks; ++i) {
+              const auto& it = int4_tasks_buf[i];
+              if (it.m_tokens == 0 || !it.accumulate_out || d_begin >= it.hidden_dim) continue;
+              const int32_t col_end = std::min(d_end, it.hidden_dim);
+              const float* src = routed_down_tmp.data() + routed_down_offsets[i];
+              for (int32_t m = 0; m < it.m_tokens; ++m) {
+                const float w = it.routing_weights ? it.routing_weights[m] : 1.0f;
+                const float* sr = src + static_cast<size_t>(m) * it.hidden_dim;
+                float* dr = it.out_fp32 + static_cast<size_t>(m) * it.hidden_dim;
+#if defined(LOOM_CPU_RUNTIME_AVX512) && defined(__x86_64__)
+                if (cpu_use_avx512_bf16()) {
+                  loom_cpu_avx512::accum_weighted_f32(dr, sr, w, d_begin, col_end);
+                } else
+#endif
+                {
+                  for (int32_t d = d_begin; d < col_end; ++d) {
+                    dr[d] += w * sr[d];
+                  }
+                }
+              }
+            }
+          }
+          if (pipe_has_reduce) {
+            worker_stage_barrier(4);
+          }
+        }
+
+        /* Stage 3b (optional): Parallel deterministic AVX-512 FP64 weighted token reduction. */
+        if (pipe_has_reduce) {
+          run_reduce_f64_worker(stage_next[5].v, pipe_reduce_stripes);
         }
       } else if (current_op == OpKind::kReduceF64) {
         run_reduce_f64_worker(next_item, pipe_reduce_stripes);
@@ -1726,6 +2026,263 @@ int32_t loom_cpu_run_mxfp4_routed_moe_experts(
   const int32_t rc = loom_cpu_begin_mxfp4_routed_moe_experts(pool, tasks, num_tasks);
   if (rc != 0) return rc;
   return loom_cpu_wait_mxfp4_routed_moe_experts(pool);
+}
+
+int32_t loom_cpu_begin_int4_routed_moe_experts(
+    LoomCpuPoolHandle pool,
+    const LoomCpuInt4RoutedExpertTask* tasks,
+    uint32_t num_tasks,
+    const LoomCpuRoutedReduceDesc* reduce_opt) {
+  std::call_once(g_lut_once, init_ue4m3_lut);
+  if (!pool || (!tasks && num_tasks > 0)) return -1;
+
+  for (uint32_t i = 0; i < num_tasks; ++i) {
+    const auto& it = tasks[i];
+    if (!it.gate_w || !it.gate_s || !it.up_w || !it.up_s || !it.down_w || !it.down_s ||
+        !it.x_bf16 || !it.out_fp32) {
+      return -1;
+    }
+    if (it.m_tokens < 0 || it.hidden_dim <= 0 || it.inter_dim <= 0 ||
+        (it.hidden_dim % 128) != 0 || (it.inter_dim % 128) != 0) {
+      return -2;
+    }
+  }
+  if (reduce_opt) {
+    const int32_t vrc = validate_reduce_desc(reduce_opt);
+    if (vrc != 0) return vrc;
+  }
+
+  std::lock_guard<std::mutex> lk(pool->api_mu);
+  if (pool->routed_async_in_flight) return -1;
+  pool->wait_unlocked();
+
+  const bool want_reduce = (reduce_opt != nullptr && reduce_opt->num_tokens > 0);
+  if (num_tasks == 0 && !want_reduce) {
+    return 0;
+  }
+
+  try {
+    if (num_tasks > 0) {
+      pool->int4_tasks_buf.assign(tasks, tasks + num_tasks);
+    } else {
+      pool->int4_tasks_buf.clear();
+    }
+
+    pool->routed_x_offsets.resize(num_tasks);
+    pool->int4_x_sc_offsets.resize(num_tasks);
+    pool->routed_mid_offsets.resize(num_tasks);
+    pool->int4_mid_sc_offsets.resize(num_tasks);
+    pool->routed_down_offsets.resize(num_tasks);
+
+    size_t total_x_q = 0;
+    size_t total_x_sc = 0;
+    size_t total_mid = 0;
+    size_t total_mid_sc = 0;
+    size_t total_down = 0;
+    bool any_active_task = false;
+    bool any_w4a8 = false;
+    bool any_accum = false;
+    bool accum_same_hidden = true;
+    int32_t first_accum_hidden = 0;
+    int32_t max_accum_hidden = 0;
+
+    bool uniform_dims = (num_tasks > 0);
+    const int32_t first_inter = (num_tasks > 0) ? tasks[0].inter_dim : 0;
+    const int32_t first_hidden = (num_tasks > 0) ? tasks[0].hidden_dim : 0;
+
+    struct UniqueXKey {
+      const uint16_t* x_bf16;
+      int32_t m_tokens;
+      int32_t hidden_dim;
+      size_t x_off;
+      size_t sc_off;
+      uint32_t src_task;
+    };
+    std::vector<UniqueXKey> unique_x;
+    unique_x.reserve(std::min<size_t>(num_tasks, 64u));
+
+    for (uint32_t i = 0; i < num_tasks; ++i) {
+      const auto& it = tasks[i];
+      pool->routed_x_offsets[i] = total_x_q;
+      pool->int4_x_sc_offsets[i] = total_x_sc;
+      pool->routed_mid_offsets[i] = total_mid;
+      pool->int4_mid_sc_offsets[i] = total_mid_sc;
+      pool->routed_down_offsets[i] = total_down;
+      if (it.m_tokens == 0) {
+        uniform_dims = false;
+        continue;
+      }
+      any_active_task = true;
+      if (it.inter_dim != first_inter || it.hidden_dim != first_hidden) {
+        uniform_dims = false;
+      }
+      const size_t mh = static_cast<size_t>(it.m_tokens) * static_cast<size_t>(it.hidden_dim);
+      const size_t mi = static_cast<size_t>(it.m_tokens) * static_cast<size_t>(it.inter_dim);
+      if (it.emulate_w4a8) {
+        any_w4a8 = true;
+        bool reused = false;
+        const size_t scan_n = std::min<size_t>(unique_x.size(), 64u);
+        for (size_t u = 0; u < scan_n; ++u) {
+          const auto& ux = unique_x[u];
+          if (ux.x_bf16 == it.x_bf16 && ux.m_tokens == it.m_tokens && ux.hidden_dim == it.hidden_dim) {
+            pool->routed_x_offsets[i] = ux.x_off;
+            pool->int4_x_sc_offsets[i] = ux.sc_off;
+            reused = true;
+            break;
+          }
+        }
+        if (!reused) {
+          if (mh > std::numeric_limits<size_t>::max() - total_x_q) return -3;
+          unique_x.push_back({it.x_bf16, it.m_tokens, it.hidden_dim, total_x_q, total_x_sc, i});
+          total_x_q += mh;
+          total_x_sc += static_cast<size_t>(it.m_tokens);
+        }
+        total_mid_sc += static_cast<size_t>(it.m_tokens);
+      }
+      if (mi > std::numeric_limits<size_t>::max() - total_mid) return -3;
+      total_mid += mi;
+      if (it.accumulate_out) {
+        if (mh > std::numeric_limits<size_t>::max() - total_down) return -3;
+        total_down += mh;
+        if (!any_accum) {
+          first_accum_hidden = it.hidden_dim;
+          any_accum = true;
+        } else if (it.hidden_dim != first_accum_hidden) {
+          accum_same_hidden = false;
+        }
+        if (it.hidden_dim > max_accum_hidden) max_accum_hidden = it.hidden_dim;
+      }
+    }
+
+    if (total_x_q > 0 && pool->routed_x_q.size() < total_x_q) pool->routed_x_q.resize(total_x_q);
+    if (total_x_sc > 0 && pool->int4_x_scales.size() < total_x_sc) pool->int4_x_scales.resize(total_x_sc);
+    if (total_mid > 0 && pool->routed_mid_bf16.size() < total_mid) pool->routed_mid_bf16.resize(total_mid);
+    if (total_mid_sc > 0 && pool->int4_mid_scales.size() < total_mid_sc) pool->int4_mid_scales.resize(total_mid_sc);
+    if (total_down > 0 && pool->routed_down_tmp.size() < total_down) pool->routed_down_tmp.resize(total_down);
+
+    pool->stage0_items.clear();
+    if (total_x_q > 0) {
+      const bool inline_stage0 = (total_x_q <= 65536u);
+      if (inline_stage0) {
+        for (const auto& ux : unique_x) {
+          quantize_per_token_fp8_bf16(
+              ux.x_bf16, ux.m_tokens, ux.hidden_dim,
+              pool->routed_x_q.data() + ux.x_off,
+              pool->int4_x_scales.data() + ux.sc_off);
+        }
+      } else {
+        for (const auto& ux : unique_x) {
+          for (int32_t m = 0; m < ux.m_tokens; ++m) {
+            pool->stage0_items.push_back({ux.src_task, m, m + 1});
+          }
+        }
+      }
+    }
+    pool->pipe_has_stage0 = !pool->stage0_items.empty();
+
+    pool->stage1b_items.clear();
+    if (any_w4a8) {
+      for (uint32_t i = 0; i < num_tasks; ++i) {
+        const auto& it = tasks[i];
+        if (!it.emulate_w4a8 || it.m_tokens == 0) continue;
+        for (int32_t m = 0; m < it.m_tokens; ++m) {
+          pool->stage1b_items.push_back({i, m, m + 1});
+        }
+      }
+    }
+    pool->pipe_has_stage1b = !pool->stage1b_items.empty();
+
+    pool->pipe_has_stage1 = any_active_task;
+    pool->pipe_has_stage2 = any_active_task;
+    if (any_active_task) {
+      // Aim for at least three tiles per worker even for a single 1536-row
+      // expert. Keep a cache line of BF16 output per tile and cap the tail
+      // for mixed m_e batches. Both projections use the same work queue size.
+      int32_t rt_tile = (num_tasks >= 12u) ? 256 : ((num_tasks >= 6u) ? 128 : kRowTile);
+      if (any_w4a8 && uniform_dims) {
+        const uint64_t rows = static_cast<uint64_t>(num_tasks) * std::min(first_inter, first_hidden);
+        while (rt_tile > 32 && rows < 3ULL * pool->num_threads * rt_tile) rt_tile /= 2;
+      }
+      pool->pipe_row_tile = rt_tile;
+      if (uniform_dims) {
+        pool->stage1_uniform = true;
+        pool->stage1_uniform_dim = first_inter;
+        pool->stage1_tiles_per_task = static_cast<uint32_t>((first_inter + rt_tile - 1) / rt_tile);
+        pool->stage1_total_items = num_tasks * pool->stage1_tiles_per_task;
+
+        pool->stage2_uniform = true;
+        pool->stage2_uniform_dim = first_hidden;
+        pool->stage2_tiles_per_task = static_cast<uint32_t>((first_hidden + rt_tile - 1) / rt_tile);
+        pool->stage2_total_items = num_tasks * pool->stage2_tiles_per_task;
+      } else {
+        pool->stage1_uniform = false;
+        pool->stage2_uniform = false;
+        pool->stage1_items.clear();
+        pool->stage2_items.clear();
+        for (uint32_t i = 0; i < num_tasks; ++i) {
+          if (tasks[i].m_tokens == 0) continue;
+          for (int32_t r = 0; r < tasks[i].inter_dim; r += rt_tile) {
+            pool->stage1_items.push_back({i, r, std::min(tasks[i].inter_dim, r + rt_tile)});
+          }
+          for (int32_t r = 0; r < tasks[i].hidden_dim; r += rt_tile) {
+            pool->stage2_items.push_back({i, r, std::min(tasks[i].hidden_dim, r + rt_tile)});
+          }
+        }
+      }
+    }
+
+    pool->pipe_has_accum = any_accum;
+    if (any_accum) {
+      pool->pipe_accum_max_hidden = max_accum_hidden;
+      if (accum_same_hidden) {
+        pool->pipe_accum_col_tile = kRowTile;
+        pool->pipe_accum_stripes = static_cast<uint32_t>((max_accum_hidden + kRowTile - 1) / kRowTile);
+      } else {
+        pool->pipe_accum_col_tile = max_accum_hidden;
+        pool->pipe_accum_stripes = 1u;
+      }
+    }
+
+    pool->pipe_has_reduce = want_reduce;
+    if (want_reduce) {
+      pool->routed_reduce_desc = *reduce_opt;
+      pool->pipe_reduce_stripes =
+          static_cast<uint32_t>((reduce_opt->hidden_dim + kReduceColTile - 1) / kReduceColTile);
+    }
+
+    if (!pool->pipe_has_stage0 && !pool->pipe_has_stage1 && !pool->pipe_has_stage1b &&
+        !pool->pipe_has_stage2 && !pool->pipe_has_accum && !pool->pipe_has_reduce) {
+      return 0;
+    }
+  } catch (...) {
+    pool->int4_tasks_buf.clear();
+    pool->stage0_items.clear();
+    pool->stage1_items.clear();
+    pool->stage1b_items.clear();
+    pool->stage2_items.clear();
+    pool->routed_async_in_flight = false;
+    return -3;
+  }
+
+  for (int s = 0; s < 6; ++s) pool->stage_next[s].v.store(0, std::memory_order_relaxed);
+  for (int s = 0; s < 5; ++s) pool->stage_arrived[s].v.store(0, std::memory_order_relaxed);
+
+  pool->dispatch_unlocked(LoomCpuPool::OpKind::kInt4RoutedPipeline);
+  pool->routed_async_in_flight = true;
+  return 0;
+}
+
+int32_t loom_cpu_wait_int4_routed_moe_experts(LoomCpuPoolHandle pool) {
+  return loom_cpu_wait_routed_moe_experts(pool);
+}
+
+int32_t loom_cpu_run_int4_routed_moe_experts(
+    LoomCpuPoolHandle pool,
+    const LoomCpuInt4RoutedExpertTask* tasks,
+    uint32_t num_tasks) {
+  const int32_t rc = loom_cpu_begin_int4_routed_moe_experts(pool, tasks, num_tasks, nullptr);
+  if (rc != 0) return rc;
+  return loom_cpu_wait_int4_routed_moe_experts(pool);
 }
 
 }  // extern "C"

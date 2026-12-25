@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -439,6 +440,158 @@ void test_dfly2_two_segment_mla_attention() {
 /* ============================================================================
  * Test 3: End-to-End DFly2Drafter vs Independent FP64 CPU Reference
  * ============================================================================ */
+using Bf16Weights = std::map<std::string, std::vector<uint16_t>>;
+using History = std::vector<std::vector<uint16_t>>;
+
+// Shared independent FP64 reference through final_norm for both checkpoint formats.
+std::vector<double> cpu_dfly_hidden(const loom::blocks::DFly2Config& cfg, const Bf16Weights& wmap,
+                                    const std::vector<uint16_t>& embed, const std::vector<uint16_t>& target_hidden,
+                                    const History& hist_kvc, const History& hist_kpe,
+                                    int32_t ANCHOR_POS, int32_t ANCHOR_TOK) {
+  const int32_t NL = cfg.num_layers, D = cfg.hidden_size, INTER = cfg.intermediate_size;
+  const int32_t Q_LORA = cfg.q_lora_rank, KV_RANK = cfg.kv_lora_rank, H = cfg.num_heads;
+  const int32_t NOPE = cfg.qk_nope_dim, ROPE = cfg.qk_rope_dim, VDIM = cfg.v_head_dim;
+  const int32_t MASK_ID = cfg.mask_token_id;
+  const double kEps = cfg.rms_norm_eps, kTheta = cfg.rope_theta;
+  const int32_t Q = cfg.num_speculative_tokens + (cfg.sample_from_anchor ? 0 : 1);
+  std::vector<int32_t> q_toks(Q, MASK_ID);
+  q_toks[0] = ANCHOR_TOK;
+  std::vector<int32_t> q_pos(Q);
+  for (int32_t t = 0; t < Q; ++t) q_pos[t] = ANCHOR_POS + t;
+
+  std::vector<double> h(static_cast<size_t>(Q) * D);
+  for (int32_t t = 0; t < Q; ++t) {
+    for (int32_t d = 0; d < D; ++d) h[t * D + d] = bf16_to_f32(embed[q_toks[t] * D + d]);
+  }
+  /* MTP fusion */
+  {
+    std::vector<double> h0(h.begin(), h.begin() + D);
+    std::vector<double> th(D);
+    for (int32_t d = 0; d < D; ++d) th[d] = bf16_to_f32(target_hidden[d]);
+    auto en = cpu_rmsnorm(h0, wmap.at("model.dfly_layers.mtp_fusion.enorm.weight"), 1, D, kEps);
+    auto hn = cpu_rmsnorm(th, wmap.at("model.dfly_layers.mtp_fusion.hnorm.weight"), 1, D, kEps);
+    std::vector<double> cat(2 * D);
+    std::copy(en.begin(), en.end(), cat.begin());
+    std::copy(hn.begin(), hn.end(), cat.begin() + D);
+    auto fused = cpu_linear_bf16w(cat, wmap.at("model.dfly_layers.mtp_fusion.eh_proj.weight"), 1, D, 2 * D);
+    for (int32_t t = 0; t < (cfg.use_mtp_fuse012 ? std::min(3, Q) : 1); ++t) {
+      const auto& gw = wmap.at("model.dfly_layers.mtp_fusion.gate" + (t ? std::to_string(t) : ""));
+      for (int32_t d = 0; d < D; ++d) h[t * D + d] += bf16_to_f32(gw[d]) * fused[d];
+    }
+  }
+
+  const double attn_scale = 1.0 / std::sqrt(static_cast<double>(NOPE + ROPE));
+  for (int32_t i = 0; i < NL; ++i) {
+    const std::string p = "model.dfly_layers." + std::to_string(i);
+    auto normed = cpu_rmsnorm(h, wmap.at(p + ".input_layernorm.weight"), Q, D, kEps);
+    auto q_a = cpu_linear_bf16w(normed, wmap.at(p + ".self_attn.q_a_proj.weight"), Q, Q_LORA, D);
+    auto q_c = cpu_rmsnorm(q_a, wmap.at(p + ".self_attn.q_a_layernorm.weight"), Q, Q_LORA, kEps);
+    auto q = cpu_linear_bf16w(q_c, wmap.at(p + ".self_attn.q_b_proj.weight"), Q, H * (NOPE + ROPE), Q_LORA);
+    auto kv_a = cpu_linear_bf16w(normed, wmap.at(p + ".self_attn.kv_a_proj_with_mqa.weight"), Q, KV_RANK + ROPE, D);
+
+    std::vector<double> dkvc_raw(static_cast<size_t>(Q) * KV_RANK), dkpe(static_cast<size_t>(Q) * ROPE);
+    for (int32_t t = 0; t < Q; ++t) {
+      for (int32_t d = 0; d < KV_RANK; ++d) dkvc_raw[t * KV_RANK + d] = kv_a[t * (KV_RANK + ROPE) + d];
+      for (int32_t d = 0; d < ROPE; ++d) dkpe[t * ROPE + d] = kv_a[t * (KV_RANK + ROPE) + KV_RANK + d];
+    }
+    auto dkvc = cpu_rmsnorm(dkvc_raw, wmap.at(p + ".self_attn.kv_a_layernorm.weight"), Q, KV_RANK, kEps);
+    cpu_rope_interleaved(q, q_pos, Q, H, NOPE + ROPE, NOPE, ROPE, kTheta);
+    cpu_rope_interleaved(dkpe, q_pos, Q, 1, ROPE, 0, ROPE, kTheta);
+
+    const auto& kvb = wmap.at(p + ".self_attn.kv_b_proj.weight");
+    const auto& sink_bf16 = wmap.at(p + ".self_attn.learnable_sink_param");
+    std::vector<double> q_abs(static_cast<size_t>(Q) * H * KV_RANK, 0.0);
+    for (int32_t t = 0; t < Q; ++t) {
+      for (int32_t hh = 0; hh < H; ++hh) {
+        const size_t w_base = static_cast<size_t>(hh) * (NOPE + VDIM) * KV_RANK;
+        for (int32_t r = 0; r < KV_RANK; ++r) {
+          double acc = 0.0;
+          for (int32_t d = 0; d < NOPE; ++d) {
+            acc += q[(t * H + hh) * (NOPE + ROPE) + d] * bf16_to_f32(kvb[w_base + d * KV_RANK + r]);
+          }
+          q_abs[(t * H + hh) * KV_RANK + r] = acc;
+        }
+      }
+    }
+
+    std::vector<double> out_lat(static_cast<size_t>(Q) * H * KV_RANK, 0.0);
+    for (int32_t t = 0; t < Q; ++t) {
+      for (int32_t hh = 0; hh < H; ++hh) {
+        std::vector<double> scs;
+        std::vector<std::vector<double>> vs;
+        for (int32_t j = 0; j < ANCHOR_POS; ++j) {
+          double dot = 0.0;
+          std::vector<double> vj(KV_RANK);
+          for (int32_t d = 0; d < KV_RANK; ++d) {
+            vj[d] = bf16_to_f32(hist_kvc[i][j * KV_RANK + d]);
+            dot += q_abs[(t * H + hh) * KV_RANK + d] * vj[d];
+          }
+          for (int32_t d = 0; d < ROPE; ++d) {
+            dot += q[(t * H + hh) * (NOPE + ROPE) + NOPE + d] * bf16_to_f32(hist_kpe[i][j * ROPE + d]);
+          }
+          scs.push_back(dot * attn_scale);
+          vs.push_back(std::move(vj));
+        }
+        for (int32_t j = 0; j <= t; ++j) {
+          double dot = 0.0;
+          std::vector<double> vj(KV_RANK);
+          for (int32_t d = 0; d < KV_RANK; ++d) {
+            vj[d] = dkvc[j * KV_RANK + d];
+            dot += q_abs[(t * H + hh) * KV_RANK + d] * vj[d];
+          }
+          for (int32_t d = 0; d < ROPE; ++d) {
+            dot += q[(t * H + hh) * (NOPE + ROPE) + NOPE + d] * dkpe[j * ROPE + d];
+          }
+          scs.push_back(dot * attn_scale);
+          vs.push_back(std::move(vj));
+        }
+        const double sk = bf16_to_f32(sink_bf16[hh]);
+        double mx = sk;
+        for (double s : scs) mx = std::max(mx, s);
+        double denom = std::exp(sk - mx);
+        for (size_t idx = 0; idx < scs.size(); ++idx) {
+          const double w = std::exp(scs[idx] - mx);
+          denom += w;
+          for (int32_t d = 0; d < KV_RANK; ++d) out_lat[(t * H + hh) * KV_RANK + d] += w * vs[idx][d];
+        }
+        for (int32_t d = 0; d < KV_RANK; ++d) out_lat[(t * H + hh) * KV_RANK + d] /= denom;
+      }
+    }
+
+    std::vector<double> attn_out(static_cast<size_t>(Q) * H * VDIM, 0.0);
+    for (int32_t t = 0; t < Q; ++t) {
+      for (int32_t hh = 0; hh < H; ++hh) {
+        const size_t w_base = (static_cast<size_t>(hh) * (NOPE + VDIM) + NOPE) * KV_RANK;
+        for (int32_t v = 0; v < VDIM; ++v) {
+          double acc = 0.0;
+          for (int32_t r = 0; r < KV_RANK; ++r) {
+            acc += out_lat[(t * H + hh) * KV_RANK + r] * bf16_to_f32(kvb[w_base + v * KV_RANK + r]);
+          }
+          attn_out[(t * H + hh) * VDIM + v] = acc;
+        }
+      }
+    }
+
+    auto gate = cpu_linear_bf16w(normed, wmap.at(p + ".self_attn.linear_gate.weight"), Q, H * VDIM, D);
+    for (size_t idx = 0; idx < attn_out.size(); ++idx) {
+      attn_out[idx] *= 1.0 / (1.0 + std::exp(-gate[idx]));
+    }
+    auto o_out = cpu_linear_bf16w(attn_out, wmap.at(p + ".self_attn.o_proj.weight"), Q, D, H * VDIM);
+    o_out = cpu_rmsnorm(o_out, wmap.at(p + ".self_attn.post_proj_norm.weight"), Q, D, kEps);
+    for (size_t idx = 0; idx < h.size(); ++idx) h[idx] += o_out[idx];
+
+    auto mlp_in = cpu_rmsnorm(h, wmap.at(p + ".post_attention_layernorm.weight"), Q, D, kEps);
+    auto mg = cpu_linear_bf16w(mlp_in, wmap.at(p + ".mlp.gate_proj.weight"), Q, INTER, D);
+    auto mu = cpu_linear_bf16w(mlp_in, wmap.at(p + ".mlp.up_proj.weight"), Q, INTER, D);
+    std::vector<double> mm(mg.size());
+    for (size_t idx = 0; idx < mg.size(); ++idx) mm[idx] = (mg[idx] / (1.0 + std::exp(-mg[idx]))) * mu[idx];
+    auto md = cpu_linear_bf16w(mm, wmap.at(p + ".mlp.down_proj.weight"), Q, D, INTER);
+    for (size_t idx = 0; idx < h.size(); ++idx) h[idx] += md[idx];
+  }
+
+  return cpu_rmsnorm(h, wmap.at("model.dfly_layers.final_norm.weight"), Q, D, kEps);
+}
+
 void test_dfly2_drafter_end_to_end() {
   std::printf("[Test 3] Full DFly2Drafter (synthetic 2-layer safetensors, BF16 sink) vs FP64 CPU ref...\n");
   constexpr int32_t NL = 2, MAX_K = 5, D = 64, INTER = 96, HC_INTER = 64, VOCAB = 128;
@@ -535,6 +688,7 @@ void test_dfly2_drafter_end_to_end() {
   loom::blocks::DFly2Config dcfg{};
   dcfg.num_layers = NL;
   dcfg.num_speculative_tokens = MAX_K;
+  dcfg.intermediate_size = INTER;
   dcfg.hidden_size = D;
   dcfg.vocab_size = VOCAB;
   dcfg.q_lora_rank = Q_LORA;
@@ -603,142 +757,7 @@ void test_dfly2_drafter_end_to_end() {
     EXPECT_EQ(hpools[i].kv_len(), ANCHOR_POS);
   }
 
-  /* Independent FP64 CPU reference of full 2-layer DFly2 forward pass */
-  const int32_t Q = MAX_K + 1;
-  std::vector<int32_t> q_toks(Q, MASK_ID);
-  q_toks[0] = ANCHOR_TOK;
-  std::vector<int32_t> q_pos(Q);
-  for (int32_t t = 0; t < Q; ++t) q_pos[t] = ANCHOR_POS + t;
-
-  std::vector<double> h(static_cast<size_t>(Q) * D);
-  for (int32_t t = 0; t < Q; ++t) {
-    for (int32_t d = 0; d < D; ++d) h[t * D + d] = bf16_to_f32(embed[q_toks[t] * D + d]);
-  }
-  /* Slot 0 mtp_fusion */
-  {
-    std::vector<double> h0(h.begin(), h.begin() + D);
-    std::vector<double> th(D);
-    for (int32_t d = 0; d < D; ++d) th[d] = bf16_to_f32(target_hidden[d]);
-    auto en = cpu_rmsnorm(h0, wmap["model.dfly_layers.mtp_fusion.enorm.weight"], 1, D, kEps);
-    auto hn = cpu_rmsnorm(th, wmap["model.dfly_layers.mtp_fusion.hnorm.weight"], 1, D, kEps);
-    std::vector<double> cat(2 * D);
-    std::copy(en.begin(), en.end(), cat.begin());
-    std::copy(hn.begin(), hn.end(), cat.begin() + D);
-    auto fused = cpu_linear_bf16w(cat, wmap["model.dfly_layers.mtp_fusion.eh_proj.weight"], 1, D, 2 * D);
-    const auto& gw = wmap["model.dfly_layers.mtp_fusion.gate"];
-    for (int32_t d = 0; d < D; ++d) h[d] += static_cast<double>(bf16_to_f32(gw[d])) * fused[d];
-  }
-
-  const double attn_scale = 1.0 / std::sqrt(static_cast<double>(NOPE + ROPE));
-  for (int32_t i = 0; i < NL; ++i) {
-    const std::string p = "model.dfly_layers." + std::to_string(i);
-    auto normed = cpu_rmsnorm(h, wmap[p + ".input_layernorm.weight"], Q, D, kEps);
-    auto q_a = cpu_linear_bf16w(normed, wmap[p + ".self_attn.q_a_proj.weight"], Q, Q_LORA, D);
-    auto q_c = cpu_rmsnorm(q_a, wmap[p + ".self_attn.q_a_layernorm.weight"], Q, Q_LORA, kEps);
-    auto q = cpu_linear_bf16w(q_c, wmap[p + ".self_attn.q_b_proj.weight"], Q, H * (NOPE + ROPE), Q_LORA);
-    auto kv_a = cpu_linear_bf16w(normed, wmap[p + ".self_attn.kv_a_proj_with_mqa.weight"], Q, KV_RANK + ROPE, D);
-
-    std::vector<double> dkvc_raw(static_cast<size_t>(Q) * KV_RANK), dkpe(static_cast<size_t>(Q) * ROPE);
-    for (int32_t t = 0; t < Q; ++t) {
-      for (int32_t d = 0; d < KV_RANK; ++d) dkvc_raw[t * KV_RANK + d] = kv_a[t * (KV_RANK + ROPE) + d];
-      for (int32_t d = 0; d < ROPE; ++d) dkpe[t * ROPE + d] = kv_a[t * (KV_RANK + ROPE) + KV_RANK + d];
-    }
-    auto dkvc = cpu_rmsnorm(dkvc_raw, wmap[p + ".self_attn.kv_a_layernorm.weight"], Q, KV_RANK, kEps);
-    cpu_rope_interleaved(q, q_pos, Q, H, NOPE + ROPE, NOPE, ROPE, kTheta);
-    cpu_rope_interleaved(dkpe, q_pos, Q, 1, ROPE, 0, ROPE, kTheta);
-
-    const auto& kvb = wmap[p + ".self_attn.kv_b_proj.weight"];
-    const auto& sink_bf16 = wmap[p + ".self_attn.learnable_sink_param"];
-    std::vector<double> q_abs(static_cast<size_t>(Q) * H * KV_RANK, 0.0);
-    for (int32_t t = 0; t < Q; ++t) {
-      for (int32_t hh = 0; hh < H; ++hh) {
-        const size_t w_base = static_cast<size_t>(hh) * (NOPE + VDIM) * KV_RANK;
-        for (int32_t r = 0; r < KV_RANK; ++r) {
-          double acc = 0.0;
-          for (int32_t d = 0; d < NOPE; ++d) {
-            acc += q[(t * H + hh) * (NOPE + ROPE) + d] * bf16_to_f32(kvb[w_base + d * KV_RANK + r]);
-          }
-          q_abs[(t * H + hh) * KV_RANK + r] = acc;
-        }
-      }
-    }
-
-    std::vector<double> out_lat(static_cast<size_t>(Q) * H * KV_RANK, 0.0);
-    for (int32_t t = 0; t < Q; ++t) {
-      for (int32_t hh = 0; hh < H; ++hh) {
-        std::vector<double> scs;
-        std::vector<std::vector<double>> vs;
-        for (int32_t j = 0; j < ANCHOR_POS; ++j) {
-          double dot = 0.0;
-          std::vector<double> vj(KV_RANK);
-          for (int32_t d = 0; d < KV_RANK; ++d) {
-            vj[d] = bf16_to_f32(hist_kvc[i][j * KV_RANK + d]);
-            dot += q_abs[(t * H + hh) * KV_RANK + d] * vj[d];
-          }
-          for (int32_t d = 0; d < ROPE; ++d) {
-            dot += q[(t * H + hh) * (NOPE + ROPE) + NOPE + d] * bf16_to_f32(hist_kpe[i][j * ROPE + d]);
-          }
-          scs.push_back(dot * attn_scale);
-          vs.push_back(std::move(vj));
-        }
-        for (int32_t j = 0; j <= t; ++j) {
-          double dot = 0.0;
-          std::vector<double> vj(KV_RANK);
-          for (int32_t d = 0; d < KV_RANK; ++d) {
-            vj[d] = dkvc[j * KV_RANK + d];
-            dot += q_abs[(t * H + hh) * KV_RANK + d] * vj[d];
-          }
-          for (int32_t d = 0; d < ROPE; ++d) {
-            dot += q[(t * H + hh) * (NOPE + ROPE) + NOPE + d] * dkpe[j * ROPE + d];
-          }
-          scs.push_back(dot * attn_scale);
-          vs.push_back(std::move(vj));
-        }
-        const double sk = bf16_to_f32(sink_bf16[hh]);
-        double mx = sk;
-        for (double s : scs) mx = std::max(mx, s);
-        double denom = std::exp(sk - mx);
-        for (size_t idx = 0; idx < scs.size(); ++idx) {
-          const double w = std::exp(scs[idx] - mx);
-          denom += w;
-          for (int32_t d = 0; d < KV_RANK; ++d) out_lat[(t * H + hh) * KV_RANK + d] += w * vs[idx][d];
-        }
-        for (int32_t d = 0; d < KV_RANK; ++d) out_lat[(t * H + hh) * KV_RANK + d] /= denom;
-      }
-    }
-
-    std::vector<double> attn_out(static_cast<size_t>(Q) * H * VDIM, 0.0);
-    for (int32_t t = 0; t < Q; ++t) {
-      for (int32_t hh = 0; hh < H; ++hh) {
-        const size_t w_base = (static_cast<size_t>(hh) * (NOPE + VDIM) + NOPE) * KV_RANK;
-        for (int32_t v = 0; v < VDIM; ++v) {
-          double acc = 0.0;
-          for (int32_t r = 0; r < KV_RANK; ++r) {
-            acc += out_lat[(t * H + hh) * KV_RANK + r] * bf16_to_f32(kvb[w_base + v * KV_RANK + r]);
-          }
-          attn_out[(t * H + hh) * VDIM + v] = acc;
-        }
-      }
-    }
-
-    auto gate = cpu_linear_bf16w(normed, wmap[p + ".self_attn.linear_gate.weight"], Q, H * VDIM, D);
-    for (size_t idx = 0; idx < attn_out.size(); ++idx) {
-      attn_out[idx] *= 1.0 / (1.0 + std::exp(-gate[idx]));
-    }
-    auto o_out = cpu_linear_bf16w(attn_out, wmap[p + ".self_attn.o_proj.weight"], Q, D, H * VDIM);
-    o_out = cpu_rmsnorm(o_out, wmap[p + ".self_attn.post_proj_norm.weight"], Q, D, kEps);
-    for (size_t idx = 0; idx < h.size(); ++idx) h[idx] += o_out[idx];
-
-    auto mlp_in = cpu_rmsnorm(h, wmap[p + ".post_attention_layernorm.weight"], Q, D, kEps);
-    auto mg = cpu_linear_bf16w(mlp_in, wmap[p + ".mlp.gate_proj.weight"], Q, INTER, D);
-    auto mu = cpu_linear_bf16w(mlp_in, wmap[p + ".mlp.up_proj.weight"], Q, INTER, D);
-    std::vector<double> mm(mg.size());
-    for (size_t idx = 0; idx < mg.size(); ++idx) mm[idx] = (mg[idx] / (1.0 + std::exp(-mg[idx]))) * mu[idx];
-    auto md = cpu_linear_bf16w(mm, wmap[p + ".mlp.down_proj.weight"], Q, D, INTER);
-    for (size_t idx = 0; idx < h.size(); ++idx) h[idx] += md[idx];
-  }
-
-  auto h_final = cpu_rmsnorm(h, wmap["model.dfly_layers.final_norm.weight"], Q, D, kEps);
+  auto h_final = cpu_dfly_hidden(dcfg, wmap, embed, target_hidden, hist_kvc, hist_kpe, ANCHOR_POS, ANCHOR_TOK);
   std::vector<int32_t> ref_draft(MAX_K, -1);
   int32_t prev = ANCHOR_TOK;
   for (int32_t step = 0; step < MAX_K; ++step) {
@@ -832,6 +851,300 @@ void test_dfly2_drafter_end_to_end() {
   fs::remove_all(dir);
   std::printf("  OK: 5/5 draft tokens + 21-cand tree spine match FP64 CPU ref (%d,%d,%d,%d,%d) + graph replay bit-exact + 0 VRAM leak\n",
               draft_k5[0], draft_k5[1], draft_k5[2], draft_k5[3], draft_k5[4]);
+}
+
+// Dynamic per-token E4M3 activation quantization for the INT4 reference.
+std::vector<double> cpu_w4a8(std::vector<double> x, const std::vector<uint16_t>& weights, int32_t n) {
+  double peak = 0;
+  for (double v : x) peak = std::max(peak, std::abs(v));
+  if (peak > 0) {
+    const double scale = peak / 448.0;
+    for (double& v : x) {
+      if (v == 0) continue;
+      const double z = v / scale;
+      const double quantum = std::ldexp(1.0, std::max(-6, std::ilogb(std::abs(z))) - 3);
+      v = std::nearbyint(z / quantum) * quantum * scale;
+    }
+  }
+  return cpu_linear_bf16w(x, weights, 1, n, static_cast<int32_t>(x.size()));
+}
+
+void test_dfly21_logit_correction_and_confidence(bool reference_only = false) {
+  namespace fs = std::filesystem;
+  constexpr int32_t D = 256, INTER = 256, LC_INTER = 256, RANK = 128, V = 256, NL = 2, K = 7;
+  constexpr int32_t POS = 10, ANCHOR = 17, MASK = 250;
+  constexpr int32_t H = 2, QL = 128, KV = 128, ROPE = 64, NOPE = 64, VD = 128;
+  const std::string root = "model.dfly_layers.";
+  const std::string mtp = root + "mtp_fusion.", lc = root + "logit_correction.", conf = root + "confidence_head.proj.";
+  loom::blocks::DFly2Config cfg{};
+  cfg.num_layers = NL;
+  cfg.num_speculative_tokens = K;
+  cfg.block_size = 8;
+  cfg.hidden_size = D;
+  cfg.vocab_size = V;
+  cfg.intermediate_size = cfg.dfly_intermediate_size = INTER;
+  cfg.q_lora_rank = QL;
+  cfg.kv_lora_rank = KV;
+  cfg.num_heads = H;
+  cfg.qk_nope_dim = NOPE;
+  cfg.qk_rope_dim = ROPE;
+  cfg.v_head_dim = VD;
+  cfg.mask_token_id = MASK;
+  cfg.target_kv_layers = cfg.target_index_layers = {0, 1};
+  cfg.sample_from_anchor = cfg.use_mtp_fuse012 = cfg.has_own_lm_head = true;
+  cfg.enable_logit_correction = cfg.enable_confidence_head = cfg.confidence_head_with_lc = true;
+  cfg.logit_correction_num_slots = K;
+  cfg.logit_correction_rank = RANK;
+  cfg.logit_correction_intermediate_size = LC_INTER;
+
+  // Write the native tensor layouts and retain dequantized weights for the FP64 reference.
+  Bf16Weights w;
+  std::string header = "{";
+  std::vector<uint8_t> payload;
+  auto tensor = [&]<typename T>(const std::string& name, const char* dtype,
+                                std::vector<int> shape, const std::vector<T>& values) {
+    const size_t offset = payload.size();
+    const auto* bytes = reinterpret_cast<const uint8_t*>(values.data());
+    payload.insert(payload.end(), bytes, bytes + values.size() * sizeof(T));
+    if (offset) header += ",";
+    header += "\"" + name + "\":{\"dtype\":\"" + dtype + "\",\"shape\":[" + std::to_string(shape[0]);
+    if (shape.size() == 2) header += "," + std::to_string(shape[1]);
+    header += "],\"data_offsets\":[" + std::to_string(offset) + "," + std::to_string(payload.size()) + "]}";
+  };
+  auto bf = [&](const std::string& name, std::vector<int> shape, std::vector<uint16_t> data) {
+    tensor(name, "BF16", shape, data);
+    w[name] = std::move(data);
+  };
+  auto constant = [&](const std::string& name, int n, float v) {
+    bf(name, {n}, std::vector<uint16_t>(n, f32_to_bf16_rn(v)));
+  };
+  std::mt19937 rng(7141);
+  auto matrix = [&](const std::string& name, int n, int k, bool fp8) {
+    std::vector<uint16_t> data(n * k);
+    std::vector<uint8_t> encoded(n * k);
+    for (int j = 0; j < n * k; ++j) {
+      const bool neg = rng() & 1;
+      data[j] = f32_to_bf16_rn(neg ? -0.015625f : 0.015625f);
+      encoded[j] = neg ? 0xb8 : 0x38;  // E4M3 -1 or +1
+    }
+    if (!fp8) return bf(name, {n, k}, std::move(data));
+    w[name] = std::move(data);
+    tensor(name, "F8_E4M3", {n, k}, encoded);
+    tensor(name + "_scale", "BF16", {n / 128, k / 128},
+           std::vector<uint16_t>((n / 128) * (k / 128), f32_to_bf16_rn(0.015625f)));
+  };
+  constant(mtp + "enorm.weight", D, 1);
+  constant(mtp + "hnorm.weight", D, 1);
+  constant(mtp + "gate", D, 1);
+  constant(mtp + "gate1", D, 0.75f);
+  constant(mtp + "gate2", D, -0.125f);
+  std::vector<uint16_t> eh(D * 2 * D);
+  for (int i = 0; i < D; ++i) {
+    eh[i * 2 * D + i] = f32_to_bf16_rn(0.0625f);
+    eh[i * 2 * D + D + i] = f32_to_bf16_rn(0.125f);
+  }
+  bf(mtp + "eh_proj.weight", {D, 2 * D}, eh);
+  for (int i = 0; i < NL; ++i) {
+    const auto p = root + std::to_string(i) + ".", a = p + "self_attn.";
+    constant(p + "input_layernorm.weight", D, 1);
+    matrix(a + "q_a_proj.weight", QL, D, false);
+    constant(a + "q_a_layernorm.weight", QL, 1);
+    matrix(a + "q_b_proj.weight", H * (NOPE + ROPE), QL, true);
+    matrix(a + "kv_a_proj_with_mqa.weight", KV + ROPE, D, false);
+    constant(a + "kv_a_layernorm.weight", KV, 1);
+    matrix(a + "kv_b_proj.weight", H * (NOPE + VD), KV, false);
+    constant(a + "learnable_sink_param", H, 0.125f);
+    matrix(a + "linear_gate.weight", H * VD, D, true);
+    matrix(a + "o_proj.weight", D, H * VD, true);
+    constant(a + "post_proj_norm.weight", D, 0.015625f);
+    constant(p + "post_attention_layernorm.weight", D, 1);
+    matrix(p + "mlp.gate_proj.weight", INTER, D, true);
+    matrix(p + "mlp.up_proj.weight", INTER, D, true);
+    matrix(p + "mlp.down_proj.weight", D, INTER, true);
+  }
+  constant(root + "final_norm.weight", D, 1);
+  constant(lc + "hidden_norm.weight", D, 1);
+  constant(lc + "embed_norm.weight", D, 1);
+
+  // Each previous ID activates a different low-rank channel. The base head must
+  // overcome a stronger competing correction on rows 150..156 to win.
+  std::vector<uint8_t> lm(V * D);
+  auto& head = w[root + "lm_head.weight"];
+  head.resize(lm.size());
+  for (int i = 0; i < K; ++i) {
+    lm[(ANCHOR + 1 + i) * D] = 0x38;
+    head[(ANCHOR + 1 + i) * D] = f32_to_bf16_rn(0.5f);
+  }
+  tensor(root + "lm_head.weight", "F8_E4M3", {V, D}, lm);
+  tensor(root + "lm_head.weight_scale_inv", "F32", {V / 128, D / 128}, std::vector<float>(4, 0.5f));
+  auto int4 = [&](const std::string& proj, int n, int k, float scale, auto value) {
+    std::vector<uint32_t> packed(n * k / 8);
+    for (int j = 0; j < n * k; ++j) {
+      const int q = value(j / k, j % k);
+      packed[j / 8] |= static_cast<uint32_t>(q + 8) << (4 * (j % 8));
+    }
+    tensor(lc + proj + ".weight_packed", "I32", {n, k / 8}, packed);
+    tensor(lc + proj + ".weight_scale", "BF16", {n, k / 128},
+           std::vector<uint16_t>(n * k / 128, f32_to_bf16_rn(scale)));
+    tensor(lc + proj + ".weight_shape", "I64", {2}, std::vector<int64_t>{n, k});
+  };
+  int4("gate_proj", LC_INTER, 2 * D, 0.03125f, [](int r, int c) { return c == D + r ? 4 : 0; });
+  int4("up_proj", LC_INTER, 2 * D, 0.03125f, [](int r, int c) { return c == D + r ? 4 : (c == 0 ? 1 : 0); });
+  int4("down_proj", RANK, LC_INTER, 0.125f, [](int r, int c) { return c == r ? 4 : 0; });
+  int4("out_proj", V, RANK, 0.03125f, [](int r, int c) {
+    return r == ANCHOR + 1 + c ? 5 : (r == 150 + c ? 6 : 0);
+  });
+  const std::vector<float> slots = {1, 0.5f, 1.5f, 0.75f, 1.25f, 0.625f, 1.375f};
+  tensor(lc + "slot_scale", "F32", {K}, slots);
+  std::vector<uint16_t> cw(D + RANK);
+  cw[0] = f32_to_bf16_rn(0.5f);
+  for (int i = 0; i < K; ++i) cw[D + i] = f32_to_bf16_rn(i % 2 ? -0.375f : 0.375f);
+  bf(conf + "weight", {1, D + RANK}, cw);
+  constant(conf + "bias", 1, -0.25f);
+
+  header += "}";
+  while (header.size() % 8) header += ' ';
+  const auto dir = fs::temp_directory_path() / ("loom_dfly21_" + std::to_string(loom::pal::monotonic_ns()));
+  fs::create_directories(dir);
+  {
+    std::ofstream out(dir / "model.safetensors", std::ios::binary);
+    const uint64_t len = header.size();
+    out.write(reinterpret_cast<const char*>(&len), sizeof(len));
+    out.write(header.data(), header.size());
+    out.write(reinterpret_cast<const char*>(payload.data()), payload.size());
+    EXPECT_TRUE(out.good());
+  }
+  loom::blocks::SafetensorsLoader loader;
+  loom::blocks::LoaderOptions opts{};
+  opts.pack_nvfp4_experts = opts.pin_for_cuda = false;
+  EXPECT_EQ(loader.load_directory(dir.string(), opts), LOOM_OK);
+  fs::remove_all(dir);
+
+  // Decode the on-disk uint4b8 layout independently of the fixture writer.
+  for (const auto* proj : {"gate_proj", "up_proj", "down_proj", "out_proj"}) {
+    const auto p = lc + proj;
+    const auto* meta = loader.find_tensor(p + ".weight_packed");
+    const auto* packed = static_cast<const uint8_t*>(loader.tensor_mmap_ptr(p + ".weight_packed"));
+    const auto* scales = static_cast<const uint16_t*>(loader.tensor_mmap_ptr(p + ".weight_scale"));
+    EXPECT_TRUE(meta && packed && scales);
+    if (!meta || !packed || !scales) return;
+    auto& decoded = w[p];
+    decoded.resize(meta->nbytes * 2);
+    for (size_t i = 0; i < decoded.size(); ++i) {
+      const int q = ((packed[i / 2] >> (4 * (i % 2))) & 15) - 8;
+      decoded[i] = f32_to_bf16_rn(q * bf16_to_f32(scales[i / 128]));
+    }
+  }
+  std::vector<uint16_t> embed(V * D), target(D, f32_to_bf16_rn(1));
+  for (int i = 0; i <= K; ++i) embed[(ANCHOR + i) * D + i] = f32_to_bf16_rn(2);
+  for (int i = 0; i < D; ++i) embed[MASK * D + i] = f32_to_bf16_rn(i % 2 ? -0.25f : 0.25f);
+  History kvc(NL), kpe(NL);
+  for (int i = 0; i < NL; ++i) {
+    kvc[i] = rand_bf16(POS * KV, 4100 + i);
+    kpe[i] = rand_bf16(POS * ROPE, 4200 + i);
+  }
+  const auto h = cpu_dfly_hidden(cfg, w, embed, target, kvc, kpe, POS, ANCHOR);
+  auto logits = cpu_linear_bf16w(h, head, K, V, D);
+  std::vector<int32_t> ref_ids(K);
+  std::vector<double> ref_probs(K);
+  int prev = ANCHOR;
+  for (int step = 0; step < K; ++step) {
+    std::vector<double> hs(h.begin() + step * D, h.begin() + (step + 1) * D), pe(D);
+    for (int d = 0; d < D; ++d) pe[d] = bf16_to_f32(embed[prev * D + d]);
+    auto cat = cpu_rmsnorm(hs, w.at(lc + "hidden_norm.weight"), 1, D, cfg.rms_norm_eps);
+    auto en = cpu_rmsnorm(pe, w.at(lc + "embed_norm.weight"), 1, D, cfg.rms_norm_eps);
+    cat.insert(cat.end(), en.begin(), en.end());
+    auto mid = cpu_w4a8(cat, w.at(lc + "gate_proj"), LC_INTER);
+    const auto up = cpu_w4a8(cat, w.at(lc + "up_proj"), LC_INTER);
+    for (int j = 0; j < LC_INTER; ++j) mid[j] *= up[j] / (1 + std::exp(-mid[j]));
+    auto low = cpu_w4a8(mid, w.at(lc + "down_proj"), RANK);
+    for (auto& v : low) v *= slots[step];
+    const auto delta = cpu_w4a8(low, w.at(lc + "out_proj"), V);
+    auto row = logits.begin() + step * V;
+    for (int j = 0; j < V; ++j) row[j] += delta[j];
+    prev = static_cast<int>(std::max_element(row, row + V) - row);
+    ref_ids[step] = prev;
+    EXPECT_EQ(prev, ANCHOR + 1 + step);
+    hs.insert(hs.end(), low.begin(), low.end());
+    const double score = cpu_linear_bf16w(hs, cw, 1, 1, D + RANK)[0] + bf16_to_f32(w.at(conf + "bias")[0]);
+    ref_probs[step] = 1 / (1 + std::exp(-score));
+    EXPECT_TRUE(ref_probs[step] > 0 && ref_probs[step] < 1);
+  }
+  if (reference_only) return;
+
+  void* stream = nullptr;
+  EXPECT_EQ(loom_cuda_stream_create(&stream), 0);
+  DevBuf d_embed, d_target;
+  d_embed.upload(embed);
+  d_target.upload(target);
+  std::vector<loom::blocks::HiSparseKvPool> pools(NL);
+  for (int i = 0; i < NL; ++i) {
+    EXPECT_TRUE(pools[i].init(KV, ROPE, 32, 24, 4, 5));
+    DevBuf keys, rope;
+    keys.upload(kvc[i]);
+    rope.upload(kpe[i]);
+    EXPECT_TRUE(pools[i].append_kv(stream, 0, POS, keys.ptr, rope.ptr));
+    EXPECT_EQ(loom_cuda_stream_sync(stream), 0);
+  }
+  uint64_t vram = 0;
+  loom::blocks::DFly2Drafter drafter;
+  EXPECT_EQ(drafter.load(loader, cfg, &vram), LOOM_OK);
+  EXPECT_TRUE(drafter.uses_logit_correction() && drafter.has_own_lm_head() && drafter.has_confidence_head());
+  EXPECT_EQ(drafter.max_draft_k(), K);
+  loom::blocks::DFly2TreeCandidates tree{};
+  EXPECT_EQ(drafter.draft_tree(stream, POS, ANCHOR, d_target.ptr, d_embed.ptr, nullptr, pools, {}, 5, tree),
+            LOOM_ERR_UNSUPPORTED_MODEL);
+
+  const char* old_graph = std::getenv("LOOM_CUDA_GRAPH");
+  const bool had_graph_setting = old_graph != nullptr;
+  const std::string saved_graph = old_graph ? old_graph : "";
+  std::vector<int32_t> ids(K), graph_ids;
+  std::vector<float> probs(K), graph_probs;
+  /* Exercise CUDA Graph capture on pass 0 FIRST (before any eager call) to guard capture-safe scratch init. */
+  for (int pass = 0; pass < 3; ++pass) {
+    const bool use_graph = (pass < 2);
+    setenv("LOOM_CUDA_GRAPH", use_graph ? "1" : "0", 1);
+    EXPECT_EQ(drafter.draft_tokens(stream, POS, ANCHOR, d_target.ptr, d_embed.ptr, nullptr, pools, {}, K,
+                                   ids.data(), nullptr, nullptr, nullptr, probs.data()), LOOM_OK);
+    EXPECT_EQ(drafter.last_used_cuda_graph(), use_graph);
+    EXPECT_EQ(drafter.graph_captures(), 1u);
+    EXPECT_EQ(drafter.graph_replays(), static_cast<uint64_t>(pass < 2 ? (pass + 1) : 2));
+    for (int j = 0; j < K; ++j) {
+      EXPECT_EQ(ids[j], ref_ids[j]);
+      EXPECT_TRUE(std::abs(probs[j] - ref_probs[j]) < 1e-2);
+    }
+    if (pass == 0) {
+      graph_ids = ids;
+      graph_probs = probs;
+    } else {
+      EXPECT_TRUE(ids == graph_ids);
+      EXPECT_EQ(std::memcmp(probs.data(), graph_probs.data(), K * sizeof(float)), 0);
+    }
+  }
+  // Also exercise tensor-driven configuration and short adaptive drafts.
+  drafter.reset();
+  EXPECT_EQ(vram, 0ULL);
+  cfg.enable_logit_correction = cfg.has_own_lm_head = cfg.confidence_head_with_lc = cfg.use_mtp_fuse012 = false;
+  cfg.logit_correction_rank = cfg.logit_correction_intermediate_size = 0;
+  EXPECT_EQ(drafter.load(loader, cfg, &vram), LOOM_OK);
+  EXPECT_TRUE(drafter.uses_logit_correction() && drafter.has_own_lm_head());
+  EXPECT_TRUE(drafter.config().confidence_head_with_lc && drafter.config().use_mtp_fuse012);
+  EXPECT_EQ(drafter.config().logit_correction_rank, RANK);
+  EXPECT_EQ(drafter.config().logit_correction_intermediate_size, LC_INTER);
+  for (int k : {1, 2}) {
+    EXPECT_EQ(drafter.draft_tokens(stream, POS, ANCHOR, d_target.ptr, d_embed.ptr, nullptr, pools, {}, k,
+                                   ids.data(), nullptr, nullptr, nullptr, probs.data()), LOOM_OK);
+    for (int j = 0; j < k; ++j) {
+      EXPECT_EQ(ids[j], ref_ids[j]);
+      EXPECT_TRUE(std::abs(probs[j] - ref_probs[j]) < 1e-2);
+    }
+  }
+  if (had_graph_setting) setenv("LOOM_CUDA_GRAPH", saved_graph.c_str(), 1);
+  else unsetenv("LOOM_CUDA_GRAPH");
+  for (const auto& pool : pools) EXPECT_EQ(pool.kv_len(), POS);
+  drafter.reset();
+  EXPECT_EQ(vram, 0ULL);
+  loom_cuda_stream_destroy(stream);
 }
 
 /* ============================================================================
@@ -1624,9 +1937,16 @@ void test_m13_prefetch_and_hisparse_fastpath() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc == 2 && std::strcmp(argv[1], "--reference-only") == 0) {
+    test_dfly21_logit_correction_and_confidence(true);
+    if (g_failures) return 1;
+    std::printf("[PASS] DFly2.1 synthetic checkpoint and seven-slot FP64 CPU reference.\n");
+    return 0;
+  }
   LoomCudaDeviceInfo info{};
-  if (loom_cuda_probe_device(0, &info) != 0 || info.sm_major == 0) {
+  if (loom_device_backend_kind() != LOOM_DEVICE_BACKEND_CUDA ||
+      loom_cuda_probe_device(0, &info) != 0 || info.sm_major == 0) {
     const char* req = std::getenv("LOOM_REQUIRE_GPU");
     if (req && std::strcmp(req, "1") == 0) {
       std::fprintf(stderr, "[FAIL] test_dfly2_speculative: No CUDA GPU available (LOOM_REQUIRE_GPU=1)\n");
@@ -1638,6 +1958,7 @@ int main() {
   test_dfly2_fusion_and_hidden_correction();
   test_dfly2_two_segment_mla_attention();
   test_dfly2_drafter_end_to_end();
+  test_dfly21_logit_correction_and_confidence();
   test_hisparse_transactional_rollback();
   test_greedy_verify_and_c_api();
   test_m12_tree_speculative_primitives();
@@ -1647,6 +1968,6 @@ int main() {
     std::fprintf(stderr, "\n[FAIL] test_dfly2_speculative: %d failure(s)\n", g_failures);
     return 1;
   }
-  std::printf("\n[PASS] test_dfly2_speculative: all 7 M4a+M12+M13 speculative, tree & prefetch tests passed!\n");
+  std::printf("\n[PASS] test_dfly2_speculative: all 8 DFly2/2.1 speculative, tree & prefetch tests passed!\n");
   return 0;
 }

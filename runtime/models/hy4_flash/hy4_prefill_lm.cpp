@@ -35,10 +35,7 @@ LoomStatus Hy4FlashModel::forward_seq_prefill_layer_major(SeqState& seq,
           : ((l1_b > 0 && l1_b <= 18ULL * 1024 * 1024 * 1024) ? 16u : 32u);
   const size_t xlat_all_bytes = static_cast<size_t>(T_all) * static_cast<size_t>(L_DIM) * sizeof(uint16_t);
   const size_t rlat_f64_bytes = static_cast<size_t>(T_all) * static_cast<size_t>(L_DIM) * sizeof(double);
-  const uint64_t stage_need =
-      (expert_cache_.staging_half_capacity() < stage_cap)
-          ? (2ULL * static_cast<uint64_t>(stage_cap) * std::max<uint64_t>(expert_cache_.slot_bytes(), 3974144ULL))
-          : 0ULL;
+  const uint64_t stage_need = expert_cache_.prefill_staging_growth_bytes(stage_cap);
   /* Reuse d_lm_xlat in-place as Sub-pass C's BF16 routed output (disjoint lifetimes!) -> net +3 KiB/tok for 0-ULP FP64! */
   const uint64_t lm_vram_need = static_cast<uint64_t>(xlat_all_bytes + rlat_f64_bytes) + stage_need;
   if (lm_vram_need > 0) {
@@ -264,9 +261,10 @@ LoomStatus Hy4FlashModel::forward_seq_prefill_layer_major(SeqState& seq,
       /* Run Shared MLP + Router + routed_down_proj while s.d_normed is hot in VRAM! */
       void* d_xlat_dst = static_cast<uint8_t*>(d_lm_xlat.ptr) +
                          static_cast<size_t>(c_off) * static_cast<size_t>(L_DIM) * sizeof(uint16_t);
-      if ((st = run_nvfp4_mlp_gpu(compute_stream_, s.d_normed.ptr, c_n,
-                                  lg.shared_gate, lg.shared_up, lg.shared_down,
-                                  0.0f, s.d_shared_out.ptr)) != LOOM_OK ||
+      if ((st = run_mlp_gpu(compute_stream_, s.d_normed.ptr, c_n,
+                            lg.shared_gate, lg.shared_up, lg.shared_down,
+                            lg.shared_gate_lin, lg.shared_up_lin, lg.shared_down_lin,
+                            0.0f, s.d_shared_out.ptr)) != LOOM_OK ||
           (st = run_router_and_down(compute_stream_, lg, c_n, s.d_topk_ids.ptr,
                                     s.d_topk_weights.ptr, d_xlat_dst)) != LOOM_OK) {
         return st;

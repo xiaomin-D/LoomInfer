@@ -106,7 +106,7 @@ LoomStatus Hy4FlashModel::step_unified(const LoomUnifiedBatchDesc& batch,
     }
   }
   /* First-principles batch-aware speculative depth law for single-node DDR5-bound MoE:
-   *  - Mixed Prefill + Decode (`has_prefill`): allow full K (<=5) so active Decode streams
+   *  - Mixed Prefill + Decode (`has_prefill`): allow the full checkpoint K (5 or 7) so active Decode streams
    *    piggyback speculative tokens nearly for free on Path B!
    *  - Pure Decode `B <= 4`: cap K <= 1 so total batch stays at T <= 8 (direct SM120 FP8 GEMV +
    *    packed dec_router_pkt + minimal wasted DDR5 expert misses -> +20-31% agg throughput!).
