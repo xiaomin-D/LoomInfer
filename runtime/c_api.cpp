@@ -24,6 +24,7 @@
 #include <new>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 /* Complete compile-time C ABI layout firewall mirroring server/ffi. */
@@ -321,6 +322,8 @@ LoomStatus detect_hf_arch(const char* hf_model_dir, std::string& out_arch) {
 
 }  // namespace
 
+static std::atomic<uint64_t> g_engine_gen{0};
+
 struct LoomEngine {
   LoomCudaDeviceInfo gpu_info{};
   LoomCpuPoolHandle cpu_pool = nullptr;
@@ -333,6 +336,10 @@ struct LoomEngine {
   int32_t device_id = 0;
   uint32_t driver_core_id = 0;
   bool pin_driver_core = false;
+  uint64_t engine_gen = g_engine_gen.fetch_add(1, std::memory_order_relaxed) + 1;
+  bool driver_pin_saved = false;
+  std::thread::id pinned_driver_tid{};
+  loom::pal::ThreadAffinityMask saved_driver_affinity{};
   bool owns_process_slot = false;
 
   void bind_device() const {
@@ -341,12 +348,18 @@ struct LoomEngine {
     }
   }
 
-  void maybe_pin_driver_thread() const {
+  void maybe_pin_driver_thread() {
     if (!pin_driver_core) return;
-    static thread_local uint32_t s_pinned_core = 0xFFFFFFFFu;
-    if (s_pinned_core != driver_core_id) {
-      loom::pal::pin_current_thread_to_core(driver_core_id);
-      s_pinned_core = driver_core_id;
+    static thread_local uint64_t s_pinned_gen = 0;
+    if (s_pinned_gen == engine_gen) return;
+    loom::pal::ThreadAffinityMask prior{};
+    const bool have_prior = loom::pal::get_current_thread_affinity(prior);
+    const bool pinned = loom::pal::pin_current_thread_to_core(driver_core_id);
+    s_pinned_gen = engine_gen;
+    if (!driver_pin_saved && pinned && have_prior) {
+      pinned_driver_tid = std::this_thread::get_id();
+      saved_driver_affinity = std::move(prior);
+      driver_pin_saved = true;
     }
   }
 
@@ -365,6 +378,11 @@ struct LoomEngine {
     }
     bind_device();
     (void)loom_cuda_release_scratch();
+    if (driver_pin_saved && std::this_thread::get_id() == pinned_driver_tid) {
+      (void)loom::pal::set_current_thread_affinity(saved_driver_affinity);
+      saved_driver_affinity = {};
+      driver_pin_saved = false;
+    }
     owns_process_slot = false;
     /* Release the process-wide single-engine slot LAST, after full GPU/CPU teardown completes. */
     g_engine_active.store(false, std::memory_order_release);

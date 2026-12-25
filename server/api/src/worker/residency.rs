@@ -42,12 +42,19 @@ impl ModelResidency {
 impl Serialize for ModelResidency {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
+        let Self {
+            model_state,
+            idle_timeout_secs,
+            load_count,
+            last_load_ms,
+        } = *self;
+        let restart_required = self.restart_required();
         let mut fields = serializer.serialize_struct("ModelResidency", 5)?;
-        fields.serialize_field("model_state", &self.model_state)?;
-        fields.serialize_field("idle_timeout_secs", &self.idle_timeout_secs)?;
-        fields.serialize_field("load_count", &self.load_count)?;
-        fields.serialize_field("last_load_ms", &self.last_load_ms)?;
-        fields.serialize_field("restart_required", &self.restart_required())?;
+        fields.serialize_field("model_state", &model_state)?;
+        fields.serialize_field("idle_timeout_secs", &idle_timeout_secs)?;
+        fields.serialize_field("load_count", &load_count)?;
+        fields.serialize_field("last_load_ms", &last_load_ms)?;
+        fields.serialize_field("restart_required", &restart_required)?;
         fields.end()
     }
 }
@@ -136,17 +143,8 @@ fn cancel(postproc: &SyncSender<PostProcMsg>, seq_id: u64) -> bool {
 impl ModelSlot {
     fn reload(
         &mut self,
-        cache: &RwLock<WorkerSnapshot>,
         init: &mut impl FnMut(EngineInitConfig) -> Result<LoomEngine, LoomError>,
     ) -> Result<LoomEngine, WorkerError> {
-        if cache
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .residency
-            .restart_required()
-        {
-            return Err(WorkerError::RestartRequired);
-        }
         let mut check_contract = || {
             let engine = init(self.config.clone())?;
             let effective = match engine.effective_config() {
@@ -164,27 +162,40 @@ impl ModelSlot {
                 if core_capabilities(caps) != core_capabilities(self.caps)
                     || effective != self.effective
                 {
+                    tracing::error!(
+                        error = %WorkerError::RestartRequired,
+                        expected_caps = ?self.caps,
+                        actual_caps = ?caps,
+                        expected_effective = ?self.effective,
+                        actual_effective = ?effective,
+                        "core model capabilities or effective settings changed during reload"
+                    );
                     engine.shutdown();
-                    cache
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .residency
-                        .model_state = ModelState::RestartRequired;
-                    tracing::error!(error = %WorkerError::RestartRequired);
                     Err(WorkerError::RestartRequired)
-                } else if caps.drafter_kind != self.caps.drafter_kind
-                    || caps.max_draft_k != self.caps.max_draft_k
+                } else if (caps.drafter_kind, caps.max_draft_k)
+                    < (self.caps.drafter_kind, self.caps.max_draft_k)
                 {
                     tracing::error!(
                         expected_kind = self.caps.drafter_kind,
                         actual_kind = caps.drafter_kind,
                         expected_max_draft_k = self.caps.max_draft_k,
                         actual_max_draft_k = caps.max_draft_k,
-                        "drafter capabilities changed during reload; a later inference request may retry"
+                        "drafter capabilities degraded during reload; a later inference request may retry"
                     );
                     engine.shutdown();
                     Err(WorkerError::ReloadFailed)
                 } else {
+                    if (caps.drafter_kind, caps.max_draft_k)
+                        > (self.caps.drafter_kind, self.caps.max_draft_k)
+                    {
+                        tracing::info!(
+                            startup_kind = self.caps.drafter_kind,
+                            reloaded_kind = caps.drafter_kind,
+                            startup_max_draft_k = self.caps.max_draft_k,
+                            reloaded_max_draft_k = caps.max_draft_k,
+                            "drafter capabilities recovered or upgraded during reload; keeping startup draft_k cap"
+                        );
+                    }
                     Ok(engine)
                 }
             }
@@ -291,21 +302,28 @@ impl ModelSlot {
                         reject(cmd, WorkerError::ShutDown);
                         return None;
                     }
-                    if !cache
+                    if cache
                         .read()
                         .unwrap_or_else(|e| e.into_inner())
                         .residency
                         .restart_required()
                     {
-                        cache
-                            .write()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .residency
-                            .model_state = ModelState::Loading;
-                        tracing::info!("reloading idle model");
+                        let err = WorkerError::RestartRequired;
+                        let running = self.drain_commands(commands, postproc, Some(&err));
+                        reject(cmd, if running { err } else { WorkerError::ShutDown });
+                        if !running {
+                            return None;
+                        }
+                        continue;
                     }
+                    cache
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .residency
+                        .model_state = ModelState::Loading;
+                    tracing::info!("reloading idle model");
                     let started = Instant::now();
-                    match self.reload(cache, init) {
+                    match self.reload(init) {
                         Ok(mut engine) => {
                             let telemetry = engine.telemetry();
                             self.live = Some(engine);
@@ -401,6 +419,26 @@ mod tests {
         assert!(matches!(rx.blocking_recv(), Ok(Err(err)) if err == expected));
     }
 
+    struct ShutdownOnDrop<'a>(Option<&'a mpsc::Sender<EngineCmd>>);
+
+    impl<'a> ShutdownOnDrop<'a> {
+        fn new(tx: &'a mpsc::Sender<EngineCmd>) -> Self {
+            Self(Some(tx))
+        }
+
+        fn disarm(&mut self) {
+            self.0 = None;
+        }
+    }
+
+    impl Drop for ShutdownOnDrop<'_> {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(EngineCmd::Shutdown);
+            }
+        }
+    }
+
     #[test]
     fn contract_mismatches_are_terminal_without_reinitializing() {
         let _guard = test_engine_mutex()
@@ -427,12 +465,12 @@ mod tests {
             let mut attempts = 0;
             std::thread::scope(|scope| {
                 scope.spawn(move || {
+                    let _shutdown = ShutdownOnDrop::new(&tx);
                     for _ in 0..3 {
                         let (cmd, reply) = submit();
                         tx.send(cmd).unwrap();
                         assert_error(reply, WorkerError::RestartRequired);
                     }
-                    tx.send(EngineCmd::Shutdown).unwrap();
                 });
                 assert!(slot
                     .wait_for_submit_with_init(&commands, &postproc, &cache, &mut |cfg| {
@@ -450,7 +488,7 @@ mod tests {
     }
 
     #[test]
-    fn drafter_mismatches_allow_a_subsequent_retry() {
+    fn drafter_degradation_allows_a_subsequent_retry() {
         let _guard = test_engine_mutex()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -469,11 +507,11 @@ mod tests {
             tx.send(cmd).unwrap();
             std::thread::scope(|scope| {
                 scope.spawn(|| {
+                    let _shutdown = ShutdownOnDrop::new(&tx);
                     assert_error(reply, WorkerError::ReloadFailed);
                     let residency = cache.read().unwrap().residency;
                     assert_eq!(residency.model_state, ModelState::LoadFailed);
                     assert!(!residency.restart_required());
-                    tx.send(EngineCmd::Shutdown).unwrap();
                 });
                 assert!(slot.wait_for_submit(&commands, &postproc, &cache).is_none());
             });
@@ -484,6 +522,36 @@ mod tests {
             let admitted = slot.wait_for_submit(&commands, &postproc, &cache).unwrap();
             reject(admitted, WorkerError::ShutDown);
             assert_error(reply, WorkerError::ShutDown);
+            let residency = cache.read().unwrap().residency;
+            assert_eq!(residency.model_state, ModelState::Ready);
+            assert!(!residency.restart_required());
+            assert_eq!(residency.load_count, 1);
+            slot.live.take().unwrap().shutdown();
+        }
+    }
+
+    #[test]
+    fn drafter_recovery_and_upgrade_succeed_on_reload() {
+        let _guard = test_engine_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Dummy engine reports (LOOM_DRAFTER_DFLY2 = 2, max_draft_k = 5).
+        // Verify recovery from startup soft-fail (0, 0), kind upgrade (1, 5), and K increase (2, 4).
+        for (startup_kind, startup_k) in [(0, 0), (1, 5), (2, 4)] {
+            let mut slot = unloaded_slot();
+            assert!(slot.caps.drafter_kind >= 2 && slot.caps.max_draft_k >= 5);
+            slot.caps.drafter_kind = startup_kind;
+            slot.caps.max_draft_k = startup_k;
+            let cache = RwLock::new(WorkerSnapshot::default());
+            let (tx, commands) = mpsc::channel();
+            let (postproc, _output) = mpsc::sync_channel(8);
+            let (cmd, reply) = submit();
+            tx.send(cmd).unwrap();
+            let admitted = slot.wait_for_submit(&commands, &postproc, &cache).unwrap();
+            reject(admitted, WorkerError::ShutDown);
+            assert_error(reply, WorkerError::ShutDown);
+            assert_eq!(slot.caps.drafter_kind, startup_kind);
+            assert_eq!(slot.caps.max_draft_k, startup_k);
             let residency = cache.read().unwrap().residency;
             assert_eq!(residency.model_state, ModelState::Ready);
             assert!(!residency.restart_required());
@@ -568,10 +636,12 @@ mod tests {
         let admitted = std::thread::scope(|scope| {
             let retry_tx = tx.clone();
             scope.spawn(move || {
+                let mut shutdown = ShutdownOnDrop::new(&retry_tx);
                 assert_error(first_reply, WorkerError::ReloadFailed);
                 assert_error(queued_reply, WorkerError::ReloadFailed);
                 let (retry, reply) = submit();
                 retry_tx.send(retry).unwrap();
+                shutdown.disarm();
                 assert_error(reply, WorkerError::ShutDown);
             });
             let cmd = slot.wait_for_submit_with_init(&commands, &postproc, &cache, &mut |cfg| {
@@ -584,7 +654,9 @@ mod tests {
                 }
             });
             let admitted = cmd.is_some();
-            reject(cmd.unwrap(), WorkerError::ShutDown);
+            if let Some(cmd) = cmd {
+                reject(cmd, WorkerError::ShutDown);
+            }
             admitted
         });
         assert!(admitted);
@@ -659,6 +731,7 @@ mod tests {
         slot.timeout = Duration::from_millis(1);
         std::thread::scope(|scope| {
             scope.spawn(|| {
+                let _shutdown = ShutdownOnDrop::new(&tx);
                 let deadline = Instant::now() + Duration::from_secs(5);
                 while cache
                     .read()
@@ -670,7 +743,6 @@ mod tests {
                     assert!(Instant::now() < deadline);
                     std::thread::yield_now();
                 }
-                tx.send(EngineCmd::Shutdown).unwrap();
             });
             assert!(slot.wait_for_submit(&commands, &postproc, &cache).is_none());
         });
