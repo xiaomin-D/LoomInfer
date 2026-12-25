@@ -8,11 +8,11 @@
  *   - D: BF16 or FP32 [M, N] row-major
  *
  * Design invariants:
- *   - 1 <= M <= 8: 128 threads/block (4 warps x 2 adjacent rows/warp = 8 rows/block).
- *     Because row0 is even, row0 and row0+1 ALWAYS share the same 128-row scale block (bn = row0 >> 7),
+ *   - 1 <= M <= 8: 128 threads/block, 2 adjacent rows/warp, including long-K output projections.
+ *     The first row is even, so both rows share the same 128-row scale block (bn = row0 >> 7),
  *     and each uint4 load (16 FP8 weights) ALWAYS lies inside a single 128-col scale block (bk = kv >> 3).
  *   - Identical K-reduction, FMA order, and epilogue across M=1..8 -> 100% 0-ULP M-invariant!
- *   - Zero register spills across ALL M=1..8, zero scratch, 100% CUDA Graph capturable.
+ *   - No scratch or host synchronization during CUDA Graph capture.
  *   - M > 8: fast vectorized dequant to BF16 + cuBLAS BF16 TensorCore GEMM when scratch is provided,
  *     or scratch-free M-chunk-8 fallback using the exact small-M kernel.
  */
@@ -84,7 +84,7 @@ __global__ void dequant_fp8_block128_to_bf16_generic_kernel(
 }
 
 template <int kM, bool kOutF32>
-__launch_bounds__(128, (kM <= 6 ? 6 : 4))
+__launch_bounds__(128, (kM <= 5 ? 6 : 4))
 __global__ void gemm_fp8_block128_small_m_kernel(
     const __nv_bfloat16* __restrict__ a,
     const uint8_t* __restrict__ b_fp8,
@@ -101,7 +101,7 @@ __global__ void gemm_fp8_block128_small_m_kernel(
   const int32_t row0 = (static_cast<int32_t>(blockIdx.x) * 4 + warp) * 2;
   if (row0 >= n) return;
   const int32_t row1 = row0 + 1;
-  const bool has_r1 = (row1 < n);
+  const bool has_r1 = row1 < n;
 
   float acc0[kM];
   float acc1[kM];
@@ -116,12 +116,12 @@ __global__ void gemm_fp8_block128_small_m_kernel(
   const uint4* b_v0 = reinterpret_cast<const uint4*>(b_fp8 + static_cast<size_t>(row0) * k);
   const uint4* b_v1 = has_r1 ? reinterpret_cast<const uint4*>(b_fp8 + static_cast<size_t>(row1) * k) : b_v0;
   const uint4* a_v_base = reinterpret_cast<const uint4*>(a);
-  /* row0 is even -> row0 and row1 share identical 128-row scale block (row0 >> 7). */
+  /* Paired rows always share a scale block. */
   const __nv_bfloat16* s_row = b_block_scales + static_cast<size_t>(row0 >> 7) * scale_k_dim;
 
   for (int32_t kv = lane; kv < k_vec; kv += 32) {
     const uint4 bv0 = __ldg(b_v0 + kv);
-    const uint4 bv1 = has_r1 ? __ldg(b_v1 + kv) : make_uint4(0u, 0u, 0u, 0u);
+    const uint4 bv1 = __ldg(b_v1 + kv);  // alias row 0 for an odd tail, outside the hot-loop predicate
     const float bs = __bfloat162float(__ldg(s_row + (kv >> 3)));
     const int32_t ak0 = kv << 1;
 
@@ -291,6 +291,7 @@ cudaError_t launch_gemm_fp8_block128_small_m(
         a, b_fp8, b_scales, bias, m, n, k, scale_k_dim, alpha, beta, d_out);
     return cudaGetLastError();
   }
+  // Reuse each activation load across both rows even for long-K o_proj.
   const uint32_t blocks = static_cast<uint32_t>((n + 7) / 8);
   switch (m) {
     case 1: gemm_fp8_block128_small_m_kernel<1, kOutF32><<<blocks, 128, 0, cu_stream>>>(a, b_fp8, b_scales, bias, n, k, scale_k_dim, alpha, beta, d_out); break;

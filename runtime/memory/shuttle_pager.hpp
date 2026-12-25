@@ -407,7 +407,8 @@ class ShuttlePager {
 
   uint32_t reclaim_idle_l1_to_experts(blocks::GpuExpertCache& expert_cache,
                                       uint64_t vram_used_bytes,
-                                      uint32_t max_total_experts);
+                                      uint32_t max_total_experts,
+                                      bool active_decode = false);
 
 #ifdef LOOM_ENABLE_TEST_HOOKS
   using IoTestHookFn = void (*)(void*);

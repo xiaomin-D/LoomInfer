@@ -211,6 +211,7 @@ int32_t loom_cuda_gemm_fp8_block128_f32out(void* stream, const void* a_bf16, con
 int32_t loom_cuda_dequant_int4_g128_to_bf16(void* stream, const void* src_i32_packed, const void* group_scales_bf16, int32_t n, int32_t k, void* out_bf16);
 int32_t loom_cuda_int4_g128_gemm_bf16(void* stream, const void* a_bf16, const void* b_i32_packed, const void* b_group_scales_bf16, int32_t m, int32_t n, int32_t k, bool emulate_w4a8, float alpha, float beta, void* d_bf16, void* dequant_scratch_bf16_opt);
 int32_t loom_cuda_int4_g128_gemm_f32out(void* stream, const void* a_bf16, const void* b_i32_packed, const void* b_group_scales_bf16, int32_t m, int32_t n, int32_t k, bool emulate_w4a8, float alpha, float beta, float* d_f32, void* dequant_scratch_bf16_opt);
+int32_t loom_cuda_int4_g128_decode_layer_f64(void* stream, const LoomInt4DecodeMoeDesc* desc, bool first_group, uint32_t* completion_counts, int32_t split_row);
 int32_t loom_cuda_int4_g128_decode_moe_f64(void* stream, const LoomInt4DecodeMoeDesc* desc);
 int32_t loom_cuda_int4_g128_decode_moe_set_f64(void* stream, const LoomInt4DecodeMoeDesc* desc);
 int32_t loom_cuda_dfly_confidence_sigmoid_bf16(void* stream, const void* hidden_bf16, const void* lc_low_bf16_opt, const void* proj_w_bf16, const void* proj_b_bf16_opt, int32_t hidden_dim, int32_t lc_rank, float* out_prob_f32);

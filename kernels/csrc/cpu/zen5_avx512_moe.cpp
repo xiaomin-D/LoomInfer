@@ -653,8 +653,8 @@ void quantize_per_token_fp8_bf16(
     float* out_scales_f32) {
   if (m_tokens <= 0 || k_dim <= 0) return;
 #if defined(LOOM_CPU_RUNTIME_AVX512) && defined(__x86_64__)
-  if (cpu_use_avx512_bf16() && (k_dim % 32) == 0) {
-    loom_cpu_avx512::quantize_per_token_fp8_bf16(
+  if (cpu_use_avx512_bf16() && (k_dim % 128) == 0) {
+    loom_cpu_avx512::pack_int4_w4a8_activations(
         x_bf16, m_tokens, k_dim, out_q_bf16, out_scales_f32, g_fp8_e4m3_to_bf16_lut);
     return;
   }
@@ -2195,7 +2195,14 @@ int32_t loom_cpu_begin_int4_routed_moe_experts(
     pool->pipe_has_stage1 = any_active_task;
     pool->pipe_has_stage2 = any_active_task;
     if (any_active_task) {
-      const int32_t rt_tile = (num_tasks >= 12u) ? 256 : ((num_tasks >= 6u) ? 128 : kRowTile);
+      // Aim for at least three tiles per worker even for a single 1536-row
+      // expert. Keep a cache line of BF16 output per tile and cap the tail
+      // for mixed m_e batches. Both projections use the same work queue size.
+      int32_t rt_tile = (num_tasks >= 12u) ? 256 : ((num_tasks >= 6u) ? 128 : kRowTile);
+      if (any_w4a8 && uniform_dims) {
+        const uint64_t rows = static_cast<uint64_t>(num_tasks) * std::min(first_inter, first_hidden);
+        while (rt_tile > 32 && rows < 3ULL * pool->num_threads * rt_tile) rt_tile /= 2;
+      }
       pool->pipe_row_tile = rt_tile;
       if (uniform_dims) {
         pool->stage1_uniform = true;

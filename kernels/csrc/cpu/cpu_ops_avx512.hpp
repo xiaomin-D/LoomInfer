@@ -93,12 +93,13 @@ void accum_weighted_f32(float* dr,
 
 void convert_f32_to_bf16_rn(const float* dr, uint16_t* dst, int32_t rows);
 
-void quantize_per_token_fp8_bf16(const uint16_t* x_bf16,
-                                 int32_t m_tokens,
-                                 int32_t k_dim,
-                                 uint16_t* out_q_bf16,
-                                 float* out_scales_f32,
-                                 const uint16_t* fp8_to_bf16_lut);
+// Private W4A8 scratch layout: 32 even then 32 odd BF16 values per 64 K.
+void pack_int4_w4a8_activations(const uint16_t* x_bf16,
+                                int32_t m_tokens,
+                                int32_t k_dim,
+                                uint16_t* out_q_bf16,
+                                float* out_scales_f32,
+                                const uint16_t* fp8_to_bf16_lut);
 
 void compute_int4_g128_rows(const uint32_t* w_packed,
                             const uint16_t* s_bf16,

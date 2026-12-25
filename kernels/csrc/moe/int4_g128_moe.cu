@@ -13,12 +13,13 @@
  *
  * Design invariants:
  *   - Portable SM80..SM120 Marlin-style branchless uint4b8 -> half2 (`0x64006400u` - `0x64086408u`) unpack.
- *   - Compile-time unrolled `t = 0..kMaxM-1` loops guarantee ZERO register spills across M=1..8!
+ *   - Layer W4A8 distributes tokens over lanes. Independent calls use bounded microtiles.
  *   - Exact identical K-reduction and FMA order across M=1..8 -> 100% 0-ULP speculative verify parity.
- *   - Fast inline __grid_constant__ path for num_experts <= 64 & total_rows <= 128 (zero H2D metadata copy),
+ *   - Fast inline __grid_constant__ path for num_experts <= 96 & total_rows <= 128 (zero H2D metadata copy),
  *     with automatic 64-slot pinned-ring fallback for larger batches.
  */
 #include "../common/cuda_utils.cuh"
+#include <cuda/atomic>
 
 using namespace loom_kernel_cuda;
 
@@ -27,33 +28,41 @@ namespace {
 constexpr size_t align16(size_t n) { return (n + 15ULL) & ~15ULL; }
 constexpr size_t align64(size_t n) { return (n + 63ULL) & ~63ULL; }
 
-constexpr int32_t kMaxInlineInt4Experts = 64;
+constexpr int32_t kMaxInlineInt4Experts = LOOM_HY4_INT4_COMPLETION_COUNT;
 constexpr int32_t kMaxInlineInt4Rows = 128;
 
+// Keep the common T=1 and small DualBus launches below 1 KiB of
+// parameters per kernel. The larger tier still fits the 4 KiB ABI.
+template <int E, int R>
 struct Int4InlineGuMeta {
-  const void* gate_w[kMaxInlineInt4Experts];
-  const void* gate_s[kMaxInlineInt4Experts];
-  const void* up_w[kMaxInlineInt4Experts];
-  const void* up_s[kMaxInlineInt4Experts];
-  int16_t row_start[kMaxInlineInt4Experts];
-  int16_t m_e[kMaxInlineInt4Experts];
-  int16_t row_to_tok[kMaxInlineInt4Rows];
+  const void* gate_w[E];
+  const void* gate_s[E];
+  const void* up_w[E];
+  const void* up_s[E];
+  int16_t row_start[E];
+  int16_t m_e[E];
+  int16_t row_to_tok[R];
 };
-static_assert(sizeof(Int4InlineGuMeta) <= 4096, "Int4InlineGuMeta exceeds 4KB __grid_constant__ limit");
 
+template <int E>
 struct Int4InlineDnMeta {
-  const void* down_w[kMaxInlineInt4Experts];
-  const void* down_s[kMaxInlineInt4Experts];
-  int16_t row_start[kMaxInlineInt4Experts];
-  int16_t m_e[kMaxInlineInt4Experts];
+  const void* down_w[E];
+  const void* down_s[E];
+  int16_t row_start[E];
+  int16_t m_e[E];
 };
-static_assert(sizeof(Int4InlineDnMeta) <= 4096, "Int4InlineDnMeta exceeds 4KB __grid_constant__ limit");
 
+template <int R>
 struct Int4InlineScatterMeta {
-  int16_t row_to_tok[kMaxInlineInt4Rows];
-  float row_weights[kMaxInlineInt4Rows];
+  int16_t offsets[9];  // stable per-token ranges, including empty tokens
+  int16_t split[8];    // start of optional second FP64 partial
+  int16_t rows[R];
+  float row_weights[R];
 };
-static_assert(sizeof(Int4InlineScatterMeta) <= 4096, "Int4InlineScatterMeta exceeds 4KB __grid_constant__ limit");
+
+static_assert(sizeof(Int4InlineGuMeta<kMaxInlineInt4Experts, kMaxInlineInt4Rows>) + 128 <= 4096);
+static_assert(sizeof(Int4InlineDnMeta<kMaxInlineInt4Experts>) + 128 <= 4096);
+static_assert(sizeof(Int4InlineScatterMeta<kMaxInlineInt4Rows>) + 128 <= 4096);
 
 __device__ __forceinline__ float2 unpack_int4b8_pair_f32(uint32_t masked_0_4) {
   const uint32_t raw = masked_0_4 | 0x64006400u;
@@ -162,7 +171,11 @@ __global__ void quant_rows_per_token_fp8_bf16_vec_kernel(
     int32_t num_rows,
     int32_t k,
     __nv_bfloat16* __restrict__ out_bf16,
-    float* __restrict__ out_scales_f32) {
+    float* __restrict__ out_scales_f32,
+    uint32_t* completion_counts = nullptr) {
+  if (completion_counts && blockIdx.x == 0 && threadIdx.x < LOOM_HY4_INT4_COMPLETION_COUNT) {
+    completion_counts[threadIdx.x] = 0;
+  }
   const int32_t row = static_cast<int32_t>(blockIdx.x);
   if (row >= num_rows) return;
 
@@ -247,6 +260,48 @@ __global__ void quant_rows_per_token_fp8_bf16_vec_kernel(
   }
 }
 
+__device__ __forceinline__ float absmax_bf16x8(uint4 xv) {
+  float amax = 0.0f;
+  const float2 p0 = unpack_bf16x2_u32(xv.x);
+  const float2 p1 = unpack_bf16x2_u32(xv.y);
+  const float2 p2 = unpack_bf16x2_u32(xv.z);
+  const float2 p3 = unpack_bf16x2_u32(xv.w);
+  amax = fmaxf(amax, fabsf(finite_or_zero_f32(p0.x)));
+  amax = fmaxf(amax, fabsf(finite_or_zero_f32(p0.y)));
+  amax = fmaxf(amax, fabsf(finite_or_zero_f32(p1.x)));
+  amax = fmaxf(amax, fabsf(finite_or_zero_f32(p1.y)));
+  amax = fmaxf(amax, fabsf(finite_or_zero_f32(p2.x)));
+  amax = fmaxf(amax, fabsf(finite_or_zero_f32(p2.y)));
+  amax = fmaxf(amax, fabsf(finite_or_zero_f32(p3.x)));
+  amax = fmaxf(amax, fabsf(finite_or_zero_f32(p3.y)));
+  return amax;
+}
+
+__device__ __forceinline__ uint4 quant_w4a8_bf16x8(uint4 xv, float inv_scale) {
+  const float2 p0 = unpack_bf16x2_u32(xv.x);
+  const float2 p1 = unpack_bf16x2_u32(xv.y);
+  const float2 p2 = unpack_bf16x2_u32(xv.z);
+  const float2 p3 = unpack_bf16x2_u32(xv.w);
+
+  const uint32_t q01 = pack_f32x4_to_fp8x4_e4m3(
+      quant_scale_clamp_f32(p0.x, inv_scale), quant_scale_clamp_f32(p0.y, inv_scale),
+      quant_scale_clamp_f32(p1.x, inv_scale), quant_scale_clamp_f32(p1.y, inv_scale));
+  const uint32_t q23 = pack_f32x4_to_fp8x4_e4m3(
+      quant_scale_clamp_f32(p2.x, inv_scale), quant_scale_clamp_f32(p2.y, inv_scale),
+      quant_scale_clamp_f32(p3.x, inv_scale), quant_scale_clamp_f32(p3.y, inv_scale));
+  const float2 d0 = unpack_fp8x2_e4m3_f32(static_cast<uint16_t>(q01));
+  const float2 d1 = unpack_fp8x2_e4m3_f32(static_cast<uint16_t>(q01 >> 16));
+  const float2 d2 = unpack_fp8x2_e4m3_f32(static_cast<uint16_t>(q23));
+  const float2 d3 = unpack_fp8x2_e4m3_f32(static_cast<uint16_t>(q23 >> 16));
+
+  uint4 ov;
+  ov.x = pack_float2_bf16x2_u32(d0.x, d0.y);
+  ov.y = pack_float2_bf16x2_u32(d1.x, d1.y);
+  ov.z = pack_float2_bf16x2_u32(d2.x, d2.y);
+  ov.w = pack_float2_bf16x2_u32(d3.x, d3.y);
+  return ov;
+}
+
 /* Explicit in-place specialization (single read/write pointer, no __restrict__ aliasing violation, no __ldg). */
 __launch_bounds__(256)
 __global__ void quant_rows_per_token_fp8_bf16_inplace_kernel(
@@ -267,18 +322,7 @@ __global__ void quant_rows_per_token_fp8_bf16_inplace_kernel(
   float amax = 0.0f;
   for (int32_t kv = tid; kv < k_vec; kv += 256) {
     const uint4 xv = io_v[kv];
-    const float2 p0 = unpack_bf16x2_u32(xv.x);
-    const float2 p1 = unpack_bf16x2_u32(xv.y);
-    const float2 p2 = unpack_bf16x2_u32(xv.z);
-    const float2 p3 = unpack_bf16x2_u32(xv.w);
-    amax = fmaxf(amax, fabsf(finite_or_zero_f32(p0.x)));
-    amax = fmaxf(amax, fabsf(finite_or_zero_f32(p0.y)));
-    amax = fmaxf(amax, fabsf(finite_or_zero_f32(p1.x)));
-    amax = fmaxf(amax, fabsf(finite_or_zero_f32(p1.y)));
-    amax = fmaxf(amax, fabsf(finite_or_zero_f32(p2.x)));
-    amax = fmaxf(amax, fabsf(finite_or_zero_f32(p2.y)));
-    amax = fmaxf(amax, fabsf(finite_or_zero_f32(p3.x)));
-    amax = fmaxf(amax, fabsf(finite_or_zero_f32(p3.y)));
+    amax = fmaxf(amax, absmax_bf16x8(xv));
   }
 
   __shared__ float s_warp_max[8];
@@ -302,28 +346,7 @@ __global__ void quant_rows_per_token_fp8_bf16_inplace_kernel(
   const float inv_scale = s_inv_scale;
   for (int32_t kv = tid; kv < k_vec; kv += 256) {
     const uint4 xv = io_v[kv];
-    const float2 p0 = unpack_bf16x2_u32(xv.x);
-    const float2 p1 = unpack_bf16x2_u32(xv.y);
-    const float2 p2 = unpack_bf16x2_u32(xv.z);
-    const float2 p3 = unpack_bf16x2_u32(xv.w);
-
-    const uint32_t q01 = pack_f32x4_to_fp8x4_e4m3(
-        quant_scale_clamp_f32(p0.x, inv_scale), quant_scale_clamp_f32(p0.y, inv_scale),
-        quant_scale_clamp_f32(p1.x, inv_scale), quant_scale_clamp_f32(p1.y, inv_scale));
-    const uint32_t q23 = pack_f32x4_to_fp8x4_e4m3(
-        quant_scale_clamp_f32(p2.x, inv_scale), quant_scale_clamp_f32(p2.y, inv_scale),
-        quant_scale_clamp_f32(p3.x, inv_scale), quant_scale_clamp_f32(p3.y, inv_scale));
-    const float2 d0 = unpack_fp8x2_e4m3_f32(static_cast<uint16_t>(q01));
-    const float2 d1 = unpack_fp8x2_e4m3_f32(static_cast<uint16_t>(q01 >> 16));
-    const float2 d2 = unpack_fp8x2_e4m3_f32(static_cast<uint16_t>(q23));
-    const float2 d3 = unpack_fp8x2_e4m3_f32(static_cast<uint16_t>(q23 >> 16));
-
-    uint4 ov;
-    ov.x = pack_float2_bf16x2_u32(d0.x, d0.y);
-    ov.y = pack_float2_bf16x2_u32(d1.x, d1.y);
-    ov.z = pack_float2_bf16x2_u32(d2.x, d2.y);
-    ov.w = pack_float2_bf16x2_u32(d3.x, d3.y);
-    io_v[kv] = ov;
+    io_v[kv] = quant_w4a8_bf16x8(xv, inv_scale);
   }
 }
 
@@ -824,27 +847,23 @@ __device__ __forceinline__ void dispatch_int4_me_chunk(int32_t m_e, Fn&& fn) {
     else if (m_e == 3) fn.template operator()<3>(0);
     else fn.template operator()<4>(0);
   } else {
-    /* Bounded 4-token microtile for m_e in [1..8] -> caps max registers at kM=4 (0 spills, high occupancy!). */
-    if (m_e <= 4) {
-      if (m_e == 1) fn.template operator()<1>(0);
-      else if (m_e == 2) fn.template operator()<2>(0);
-      else if (m_e == 3) fn.template operator()<3>(0);
-      else fn.template operator()<4>(0);
-    } else {
-      fn.template operator()<4>(0);
-      const int32_t rem = m_e - 4;
-      if (rem == 1) fn.template operator()<1>(4);
-      else if (rem == 2) fn.template operator()<2>(4);
-      else if (rem == 3) fn.template operator()<3>(4);
-      else fn.template operator()<4>(4);
+    // One call site per microtile size. Duplicating the 4-row body can
+    // outline a lambda with a local-memory closure on the M=8 path.
+#pragma unroll 1
+    for (int32_t off = 0; off < m_e; off += 4) {
+      const int32_t rem = m_e - off;
+      if (rem == 1) fn.template operator()<1>(off);
+      else if (rem == 2) fn.template operator()<2>(off);
+      else if (rem == 3) fn.template operator()<3>(off);
+      else fn.template operator()<4>(off);
     }
   }
 }
 
-template <int kMaxM, bool kW4A8>
+template <int kMaxM, bool kW4A8, int E, int R>
 __launch_bounds__(128, (kMaxM <= 2 ? 6 : 4))
 __global__ void int4_grouped_gate_up_swiglu_inline_kernel(
-    const __grid_constant__ Int4InlineGuMeta meta,
+    const __grid_constant__ Int4InlineGuMeta<E, R> meta,
     const __nv_bfloat16* __restrict__ x_q_bf16,
     const float* __restrict__ x_scales_f32,
     int32_t hidden_dim,
@@ -879,10 +898,10 @@ __global__ void int4_grouped_gate_up_swiglu_inline_kernel(
   });
 }
 
-template <int kMaxM, bool kW4A8>
+template <int kMaxM, bool kW4A8, int E>
 __launch_bounds__(128, (kMaxM <= 2 ? 6 : 4))
 __global__ void int4_grouped_down_inline_kernel(
-    const __grid_constant__ Int4InlineDnMeta meta,
+    const __grid_constant__ Int4InlineDnMeta<E> meta,
     const __nv_bfloat16* __restrict__ mid_q_bf16,
     const float* __restrict__ mid_scales_f32,
     int32_t hidden_dim,
@@ -972,39 +991,236 @@ __global__ void int4_grouped_down_ring_kernel(
   });
 }
 
-/* Deterministic FP64 weighted scatter (ascending row order, exact match with CPU FP64 reduce).
- * `#pragma unroll 1` + incremental row_ptr prevents CUDA 12.9 SM120 ptxas uninitialized UR25 codegen bug. */
-template <bool kZeroInit>
+// Each expert has gridDim.x independent producers. The last CTA quantizes
+// complete BF16 rows once, with no inter-block spin or extra stream op.
+// The two barriers publish all stores to the releasing thread and pass
+// the acquired writes to the four consumer warps, respectively.
+__device__ __forceinline__ void finish_int4_mid(
+    uint32_t* counts, __nv_bfloat16* mid, float* scales, int start, int me, int width) {
+  __shared__ int last;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    cuda::atomic_ref<uint32_t, cuda::thread_scope_device> count(counts[blockIdx.y]);
+    last = count.fetch_add(1u, cuda::memory_order_acq_rel) == gridDim.x - 1;
+    if (last) count.store(0u, cuda::memory_order_relaxed);
+  }
+  __syncthreads();
+  if (!last) return;
+
+  const int lane = threadIdx.x & 31;
+  for (int t = threadIdx.x >> 5; t < me; t += 4) {
+    const int r = start + t;
+    auto* values = reinterpret_cast<uint4*>(mid + static_cast<size_t>(r) * width);
+    float amax = 0.0f;
+    for (int i = lane; i < width / 8; i += 32) {
+      amax = fmaxf(amax, absmax_bf16x8(values[i]));
+    }
+    amax = warp_reduce_max_f32(amax);
+    float inv = 0.0f;
+    if (lane == 0) {
+      scales[r] = amax > 1e-30f ? __fdiv_rn(amax, 448.0f) : 1.0f;
+      if (amax > 1e-30f) inv = __fdiv_rn(448.0f, amax);
+    }
+    inv = __shfl_sync(0xffffffffu, inv, 0);
+    for (int i = lane; i < width / 8; i += 32) {
+      values[i] = quant_w4a8_bf16x8(values[i], inv);
+    }
+  }
+}
+
+// E4M3 stored unscaled in BF16 is an integer multiple of 2^-9.
+// Even the full group fits int32: 128 * 8 * 448 * 512 < 2^28.
+__device__ __forceinline__ int dot4_int4_x512(uint32_t w, int4 x) {
+  const uint32_t v = w ^ 0x8888u;  // offset binary -> signed nibbles
+  return (static_cast<int>(v << 28) >> 28) * x.x +
+         (static_cast<int>(v << 24) >> 28) * x.y +
+         (static_cast<int>(v << 20) >> 28) * x.z +
+         (static_cast<int>(v << 16) >> 28) * x.w;
+}
+
+__device__ __forceinline__ int dot16_int4_x512(uint2 w, int4 a, int4 b, int4 c, int4 d) {
+  int v = dot4_int4_x512(w.x, a) + dot4_int4_x512(w.x >> 16, b) +
+          dot4_int4_x512(w.y, c) + dot4_int4_x512(w.y >> 16, d);
+#pragma unroll
+  for (int off = 4; off; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off, 8);
+  return v;
+}
+
+// Dedicated M=1 fused W4A8 kernel with zero 8 KiB tile shared-memory footprint
+// so T=1 decode and single-token DualBus waves achieve full SM120 occupancy.
+template <bool kGate, typename Meta>
+__launch_bounds__(128, 6)
+__global__ void int4_w4a8_m1_kernel(
+    const __grid_constant__ Meta meta, const __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ scales, int k, int n, __nv_bfloat16* out,
+    float limit, const double* __restrict__ lut, double silu_limit,
+    uint32_t* counts, float* mid_scales) {
+  const int e = blockIdx.y;
+  if (meta.m_e[e] == 0) return;
+  const int start = meta.row_start[e];
+  const int tid = threadIdx.x;
+  const int lane = tid & 7;
+  const int row = blockIdx.x * 16 + tid / 8;
+  if constexpr (kGate) {
+    const int32_t tok[] = {meta.row_to_tok[start]};
+    exec_int4_gate_up_swiglu_subwarp<1, true>(
+        lane, row, start, k, n, x, scales, tok,
+        static_cast<const uint32_t*>(meta.gate_w[e]),
+        static_cast<const __nv_bfloat16*>(meta.gate_s[e]),
+        static_cast<const uint32_t*>(meta.up_w[e]),
+        static_cast<const __nv_bfloat16*>(meta.up_s[e]),
+        limit, lut, silu_limit, out);
+    finish_int4_mid(counts, out, mid_scales, start, 1, n);
+  } else {
+    exec_int4_down_subwarp<1, true>(
+        lane, row, start, n, k, x, scales,
+        static_cast<const uint32_t*>(meta.down_w[e]),
+        static_cast<const __nv_bfloat16*>(meta.down_s[e]), out);
+  }
+}
+
+// One CTA handles 16 output rows. Cooperatively expand one group of up
+// to eight tokens (4 KiB) and broadcast it to all 16 subwarps. Lane t
+// owns token t's FP64 chain, so M=5..8 needs neither a second weight pass
+// nor eight live doubles per projection per thread.
+template <bool kGate, typename Meta>
+__launch_bounds__(128, 6)
+__global__ void int4_w4a8_layer_kernel(
+    const __grid_constant__ Meta meta, const __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ scales, int k, int n, __nv_bfloat16* out,
+    float limit, const double* __restrict__ lut, double silu_limit,
+    uint32_t* counts, float* mid_scales) {
+  const int e = blockIdx.y;
+  const int me = meta.m_e[e];
+  if (me == 0) return;
+  const int start = meta.row_start[e];
+  const int tid = threadIdx.x;
+  const int lane = tid & 7;
+  const int row = blockIdx.x * 16 + tid / 8;  // n is a multiple of 128
+  const int groups = k / 128;
+  const uint2* w;
+  const __nv_bfloat16* s;
+  const uint2* up = nullptr;
+  const __nv_bfloat16* us = nullptr;
+  if constexpr (kGate) {
+    w = static_cast<const uint2*>(meta.gate_w[e]);
+    s = static_cast<const __nv_bfloat16*>(meta.gate_s[e]);
+    up = static_cast<const uint2*>(meta.up_w[e]);
+    us = static_cast<const __nv_bfloat16*>(meta.up_s[e]);
+  } else {
+    w = static_cast<const uint2*>(meta.down_w[e]);
+    s = static_cast<const __nv_bfloat16*>(meta.down_s[e]);
+  }
+
+  // A single token has no weight reuse across tokens. Keep the direct
+  // subwarp path and avoid a CTA barrier per K group for these experts.
+  if (me == 1) {
+    if constexpr (kGate) {
+      const int32_t tok[] = {meta.row_to_tok[start]};
+      exec_int4_gate_up_swiglu_subwarp<1, true>(
+          lane, row, start, k, n, x, scales, tok, reinterpret_cast<const uint32_t*>(w), s,
+          reinterpret_cast<const uint32_t*>(up), us, limit, lut, silu_limit, out);
+      finish_int4_mid(counts, out, mid_scales, start, me, n);
+    } else {
+      exec_int4_down_subwarp<1, true>(
+          lane, row, start, n, k, x, scales, reinterpret_cast<const uint32_t*>(w), s, out);
+    }
+    return;
+  }
+
+  // Alternating tiles let producers start g+1 while peers still read g.
+  // The barrier before reading g+1 also protects reuse of g for g+2.
+  __shared__ int4 tiles[2][8][4][8];
+  double acc = 0.0, acc_up = 0.0;
+#pragma unroll 1
+  for (int g = 0; g < groups; ++g) {
+    const size_t si = static_cast<size_t>(row) * groups + g;
+    const size_t wi = si * 8 + lane;
+    const uint2 word = __ldg(w + wi);
+    uint2 uw{};
+    if constexpr (kGate) uw = __ldg(up + wi);
+    auto& tile = tiles[g & 1];
+    // A warp loads a contiguous BF16 row. Transpose the four quarters
+    // of each lane's 16 elements for conflict-free int4 reads.
+#pragma unroll 1
+    for (int t = tid / 32; t < me; t += 4) {
+      int token = start + t;
+      if constexpr (kGate) token = meta.row_to_tok[token];
+      const auto* src = reinterpret_cast<const uint2*>(x + static_cast<size_t>(token) * k + g * 128);
+      const uint2 v = __ldg(src + (tid & 31));
+      const float2 a = unpack_bf16x2_u32(v.x);
+      const float2 b = unpack_bf16x2_u32(v.y);
+      tile[t][tid & 3][(tid & 31) >> 2] = make_int4(
+          __float2int_rn(a.x * 512.f), __float2int_rn(a.y * 512.f),
+          __float2int_rn(b.x * 512.f), __float2int_rn(b.y * 512.f));
+    }
+    __syncthreads();
+    int dot = 0, dot_up = 0;
+#pragma unroll 1
+    for (int t = 0; t < me; ++t) {
+      const int4 a = tile[t][0][lane], b = tile[t][1][lane];
+      const int4 c = tile[t][2][lane], d = tile[t][3][lane];
+      const int v = dot16_int4_x512(word, a, b, c, d);
+      if (lane == t) dot = v;
+      if constexpr (kGate) {
+        const int u = dot16_int4_x512(uw, a, b, c, d);
+        if (lane == t) dot_up = u;
+      }
+    }
+    acc = fma(dot * (1.0 / 512.0), static_cast<double>(__bfloat162float(__ldg(s + si))), acc);
+    if constexpr (kGate) {
+      acc_up = fma(dot_up * (1.0 / 512.0), static_cast<double>(__bfloat162float(__ldg(us + si))), acc_up);
+    }
+  }
+  if (lane < me) {
+    int token = start + lane;
+    if constexpr (kGate) token = meta.row_to_tok[token];
+    const double scale = __ldg(scales + token);
+    __nv_bfloat16 y = __float2bfloat16_rn(static_cast<float>(acc * scale));
+    if constexpr (kGate) {
+      const float u = __bfloat162float(__float2bfloat16_rn(static_cast<float>(acc_up * scale)));
+      y = __float2bfloat16_rn(clamped_swiglu_lut_dev(y, u, limit, lut, silu_limit));
+    }
+    out[static_cast<size_t>(start + lane) * n + row] = y;
+  }
+  if constexpr (kGate) finish_int4_mid(counts, out, mid_scales, start, me, n);
+}
+
+/* Visit only this token's rows, preserving the original ascending FP64
+ * FMA order. Keep the loop rolled for CUDA 12.9 SM120 uniform registers. */
+template <bool kZeroInit, int R>
 __launch_bounds__(32, 16)
 __global__ void int4_scatter_weighted_f64_inline_kernel(
     const __nv_bfloat16* __restrict__ src_bf16,
-    const __grid_constant__ Int4InlineScatterMeta meta,
-    int32_t total_rows,
+    const __grid_constant__ Int4InlineScatterMeta<R> meta,
     int32_t hidden_dim,
     double* __restrict__ inout_acc_f64) {
   const int32_t d = static_cast<int32_t>(blockIdx.x) * 32 + static_cast<int32_t>(threadIdx.x);
   if (d >= hidden_dim) return;
   const int32_t tok = static_cast<int32_t>(blockIdx.y);
-
-  double acc = 0.0;
-  bool any = false;
-  const __nv_bfloat16* row_ptr = src_bf16 + d;
-#pragma unroll 1
-  for (int32_t r = 0; r < total_rows; ++r) {
-    if (static_cast<int32_t>(meta.row_to_tok[r]) == tok) {
-      const double w = static_cast<double>(meta.row_weights[r]);
-      const double v = static_cast<double>(__bfloat162float(__ldg(row_ptr)));
-      acc = fma(w, v, acc);
-      any = true;
-    }
-    row_ptr += hidden_dim;
-  }
+  const int32_t begin = meta.offsets[tok];
+  const int32_t end = meta.offsets[tok + 1];
+  const int32_t split = meta.split[tok];
   const size_t dst_idx = static_cast<size_t>(tok) * hidden_dim + d;
-  if constexpr (kZeroInit) {
-    inout_acc_f64[dst_idx] = acc;
-  } else if (any) {
-    inout_acc_f64[dst_idx] += acc;
+  if (!kZeroInit && begin == end) return;
+  double acc = kZeroInit ? 0.0 : inout_acc_f64[dst_idx];
+  // Keep the two original four-expert sums separate, including empty
+  // ranges, so coalescing waves cannot change FP64 parenthesization.
+#pragma unroll 1
+  for (int part = 0; part < (split < end ? 2 : 1); ++part) {
+    const int lo = part ? split : begin;
+    const int hi = part ? end : split;
+    if (lo == hi) continue;
+    double sum = 0.0;
+#pragma unroll 1
+    for (int i = lo; i < hi; ++i) {
+      const size_t idx = static_cast<size_t>(meta.rows[i]) * hidden_dim + d;
+      const double v = static_cast<double>(__bfloat162float(__ldg(src_bf16 + idx)));
+      sum = fma(static_cast<double>(meta.row_weights[i]), v, sum);
+    }
+    acc = kZeroInit && part == 0 ? sum : acc + sum;
   }
+  inout_acc_f64[dst_idx] = acc;
 }
 
 /* ============================================================================
@@ -1378,7 +1594,9 @@ int32_t int4_g128_gemm_impl(
 int32_t int4_g128_decode_moe_f64_impl(
     void* stream,
     const LoomInt4DecodeMoeDesc* desc,
-    bool zero_init) {
+    bool zero_init,
+    uint32_t* completion_counts = nullptr,
+    int32_t split_row = 0) {
   if (!desc) return -1;
   if (desc->num_experts < 0 || desc->total_rows < 0 || desc->num_tokens < 0 ||
       desc->hidden_dim <= 0 || desc->inter_dim <= 0) {
@@ -1430,7 +1648,14 @@ int32_t int4_g128_decode_moe_f64_impl(
   }
   if (total_me != static_cast<int64_t>(desc->total_rows)) return -2;
   if (!contiguous_partition) {
-    std::vector<uint8_t> covered(static_cast<size_t>(desc->total_rows), 0u);
+    uint8_t inline_covered[kMaxInlineInt4Rows] = {};
+    uint8_t* covered = inline_covered;
+    std::vector<uint8_t> large_covered;
+    if (desc->total_rows > kMaxInlineInt4Rows) {
+      if (Int4ActScratch::is_capturing(static_cast<cudaStream_t>(stream))) return -12;
+      large_covered.resize(static_cast<size_t>(desc->total_rows));
+      covered = large_covered.data();
+    }
     for (int32_t e = 0; e < desc->num_experts; ++e) {
       const auto& ex = desc->h_experts[e];
       for (int32_t r = 0; r < ex.m_e; ++r) {
@@ -1460,11 +1685,13 @@ int32_t int4_g128_decode_moe_f64_impl(
   const auto* x_eff = static_cast<const __nv_bfloat16*>(desc->x_lat_bf16);
   const float* x_scales = nullptr;
   if (desc->emulate_w4a8 && active_tokens > 0) {
-    quant_rows_per_token_fp8_bf16_vec_kernel<false><<<static_cast<uint32_t>(active_tokens), 256, 0, cu_stream>>>(
-        static_cast<const __nv_bfloat16*>(desc->x_lat_bf16),
-        active_tokens, desc->hidden_dim,
-        static_cast<__nv_bfloat16*>(desc->scratch_x_bf16),
-        desc->scratch_x_scales_f32);
+    if (!completion_counts || zero_init) {
+      // Later groups can reference tokens absent from the first group.
+      const int rows = completion_counts ? desc->num_tokens : active_tokens;
+      quant_rows_per_token_fp8_bf16_vec_kernel<false><<<rows, 256, 0, cu_stream>>>(
+          x_eff, rows, desc->hidden_dim, static_cast<__nv_bfloat16*>(desc->scratch_x_bf16),
+          desc->scratch_x_scales_f32, completion_counts);
+    }
     x_eff = static_cast<const __nv_bfloat16*>(desc->scratch_x_bf16);
     x_scales = desc->scratch_x_scales_f32;
   }
@@ -1482,16 +1709,27 @@ int32_t int4_g128_decode_moe_f64_impl(
   const dim3 dn_grid(static_cast<uint32_t>((desc->hidden_dim + 15) / 16),
                      static_cast<uint32_t>(desc->num_experts), 1);
 
-  /* Fast Path: Inline __grid_constant__ metadata (ZERO H2D copy, ZERO mutex!). */
-  if (desc->num_experts <= kMaxInlineInt4Experts && desc->total_rows <= kMaxInlineInt4Rows &&
-      tok_in_i16 && active_tokens <= 8 && zero_init_num_tokens <= 8) {
-    Int4InlineGuMeta gumeta{};
-    Int4InlineDnMeta dnmeta{};
-    Int4InlineScatterMeta smeta{};
+  auto launch_inline = [&]<int E, int R>() -> int32_t {
+    Int4InlineGuMeta<E, R> gumeta{};
+    Int4InlineDnMeta<E> dnmeta{};
+    Int4InlineScatterMeta<R> smeta{};
     for (int32_t r = 0; r < desc->total_rows; ++r) {
-      gumeta.row_to_tok[r] = static_cast<int16_t>(desc->h_row_to_tok[r]);
-      smeta.row_to_tok[r] = static_cast<int16_t>(desc->h_row_to_tok[r]);
-      smeta.row_weights[r] = desc->h_row_weights[r];
+      const int32_t tok = desc->h_row_to_tok[r];
+      gumeta.row_to_tok[r] = static_cast<int16_t>(tok);
+      ++smeta.offsets[tok + 1];
+    }
+    int32_t cursor[8];
+    for (int t = 0; t < 8; ++t) {
+      cursor[t] = smeta.offsets[t];
+      smeta.offsets[t + 1] += smeta.offsets[t];
+      smeta.split[t] = split_row ? smeta.offsets[t] : smeta.offsets[t + 1];
+    }
+    for (int32_t r = 0; r < desc->total_rows; ++r) {
+      const int tok = gumeta.row_to_tok[r];
+      if (r < split_row) ++smeta.split[tok];
+      const int32_t i = cursor[tok]++;
+      smeta.rows[i] = static_cast<int16_t>(r);
+      smeta.row_weights[i] = desc->h_row_weights[r];
     }
     for (int32_t e = 0; e < desc->num_experts; ++e) {
       const auto& d = desc->h_experts[e];
@@ -1507,51 +1745,81 @@ int32_t int4_g128_decode_moe_f64_impl(
       dnmeta.m_e[e] = static_cast<int16_t>(d.m_e);
     }
 
-    dispatch_max_me_int4(max_me, [&]<int kMaxM>() {
-      if (desc->emulate_w4a8) {
-        int4_grouped_gate_up_swiglu_inline_kernel<kMaxM, true><<<gu_grid, 128, 0, cu_stream>>>(
-            gumeta, x_eff, x_scales, desc->hidden_dim, desc->inter_dim, desc->swiglu_limit,
-            silu_lut, silu_at_limit, mid_ptr);
+    if (completion_counts) {
+      if (max_me == 1) {
+        int4_w4a8_m1_kernel<true><<<gu_grid, 128, 0, cu_stream>>>(
+            gumeta, x_eff, x_scales, desc->hidden_dim, desc->inter_dim, mid_ptr,
+            desc->swiglu_limit, silu_lut, silu_at_limit, completion_counts, desc->scratch_mid_scales_f32);
+        int4_w4a8_m1_kernel<false><<<dn_grid, 128, 0, cu_stream>>>(
+            dnmeta, mid_ptr, desc->scratch_mid_scales_f32, desc->inter_dim, desc->hidden_dim,
+            down_ptr, 0.f, nullptr, 0.0, nullptr, nullptr);
       } else {
-        int4_grouped_gate_up_swiglu_inline_kernel<kMaxM, false><<<gu_grid, 128, 0, cu_stream>>>(
-            gumeta, x_eff, x_scales, desc->hidden_dim, desc->inter_dim, desc->swiglu_limit,
-            silu_lut, silu_at_limit, mid_ptr);
+        int4_w4a8_layer_kernel<true><<<gu_grid, 128, 0, cu_stream>>>(
+            gumeta, x_eff, x_scales, desc->hidden_dim, desc->inter_dim, mid_ptr,
+            desc->swiglu_limit, silu_lut, silu_at_limit, completion_counts, desc->scratch_mid_scales_f32);
+        int4_w4a8_layer_kernel<false><<<dn_grid, 128, 0, cu_stream>>>(
+            dnmeta, mid_ptr, desc->scratch_mid_scales_f32, desc->inter_dim, desc->hidden_dim,
+            down_ptr, 0.f, nullptr, 0.0, nullptr, nullptr);
       }
-    });
+    } else {
+      dispatch_max_me_int4(max_me, [&]<int kMaxM>() {
+        if (desc->emulate_w4a8) {
+          int4_grouped_gate_up_swiglu_inline_kernel<kMaxM, true><<<gu_grid, 128, 0, cu_stream>>>(
+              gumeta, x_eff, x_scales, desc->hidden_dim, desc->inter_dim, desc->swiglu_limit,
+              silu_lut, silu_at_limit, mid_ptr);
+        } else {
+          int4_grouped_gate_up_swiglu_inline_kernel<kMaxM, false><<<gu_grid, 128, 0, cu_stream>>>(
+              gumeta, x_eff, x_scales, desc->hidden_dim, desc->inter_dim, desc->swiglu_limit,
+              silu_lut, silu_at_limit, mid_ptr);
+        }
+      });
 
-    const float* mid_scales = nullptr;
-    if (desc->emulate_w4a8) {
-      quant_rows_per_token_fp8_bf16_inplace_kernel<<<static_cast<uint32_t>(desc->total_rows), 256, 0, cu_stream>>>(
-          mid_ptr, desc->total_rows, desc->inter_dim, desc->scratch_mid_scales_f32);
-      mid_scales = desc->scratch_mid_scales_f32;
+      const float* mid_scales = nullptr;
+      if (desc->emulate_w4a8) {
+        quant_rows_per_token_fp8_bf16_inplace_kernel<<<static_cast<uint32_t>(desc->total_rows), 256, 0, cu_stream>>>(
+            mid_ptr, desc->total_rows, desc->inter_dim, desc->scratch_mid_scales_f32);
+        mid_scales = desc->scratch_mid_scales_f32;
+      }
+
+      dispatch_max_me_int4(max_me, [&]<int kMaxM>() {
+        if (desc->emulate_w4a8) {
+          int4_grouped_down_inline_kernel<kMaxM, true><<<dn_grid, 128, 0, cu_stream>>>(
+              dnmeta, mid_ptr, mid_scales, desc->hidden_dim, desc->inter_dim, down_ptr);
+        } else {
+          int4_grouped_down_inline_kernel<kMaxM, false><<<dn_grid, 128, 0, cu_stream>>>(
+              dnmeta, mid_ptr, mid_scales, desc->hidden_dim, desc->inter_dim, down_ptr);
+        }
+      });
+
     }
-
-    dispatch_max_me_int4(max_me, [&]<int kMaxM>() {
-      if (desc->emulate_w4a8) {
-        int4_grouped_down_inline_kernel<kMaxM, true><<<dn_grid, 128, 0, cu_stream>>>(
-            dnmeta, mid_ptr, mid_scales, desc->hidden_dim, desc->inter_dim, down_ptr);
-      } else {
-        int4_grouped_down_inline_kernel<kMaxM, false><<<dn_grid, 128, 0, cu_stream>>>(
-            dnmeta, mid_ptr, mid_scales, desc->hidden_dim, desc->inter_dim, down_ptr);
-      }
-    });
 
     if (zero_init) {
       if (zero_init_num_tokens > 0) {
         const dim3 sc_grid(static_cast<uint32_t>((desc->hidden_dim + 31) / 32),
                            static_cast<uint32_t>(zero_init_num_tokens), 1);
         int4_scatter_weighted_f64_inline_kernel<true><<<sc_grid, 32, 0, cu_stream>>>(
-            down_ptr, smeta, desc->total_rows, desc->hidden_dim, desc->out_acc_f64);
+            down_ptr, smeta, desc->hidden_dim, desc->out_acc_f64);
       }
     } else if (active_tokens > 0) {
       const dim3 sc_grid(static_cast<uint32_t>((desc->hidden_dim + 31) / 32),
                          static_cast<uint32_t>(active_tokens), 1);
       int4_scatter_weighted_f64_inline_kernel<false><<<sc_grid, 32, 0, cu_stream>>>(
-          down_ptr, smeta, desc->total_rows, desc->hidden_dim, desc->out_acc_f64);
+          down_ptr, smeta, desc->hidden_dim, desc->out_acc_f64);
     }
 
     cudaError_t err = cudaGetLastError();
     return (err == cudaSuccess) ? 0 : -static_cast<int32_t>(err);
+  };
+  if (tok_in_i16 && active_tokens <= 8 && zero_init_num_tokens <= 8) {
+    if (desc->num_experts <= 16 && desc->total_rows <= 32) {
+      return launch_inline.template operator()<16, 32>();
+    }
+    if (desc->num_experts <= 48 && desc->total_rows <= 96) {
+      return launch_inline.template operator()<48, 96>();
+    }
+    if (desc->num_experts <= kMaxInlineInt4Experts && desc->total_rows <= kMaxInlineInt4Rows) {
+      return launch_inline.template operator()<kMaxInlineInt4Experts, kMaxInlineInt4Rows>();
+    }
   }
 
   /* Ring Fallback Path (arbitrary num_experts / total_rows) — forbidden during CUDA Graph capture. */
@@ -1701,6 +1969,17 @@ int32_t loom_cuda_int4_g128_gemm_f32out(
   return int4_g128_gemm_impl<true>(
       stream, a_bf16, b_i32_packed, b_group_scales_bf16,
       m, n, k, emulate_w4a8, alpha, beta, d_f32, dequant_scratch_bf16_opt);
+}
+
+int32_t loom_cuda_int4_g128_decode_layer_f64(
+    void* stream, const LoomInt4DecodeMoeDesc* desc, bool first_group,
+    uint32_t* completion_counts, int32_t split_row) {
+  if (!desc || !desc->emulate_w4a8 || !completion_counts || desc->num_tokens <= 0 ||
+      desc->num_tokens > 8 || desc->total_rows <= 0 || split_row < 0 || split_row >= desc->total_rows ||
+      (split_row && (desc->num_experts > kMaxInlineInt4Experts || desc->total_rows > kMaxInlineInt4Rows))) {
+    return -1;
+  }
+  return int4_g128_decode_moe_f64_impl(stream, desc, first_group, completion_counts, split_row);
 }
 
 int32_t loom_cuda_int4_g128_decode_moe_f64(void* stream, const LoomInt4DecodeMoeDesc* desc) {

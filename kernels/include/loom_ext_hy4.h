@@ -221,7 +221,17 @@ typedef struct LoomExtHy4Ops {
   int32_t (*int4_g128_decode_moe_f64)(void* stream, const LoomInt4DecodeMoeDesc* desc);
   int32_t (*int4_g128_decode_moe_set_f64)(void* stream, const LoomInt4DecodeMoeDesc* desc);
   int32_t (*dfly_confidence_sigmoid_bf16)(void* stream, const void* hidden_bf16, const void* lc_low_bf16_opt, const void* proj_w_bf16, const void* proj_b_bf16_opt, int32_t hidden_dim, int32_t lc_rank, float* out_prob_f32);
+  /* Optional W4A8 layer sequence on one stream. First group quantizes all
+   * num_tokens (1..8), clears completion_counts[96] and sets the output.
+   * Subsequent groups reuse the unchanged x scratch and counts and add.
+   * split_row > 0 retains two separately accumulated FP64 partials in
+   * one inline wave. Use 0 for a single partial. */
+  int32_t (*int4_g128_decode_layer_f64)(void* stream, const LoomInt4DecodeMoeDesc* desc, bool first_group, uint32_t* completion_counts, int32_t split_row);
 } LoomExtHy4Ops;
+
+/* Size through the original Hy4.1 callbacks, before optional layer batching. */
+#define LOOM_EXT_HY4_V2_INT4_SIZE offsetof(LoomExtHy4Ops, int4_g128_decode_layer_f64)
+#define LOOM_HY4_INT4_COMPLETION_COUNT 96u
 
 /* Minimum struct_size for pre-Hy4.1 v2 extension tables (all legacy NVFP4/HiSparse/Muse fields). */
 #define LOOM_EXT_HY4_V2_LEGACY_SIZE offsetof(LoomExtHy4Ops, engram_lookup_norm_bf16)

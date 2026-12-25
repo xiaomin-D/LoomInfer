@@ -236,7 +236,15 @@ class AsyncEngramPrefetcher {
       bool any_miss = false;
       for (size_t i = 0; i < specs_.size(); ++i) {
         LayerSlot& s = slots_[i];
+        // submit_batch waits for this whole epoch. Give the first BF16
+        // layer priority over the later anchor reads, which can overlap
+        // verification. The full batch resets inline_done for every slot.
+        if (i != 0 && slots_[0].is_bf16) {
+          s.inline_done = 1u;
+          continue;
+        }
         s.ensure_capacity(1);
+        s.io_error.store(0u, std::memory_order_relaxed);
         s.inline_done = 0u;
         s.has_prehashed = 1u;
         s.miss_indices.clear();

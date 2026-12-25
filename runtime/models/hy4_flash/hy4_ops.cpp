@@ -30,7 +30,7 @@ LoomStatus Hy4FlashModel::run_dense_linear(void* stream,
       }
       dequant_scratch = scratch_.d_fp8_dequant.ptr;
     }
-    if (hy4_ops_->struct_size < sizeof(LoomExtHy4Ops) || !hy4_ops_->gemm_fp8_block128_bf16 ||
+    if (hy4_ops_->struct_size < LOOM_EXT_HY4_V2_INT4_SIZE || !hy4_ops_->gemm_fp8_block128_bf16 ||
         hy4_ops_->gemm_fp8_block128_bf16(stream, a_bf16, w.fp8.ptr, w.fp8_scales.ptr, bias_opt, m, n, k, alpha, beta, d_bf16, dequant_scratch) != 0) {
       return LOOM_ERR_CUDA;
     }
@@ -806,7 +806,7 @@ LoomStatus Hy4FlashModel::run_post_attn_to_mlp_norm(void* stream,
 
   if (!linear_gate_already_done && aux_stream != nullptr &&
       ev_graph_fork_[0] != nullptr && ev_graph_join_[0] != nullptr &&
-      T >= 1 && T <= 8 && lg.kv_b_proj.is_fp8()) {
+      T >= 1 && T <= 8 && (lg.kv_b_proj.is_fp8() || lg.kv_b_proj.bf16.ptr)) {
     /* Overlap linear_gate (3072->4096 MXFP8/FP8) on aux_stream against kv_b_v_exp on main stream! */
     if (loom_cuda_event_record(ev_graph_fork_[0], stream) != 0 ||
         loom_cuda_stream_wait_event(aux_stream, ev_graph_fork_[0]) != 0) {
@@ -1260,7 +1260,7 @@ LoomStatus Hy4FlashModel::run_engram_gpu_update(const Hy4LayerGpu& lg,
     }
   }
   if (is_bf16) {
-    if (hy4_ops_->struct_size < sizeof(LoomExtHy4Ops) || !hy4_ops_->engram_lookup_norm_bf16 ||
+    if (hy4_ops_->struct_size < LOOM_EXT_HY4_V2_INT4_SIZE || !hy4_ops_->engram_lookup_norm_bf16 ||
         hy4_ops_->engram_lookup_norm_bf16(compute_stream_, data_dev, static_cast<const uint8_t*>(lmask_dev), lg.engram.lookup_norm.ptr, T, cols, hd, s.d_eng_norm.ptr) != 0) {
       return LOOM_ERR_CUDA;
     }

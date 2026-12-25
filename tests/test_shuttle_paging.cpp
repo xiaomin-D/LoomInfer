@@ -581,7 +581,25 @@ void test_cuda_layer_pager_elastic_and_3tier_prewarm() {
     const std::string prof_path = dir + "/shuttle_experts.prof";
     CHECK(cache.save_hotness_profile(prof_path));
 
-    const uint32_t added = cache.grow_by_bytes(cache.slot_bytes() * 16, 40);
+    const uint64_t before_staging = vram_used;
+    CHECK(cache.prefill_staging_growth_bytes(8) == 16 * cache.slot_bytes());
+    CHECK(cache.ensure_prefill_staging(8));
+    CHECK(cache.prefill_staging_growth_bytes(8) == 0);
+    CHECK(cache.prefill_staging_growth_bytes(16) == 16 * cache.slot_bytes());
+    CHECK(vram_used == before_staging + 16 * cache.slot_bytes());
+    cache.release_prefill_staging();
+    CHECK(vram_used == before_staging);
+
+    // Decode growth leaves the full KV margin and only restores whole chunks.
+    ShuttleProfile decode_hw{};
+    decode_hw.unified_memory = true;
+    decode_hw.l1_safety_reserve = 0;
+    decode_hw.l1_budget_bytes = vram_used + (1ULL << 30) + freed;
+    ShuttlePager decode_vm;
+    decode_vm.init(decode_hw);
+    CHECK(decode_vm.reclaim_idle_l1_to_experts(cache, vram_used + 1, 32, true) == 0);
+    CHECK(decode_vm.reclaim_idle_l1_to_experts(cache, vram_used, 16, true) == 0);
+    const uint32_t added = decode_vm.reclaim_idle_l1_to_experts(cache, vram_used, 32, true);
     CHECK(added == 16 && cache.capacity_slots() == 32 && cache.num_chunks() == 2);
     cache.reset();
     CHECK(vram_used == 0);
@@ -1634,6 +1652,14 @@ void test_always_warm_boot_and_prefill_l2_protection() {
   CHECK(vm.unprotected_l2_capacity() == vm.stats().experts_l2_capacity - 32u);
   std::vector<uint8_t> keep_gids(static_cast<size_t>(kL) * kE, 0u);
   for (uint32_t e = 0; e < kE; ++e) keep_gids[e] = 1u; /* Retain Layer 0 only */
+  // A deferred copy holds its source after the layer pin is dropped.
+  CHECK(vm.prepare_layer_experts(1, all16, 16, l2_i, l2_h, l3_i));
+  CHECK(l2_h.size() == 16u);
+  vm.pin_frames_for_dualbus_dma(0, l2_h);
+  vm.unpin_layer_experts();
+  vm.evict_unprotected_l2_frames(&keep_gids);
+  CHECK(vm.is_expert_in_l2(1, 0) && vm.is_expert_in_l2(1, 15));
+  vm.finish_dualbus_dma_batch(0);
   vm.evict_unprotected_l2_frames(&keep_gids);
   for (uint32_t e = 0; e < kE; ++e) CHECK(vm.is_expert_in_l2(0, e));
   CHECK(!vm.is_expert_in_l2(1, 0) && !vm.is_expert_in_l2(23, 15));

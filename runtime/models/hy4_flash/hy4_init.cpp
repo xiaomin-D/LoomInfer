@@ -403,7 +403,7 @@ LoomStatus Hy4FlashModel::load(const LoomEngineConfig& cfg) {
                    : ((!loader_.packed_experts().empty() && loader_.packed_experts()[0].total_bytes > 0)
                           ? loader_.packed_experts()[0].total_bytes
                           : 3974144ULL));
-    if (is_int4_moe_ && hy4_ops_->struct_size < sizeof(LoomExtHy4Ops)) {
+    if (is_int4_moe_ && hy4_ops_->struct_size < LOOM_EXT_HY4_V2_INT4_SIZE) {
       std::fprintf(stderr, "[Loom][Hy4Flash] INT4-g128 MoE requires Hy4.1 extension callbacks in libloom_device_ops\n");
       return LOOM_ERR_UNSUPPORTED_MODEL;
     }
@@ -425,6 +425,7 @@ LoomStatus Hy4FlashModel::load(const LoomEngineConfig& cfg) {
                             shuttle_.hw().l1_safety_reserve, ls.expert_quant_format)) {
       std::fprintf(stderr, "[Loom][Hy4Flash] WARNING: GpuExpertCache init failed; falling back to CPU-only MoE\n");
     } else {
+      initial_expert_slots_ = expert_cache_.capacity_slots();
       /* Wire Lazy-Exclusive Clean Shadow L2 callbacks between GpuExpertCache and Loom Shuttle! */
       shuttle_.set_l1_score_provider([this](uint32_t lid, uint32_t eid) -> float {
         return expert_cache_.expert_score(lid, eid);

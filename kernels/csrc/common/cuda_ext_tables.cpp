@@ -495,6 +495,7 @@ const LoomExtHy4Ops kCudaHy4Ops = {
     .int4_g128_decode_moe_f64 = loom_cuda_int4_g128_decode_moe_f64,
     .int4_g128_decode_moe_set_f64 = loom_cuda_int4_g128_decode_moe_set_f64,
     .dfly_confidence_sigmoid_bf16 = loom_cuda_dfly_confidence_sigmoid_bf16,
+    .int4_g128_decode_layer_f64 = loom_cuda_int4_g128_decode_layer_f64,
 };
 
 const LoomExtDsv41Ops kCudaDsv41Ops = {

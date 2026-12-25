@@ -92,6 +92,42 @@ bool test_engram_lookup_norm_bf16(const LoomExtHy4Ops* hy4) {
   return bad == 0;
 }
 
+// Compare every row to its own M=1 result. Odd N covers the final
+// unpaired row and K=8192/16384 exercise both long output projections.
+bool test_fp8_decode_invariance(const LoomExtHy4Ops* hy4, int32_t k) {
+  constexpr int n = 129;
+  uint32_t seed = 6181u;
+  std::vector<uint16_t> a(8 * k), scales(2 * ((k + 127) / 128));
+  std::vector<uint8_t> b(n * k);
+  for (auto& v : a) v = f32_to_bf16_rn(static_cast<int>(lcg(seed) >> 16) / 32768.0f - 1.0f);
+  for (auto& v : scales) v = f32_to_bf16_rn(0.001f + (lcg(seed) >> 16) * 1e-7f);
+  for (auto& v : b) {
+    v = static_cast<uint8_t>(lcg(seed) >> 24);
+    if ((v & 127) == 127) --v;
+  }
+  uint16_t *da = nullptr, *ds = nullptr, *dy = nullptr;
+  uint8_t* db = nullptr;
+  bool ok = cudaMalloc(&da, a.size() * 2) == cudaSuccess &&
+            cudaMalloc(&ds, scales.size() * 2) == cudaSuccess &&
+            cudaMalloc(&db, b.size()) == cudaSuccess && cudaMalloc(&dy, 8 * n * 2) == cudaSuccess &&
+            cudaMemcpy(da, a.data(), a.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess &&
+            cudaMemcpy(ds, scales.data(), scales.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess &&
+            cudaMemcpy(db, b.data(), b.size(), cudaMemcpyHostToDevice) == cudaSuccess;
+  std::vector<uint16_t> ref(8 * n), actual(8 * n);
+  auto run = [&](int start, int m, uint16_t* host) {
+    return hy4->gemm_fp8_block128_bf16(nullptr, da + start * k, db, ds, nullptr,
+                                        m, n, k, 1.0f, 0.0f, dy, nullptr) == 0 &&
+           cudaMemcpy(host, dy, m * n * 2, cudaMemcpyDeviceToHost) == cudaSuccess;
+  };
+  for (int t = 0; t < 8 && ok; ++t) ok = run(t, 1, ref.data() + t * n);
+  for (int m = 2; m <= 8 && ok; ++m) {
+    ok = run(0, m, actual.data()) && std::memcmp(actual.data(), ref.data(), m * n * 2) == 0;
+  }
+  cudaFree(da); cudaFree(db); cudaFree(ds); cudaFree(dy);
+  std::printf("[test_cuda_int4_fp8block] M=1..8 K=%d exact=%d\n", k, static_cast<int>(ok));
+  return ok;
+}
+
 bool test_fp8_block128(const LoomExtHy4Ops* hy4) {
   const int32_t M_max = 16, N = 256, K = 384;
   const int32_t sN = (N + 127) / 128, sK = (K + 127) / 128;
@@ -213,7 +249,7 @@ bool test_int4_gemm_and_moe_parity(const LoomExtHy4Ops* hy4) {
   if (rc != 0 || max_lc_err > 1e-4) return false;
 
   /* Part B: Full GPU vs CPU INT4-g128 Decode MoE Cross-Tier Parity + M=1 vs M=8 Bit-Invariance! */
-  const int32_t D = 512, I = 512, M = 8, E = 2;
+  const int32_t D = 1536, I = 1536, M = 8, E = 2;
   std::vector<uint16_t> h_x(static_cast<size_t>(M) * D);
   for (auto& v : h_x) v = f32_to_bf16_rn((static_cast<float>(lcg(seed) & 0xFFFFu) / 32767.5f - 1.0f) * 1.5f);
 
@@ -308,6 +344,145 @@ bool test_int4_gemm_and_moe_parity(const LoomExtHy4Ops* hy4) {
   for (int d = 0; d < D; ++d) {
     if (!std::isfinite(gpu_m1[d]) || !std::isfinite(gpu_m8[d]) || gpu_m1[d] != gpu_m8[d]) ++m1_vs_m8_f64_diff;
   }
+
+  // After warming the SiLU LUT, capture both larger tiers with inactive
+  // descriptors and reversed expert order. Replay must use the captured
+  // metadata even after the host vector goes out of scope.
+  std::vector<double> wide_out(M * D);
+  cudaStream_t capture_stream = nullptr;
+  if (cudaStreamCreateWithFlags(&capture_stream, cudaStreamNonBlocking) != cudaSuccess) return false;
+  bool graph_ok = true;
+  for (int count : {48, 96}) {
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    {
+      std::vector<LoomInt4DecodeExpertDesc> padded(count);
+      padded.front() = ex8[1];
+      padded.back() = ex8[0];
+      auto wide = desc8;
+      wide.h_experts = padded.data();
+      wide.num_experts = count;
+      if (cudaStreamBeginCapture(capture_stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        graph_ok = false;
+        break;
+      }
+      graph_ok = hy4->int4_g128_decode_moe_set_f64(capture_stream, &wide) == 0 &&
+                 hy4->int4_g128_decode_moe_f64(capture_stream, &wide) == 0;
+      if (cudaStreamEndCapture(capture_stream, &graph) != cudaSuccess) graph_ok = false;
+    }
+    graph_ok = graph_ok && cudaGraphInstantiate(&exec, graph, 0) == cudaSuccess &&
+               cudaGraphLaunch(exec, capture_stream) == cudaSuccess &&
+               cudaStreamSynchronize(capture_stream) == cudaSuccess &&
+               cudaMemcpy(wide_out.data(), d_acc_m8, wide_out.size() * 8, cudaMemcpyDeviceToHost) == cudaSuccess;
+    if (exec) cudaGraphExecDestroy(exec);
+    if (graph) cudaGraphDestroy(graph);
+    for (size_t i = 0; graph_ok && i < wide_out.size(); ++i) {
+      graph_ok = wide_out[i] == 2.0 * gpu_m8[i];
+    }
+    if (!graph_ok) break;
+  }
+  cudaStreamDestroy(capture_stream);
+  if (!graph_ok) return false;
+  // Set mode also clears empty tokens beyond the last active row.
+  auto sparse = desc1;
+  sparse.num_tokens = M;
+  sparse.out_acc_f64 = d_acc_m8;
+  if (hy4->int4_g128_decode_moe_set_f64(nullptr, &sparse) != 0 ||
+      cudaMemcpy(wide_out.data(), d_acc_m8, wide_out.size() * 8, cudaMemcpyDeviceToHost) != cudaSuccess) {
+    return false;
+  }
+  for (size_t i = 0; i < wide_out.size(); ++i) {
+    if (wide_out[i] != (i < D ? gpu_m1[i] : 0.0)) return false;
+  }
+
+  // Exercise every expert occupancy and both wave partials. Token IDs
+  // descend so the producer cannot use row_start as an input token.
+  if (hy4->struct_size < sizeof(LoomExtHy4Ops) || !hy4->int4_g128_decode_layer_f64) return false;
+  uint32_t* counts = nullptr;
+  if (cudaMalloc(&counts, LOOM_HY4_INT4_COMPLETION_COUNT * sizeof(uint32_t)) != cudaSuccess) return false;
+  for (int m = 1; m <= M; ++m) {
+    auto batch = desc8;
+    LoomInt4DecodeExpertDesc ex[] = {ex8[0], ex8[1]};
+    ex[0].m_e = ex[1].m_e = m;
+    ex[1].row_start = m;
+    int32_t tokens[2 * M];
+    float weights[2 * M];
+    for (int i = 0; i < 2 * m; ++i) {
+      tokens[i] = M - 1 - i % m;
+      weights[i] = i < m ? rw8[0] : rw8[M];
+    }
+    batch.h_experts = ex;
+    batch.h_row_to_tok = tokens;
+    batch.h_row_weights = weights;
+    batch.total_rows = 2 * m;
+    if (hy4->int4_g128_decode_layer_f64(nullptr, &batch, true, counts, m) != 0 ||
+        cudaMemcpy(wide_out.data(), d_acc_m8, wide_out.size() * 8, cudaMemcpyDeviceToHost) != cudaSuccess) {
+      return false;
+    }
+    for (size_t i = 0; i < wide_out.size(); ++i) {
+      if (wide_out[i] != (i < static_cast<size_t>(M - m) * D ? 0.0 : gpu_m8[i])) return false;
+    }
+  }
+  // Cancellation makes a regrouped eight-expert sum observably different.
+  // Reference two four-expert calls, then combine both into one wave.
+  {
+    LoomInt4DecodeExpertDesc repeated[8];
+    int32_t tokens[8]{};
+    float weights[] = {1.f, 0.f, 0.f, 0.f, -1.f, 0x1p-70f, 0.f, 0.f};
+    for (int i = 0; i < 8; ++i) {
+      repeated[i] = ex1[0];
+      repeated[i].row_start = i;
+    }
+    auto wave = sparse;
+    wave.h_experts = repeated;
+    wave.h_row_to_tok = tokens;
+    wave.h_row_weights = weights;
+    wave.num_experts = wave.total_rows = 4;
+    std::vector<double> ref(D), actual(D);
+    if (hy4->int4_g128_decode_moe_set_f64(nullptr, &wave) != 0) return false;
+    wave.h_row_weights = weights + 4;
+    if (hy4->int4_g128_decode_moe_f64(nullptr, &wave) != 0 ||
+        cudaMemcpy(ref.data(), d_acc_m8, D * sizeof(double), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+    wave.h_row_weights = weights;
+    wave.num_experts = wave.total_rows = 8;
+    if (hy4->int4_g128_decode_layer_f64(nullptr, &wave, true, counts, 4) != 0 ||
+        cudaMemcpy(actual.data(), d_acc_m8, D * sizeof(double), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        actual != ref) return false;
+  }
+  // A sparse first group must prepare even the tokens first seen by a
+  // later group. Two groups capture 1 input quantizer + 2 * 3 kernels.
+  if (cudaMemset(d_sx, 0xff, h_x.size() * 2) != cudaSuccess ||
+      cudaStreamCreateWithFlags(&capture_stream, cudaStreamNonBlocking) != cudaSuccess) return false;
+  for (int count : {16, 48, 96}) {
+    std::vector<LoomInt4DecodeExpertDesc> padded(count);
+    padded.front() = ex8[1];
+    padded.back() = ex8[0];
+    auto wide = desc8;
+    wide.h_experts = padded.data();
+    wide.num_experts = count;
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    if (cudaStreamBeginCapture(capture_stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return false;
+    graph_ok = hy4->int4_g128_decode_layer_f64(capture_stream, &sparse, true, counts, 0) == 0 &&
+               hy4->int4_g128_decode_layer_f64(capture_stream, &wide, false, counts, 0) == 0;
+    if (cudaStreamEndCapture(capture_stream, &graph) != cudaSuccess) return false;
+    size_t nodes = 0;
+    graph_ok = graph_ok && cudaGraphGetNodes(graph, nullptr, &nodes) == cudaSuccess && nodes == 7 &&
+               cudaGraphInstantiate(&exec, graph, 0) == cudaSuccess &&
+               cudaGraphLaunch(exec, capture_stream) == cudaSuccess &&
+               cudaGraphLaunch(exec, capture_stream) == cudaSuccess &&
+               cudaStreamSynchronize(capture_stream) == cudaSuccess &&
+               cudaMemcpy(wide_out.data(), d_acc_m8, wide_out.size() * 8, cudaMemcpyDeviceToHost) == cudaSuccess;
+    if (exec) cudaGraphExecDestroy(exec);
+    if (graph) cudaGraphDestroy(graph);
+    for (size_t i = 0; graph_ok && i < wide_out.size(); ++i) {
+      graph_ok = wide_out[i] == gpu_m8[i] + (i < D ? gpu_m1[i] : 0.0);
+    }
+    if (!graph_ok) break;
+  }
+  cudaStreamDestroy(capture_stream);
+  cudaFree(counts);
+  if (!graph_ok) return false;
 
   /* Run exact same M=8 workload on CPU (AVX-512-BF16 / scalar) + FP64 reduce -> cross-tier 0-ULP parity! */
   LoomCpuPoolHandle pool = loom_cpu_pool_create(nullptr, 4, 500);
@@ -417,6 +592,7 @@ int main() {
   bool ok = true;
   ok &= test_engram_lookup_norm_bf16(hy4);
   ok &= test_fp8_block128(hy4);
+  for (int k : {1024, 3072, 8192, 16384}) ok &= test_fp8_decode_invariance(hy4, k);
   ok &= test_int4_gemm_and_moe_parity(hy4);
   loom_cuda_release_scratch();
   if (!ok) return 1;

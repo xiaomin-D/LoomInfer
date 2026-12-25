@@ -129,6 +129,11 @@ class GpuExpertCache {
   uint64_t shrink_by_bytes(uint64_t need_bytes, void* stream);
   uint32_t grow_by_bytes(uint64_t avail_bytes, uint32_t max_total_slots = 0);
 
+  // alloc_dual_scratch releases both old halves before allocating new ones.
+  uint64_t prefill_staging_growth_bytes(uint32_t experts_per_half) const {
+    if (experts_per_half <= staging_half_cap_) return 0;
+    return 2ULL * (experts_per_half - staging_half_cap_) * slot_bytes_;
+  }
   bool ensure_prefill_staging(uint32_t experts_per_half = 32);
   void release_prefill_staging();
 

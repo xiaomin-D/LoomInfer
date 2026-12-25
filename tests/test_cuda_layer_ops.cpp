@@ -2760,6 +2760,35 @@ void test_m9_lowbit_kv_and_fp8_tc_mla() {
               0);
     EXPECT_EQ(loom_dev_get_ext_hy4()->indexer_pool_groups_mxfp4(stream, d_rtk.ptr, static_cast<const float*>(d_kvw.ptr), static_cast<const float*>(d_kgw.ptr), static_cast<const float*>(d_ape.ptr), d_kn.ptr, static_cast<const int32_t*>(d_gpos.ptr), N_G, R, kEps, kTheta, d_gk_fp4.ptr, d_gk_ue.ptr),
               0);
+    // Compare decode tiles to the generic large-grid kernel before
+    // scoring. Check every FP4 nibble and UE8M0 scale, including RoPE.
+    for (int ratio : {4, 8}) {
+      constexpr int groups = 9;
+      auto tile_ape = rand_f32(ratio * 128, 9140, -0.1f, 0.1f);
+      DevBuf d_tile_ape(tile_ape.size() * sizeof(float)), data(groups * LOOM_IDX_MXFP4_DATA_BYTES),
+          scales(groups * LOOM_IDX_MXFP4_SCALE_BYTES);
+      EXPECT_EQ(loom_cuda_memcpy_h2d(stream, d_tile_ape.ptr, tile_ape.data(),
+                                     tile_ape.size() * sizeof(float)),
+                0);
+      auto pool = [&](int count, DevBuf& fp4, DevBuf& ue) {
+        return loom_dev_get_ext_hy4()->indexer_pool_groups_mxfp4(
+            stream, d_rtk.ptr, static_cast<const float*>(d_kvw.ptr), static_cast<const float*>(d_kgw.ptr),
+            static_cast<const float*>(d_tile_ape.ptr), d_kn.ptr, static_cast<const int32_t*>(d_gpos.ptr),
+            count, ratio, kEps, kTheta, fp4.ptr, ue.ptr);
+      };
+      EXPECT_EQ(pool(groups, data, scales), 0);
+      for (int count : {1, 2, 8}) {
+        DevBuf small(count * LOOM_IDX_MXFP4_DATA_BYTES), small_ue(count * LOOM_IDX_MXFP4_SCALE_BYTES);
+        EXPECT_EQ(pool(count, small, small_ue), 0);
+        EXPECT_EQ(loom_cuda_stream_sync(stream), 0);
+        std::vector<uint8_t> ref(small.bytes), got(small.bytes), ref_ue(small_ue.bytes), got_ue(small_ue.bytes);
+        data.download(ref);
+        scales.download(ref_ue);
+        small.download(got);
+        small_ue.download(got_ue);
+        EXPECT_TRUE(got == ref && got_ue == ref_ue);
+      }
+    }
     EXPECT_EQ(loom_dev_get_ext_hy4()->indexer_score_topk(stream, d_iq.ptr, static_cast<const float*>(d_ihw.ptr), d_gk_bf16.ptr, static_cast<const int32_t*>(d_qpos.ptr), T_Q, H_IDX, N_G, R, BUDGET, static_cast<float*>(d_sc_bf16.ptr), static_cast<int32_t*>(d_tk_bf16.ptr)),
               0);
     EXPECT_EQ(loom_dev_get_ext_hy4()->indexer_score_topk_mxfp4(stream, d_iq.ptr, static_cast<const float*>(d_ihw.ptr), d_gk_fp4.ptr, d_gk_ue.ptr, static_cast<const int32_t*>(d_qpos.ptr), T_Q, H_IDX, N_G, R, BUDGET, static_cast<float*>(d_sc_mx.ptr), static_cast<int32_t*>(d_tk_mx.ptr)),

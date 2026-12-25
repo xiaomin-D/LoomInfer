@@ -308,7 +308,7 @@ void check_engram(const Fixture& f, const SafetensorsLoader& loader) {
     if (mode != 1) view.fd = pal::kInvalidFileHandle;
     if (mode != 2) view.direct_fd = pal::kInvalidFileHandle;
     AsyncEngramPrefetcher pf;
-    CHECK(pf.init(&hasher, {{1, &view, cfg}}, mode == 1 ? 1 : 4));
+    CHECK(pf.init(&hasher, {{1, &view, cfg}, {11, &view, cfg}}, mode == 1 ? 1 : 4));
     CHECK((pf.row_cache_entries() != 0) == (mode != 0));
     pf.warm_first_layer_scales_async();
     pf.pretouch_anchor_token(7, 0, nullptr, 0);
@@ -318,6 +318,9 @@ void check_engram(const Fixture& f, const SafetensorsLoader& loader) {
       pf.submit(tokens, 8, 0, nullptr, 0);
       bool immediate = false;
       CHECK(pf.wait_layer(1, data, nullptr, &immediate));
+      CHECK(!data.io_error);
+      verify(data);
+      CHECK(pf.wait_layer(11, data));
       CHECK(!data.io_error);
       verify(data);
       pf.wait_all();

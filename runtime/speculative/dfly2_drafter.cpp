@@ -529,7 +529,7 @@ LoomStatus DFly2Drafter::run_draft_pipeline(void* stream,
         loom_cuda_graph_destroy(slot.exec);
         slot.exec = nullptr;
       }
-      if (cfg_.enable_logit_correction && hy4_ops_->struct_size >= sizeof(LoomExtHy4Ops) &&
+      if (cfg_.enable_logit_correction && hy4_ops_->struct_size >= LOOM_EXT_HY4_V2_INT4_SIZE &&
           hy4_ops_->int4_g128_gemm_bf16) {
         (void)hy4_ops_->int4_g128_gemm_bf16(stream, nullptr, nullptr, nullptr, 0, 128, 128,
                                             /*emulate_w4a8=*/true, 1.0f, 0.0f, nullptr, nullptr);
@@ -1157,7 +1157,7 @@ LoomStatus DFly2Drafter::upload_int4_weight(const SafetensorsLoader& loader,
 }
 
 LoomStatus DFly2Drafter::load_logit_correction(const SafetensorsLoader& loader) {
-  if (hy4_ops_->struct_size < sizeof(LoomExtHy4Ops) ||
+  if (hy4_ops_->struct_size < LOOM_EXT_HY4_V2_INT4_SIZE ||
       !hy4_ops_->int4_g128_gemm_bf16 || !hy4_ops_->int4_g128_gemm_f32out) {
     return LOOM_ERR_UNSUPPORTED_MODEL;
   }
@@ -1231,7 +1231,7 @@ LoomStatus DFly2Drafter::load_heads(const SafetensorsLoader& loader, StagingGuar
   const auto* w = loader.find_tensor("model.dfly_layers.confidence_head.proj.weight");
   if (!cfg_.enable_confidence_head) return LOOM_OK;
   if (!w) return LOOM_ERR_IO;
-  if (hy4_ops_->struct_size < sizeof(LoomExtHy4Ops) || !hy4_ops_->dfly_confidence_sigmoid_bf16) {
+  if (hy4_ops_->struct_size < LOOM_EXT_HY4_V2_INT4_SIZE || !hy4_ops_->dfly_confidence_sigmoid_bf16) {
     return LOOM_ERR_UNSUPPORTED_MODEL;
   }
   if (w->dtype != SafetensorDType::kBF16 || w->shape.size() != 2 || w->shape[0] != 1) return LOOM_ERR_IO;
@@ -1261,7 +1261,7 @@ LoomStatus DFly2Drafter::upload_linear_weight(const SafetensorsLoader& loader,
     return LOOM_ERR_IO;
   }
   if (meta->dtype == SafetensorDType::kF8_E4M3) {
-    if (hy4_ops_->struct_size < sizeof(LoomExtHy4Ops) ||
+    if (hy4_ops_->struct_size < LOOM_EXT_HY4_V2_INT4_SIZE ||
         !hy4_ops_->gemm_fp8_block128_bf16 || !hy4_ops_->gemm_fp8_block128_f32out) {
       return LOOM_ERR_UNSUPPORTED_MODEL;
     }

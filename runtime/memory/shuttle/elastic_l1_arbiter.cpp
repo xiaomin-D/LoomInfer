@@ -58,7 +58,7 @@ bool ShuttlePager::ensure_l1_capacity(uint64_t need_bytes,
   if (need_bytes == 0 || requester == ObjectClass::kMoEExpert) return true;
   if (expert_cache.capacity_slots() == 0) return true;
 
-  uint64_t deficit = 0;
+  uint64_t budget_deficit = 0, physical_deficit = 0;
   const bool large_kv_growth = (need_bytes >= (32ULL << 20));
   const uint64_t budget_margin =
       large_kv_growth ? std::max<uint64_t>(hw_.l1_safety_reserve, 1024ULL * 1024 * 1024)
@@ -66,7 +66,7 @@ bool ShuttlePager::ensure_l1_capacity(uint64_t need_bytes,
   if (vram_used_bytes && hw_.l1_budget_bytes > 0) {
     const uint64_t projected = *vram_used_bytes + need_bytes + budget_margin;
     if (projected > hw_.l1_budget_bytes) {
-      deficit = std::max(deficit, projected - hw_.l1_budget_bytes);
+      budget_deficit = projected - hw_.l1_budget_bytes;
     }
   }
 
@@ -78,10 +78,11 @@ bool ShuttlePager::ensure_l1_capacity(uint64_t need_bytes,
             : (512ULL * 1024 * 1024);
     const uint64_t min_phys_free = need_bytes + phys_margin;
     if (free_vram < min_phys_free) {
-      deficit = std::max(deficit, min_phys_free - free_vram);
+      physical_deficit = min_phys_free - free_vram;
     }
   }
 
+  const uint64_t deficit = std::max(budget_deficit, physical_deficit);
   if (deficit == 0) return true;
 
   loom_cuda_stream_sync(compute_stream);
@@ -90,23 +91,30 @@ bool ShuttlePager::ensure_l1_capacity(uint64_t need_bytes,
     ++stats_.l1_elastic_reclaims;
     stats_.l1_elastic_reclaimed_bytes += freed;
     std::fprintf(stderr,
-                 "[Loom][Shuttle] Elastic L1 Reclaim: freed %.1f MiB from MoE -> %u slots remain (for cls=%u)\n",
+                 "[Loom][Shuttle] Elastic L1 Reclaim: freed %.1f MiB from MoE -> %u slots remain (for cls=%u) "
+                 "need=%.1f MiB budget_deficit=%.1f MiB physical_deficit=%.1f MiB\n",
                  static_cast<double>(freed) / (1024.0 * 1024.0),
-                 expert_cache.capacity_slots(), static_cast<unsigned>(requester));
+                 expert_cache.capacity_slots(), static_cast<unsigned>(requester),
+                 static_cast<double>(need_bytes) / (1024.0 * 1024.0),
+                 static_cast<double>(budget_deficit) / (1024.0 * 1024.0),
+                 static_cast<double>(physical_deficit) / (1024.0 * 1024.0));
   }
   return true;
 }
 
 uint32_t ShuttlePager::reclaim_idle_l1_to_experts(blocks::GpuExpertCache& expert_cache,
                                                   uint64_t vram_used_bytes,
-                                                  uint32_t max_total_experts) {
+                                                  uint32_t max_total_experts,
+                                                  bool active_decode) {
   if (expert_cache.slot_bytes() == 0 || max_total_experts == 0) return 0;
   const uint64_t chunk_b = static_cast<uint64_t>(expert_cache.slots_per_chunk()) * expert_cache.slot_bytes();
 
-  uint64_t surplus = 0;
-  if (hw_.l1_budget_bytes > vram_used_bytes + hw_.l1_safety_reserve) {
-    surplus = hw_.l1_budget_bytes - vram_used_bytes - hw_.l1_safety_reserve;
-  }
+  // Match the large KV growth reserve during active decode. The physical
+  // floor below also leaves 320 MiB of hysteresis above the shrink threshold.
+  const uint64_t reserve = active_decode ? std::max<uint64_t>(hw_.l1_safety_reserve, 1ULL << 30)
+                                         : hw_.l1_safety_reserve;
+  if (vram_used_bytes >= hw_.l1_budget_bytes || hw_.l1_budget_bytes - vram_used_bytes <= reserve) return 0;
+  uint64_t surplus = hw_.l1_budget_bytes - vram_used_bytes - reserve;
   uint64_t free_vram = 0, total_vram = 0;
   if (loom_cuda_mem_get_info(&free_vram, &total_vram) == 0) {
     const uint64_t phys_floor =
@@ -115,6 +123,8 @@ uint32_t ShuttlePager::reclaim_idle_l1_to_experts(blocks::GpuExpertCache& expert
             : hw_.l1_safety_reserve;
     const uint64_t phys_surplus = (free_vram > phys_floor) ? (free_vram - phys_floor) : 0ULL;
     surplus = std::min(surplus, phys_surplus);
+  } else if (active_decode) {
+    return 0;
   }
   if (surplus < chunk_b) return 0;
 

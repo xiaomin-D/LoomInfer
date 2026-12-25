@@ -310,8 +310,12 @@ int main() {
   bool ok = true;
   ok &= run_case(pool, 1, 256, 256, true, false);
   ok &= run_case(pool, 1, 256, 256, false, false);
-  ok &= run_case(pool, 3, 256, 384, true, true);
+  for (int32_t m = 2; m <= 7; ++m) {
+    ok &= run_case(pool, m, 256, 384, true, true);
+  }
+  ok &= run_case(pool, 1, 1536, 1536, true, true);
   ok &= run_case(pool, 8, 512, 512, true, true);
+  ok &= run_case(pool, 8, 1536, 1536, true, true);
   ok &= run_case(pool, 12, 256, 256, true, false);
 
   /* Validate error handling on invalid K (not divisible by 128) */

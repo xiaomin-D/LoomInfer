@@ -35,10 +35,7 @@ LoomStatus Hy4FlashModel::forward_seq_prefill_layer_major(SeqState& seq,
           : ((l1_b > 0 && l1_b <= 18ULL * 1024 * 1024 * 1024) ? 16u : 32u);
   const size_t xlat_all_bytes = static_cast<size_t>(T_all) * static_cast<size_t>(L_DIM) * sizeof(uint16_t);
   const size_t rlat_f64_bytes = static_cast<size_t>(T_all) * static_cast<size_t>(L_DIM) * sizeof(double);
-  const uint64_t stage_need =
-      (expert_cache_.staging_half_capacity() < stage_cap)
-          ? (2ULL * static_cast<uint64_t>(stage_cap) * std::max<uint64_t>(expert_cache_.slot_bytes(), 3974144ULL))
-          : 0ULL;
+  const uint64_t stage_need = expert_cache_.prefill_staging_growth_bytes(stage_cap);
   /* Reuse d_lm_xlat in-place as Sub-pass C's BF16 routed output (disjoint lifetimes!) -> net +3 KiB/tok for 0-ULP FP64! */
   const uint64_t lm_vram_need = static_cast<uint64_t>(xlat_all_bytes + rlat_f64_bytes) + stage_need;
   if (lm_vram_need > 0) {

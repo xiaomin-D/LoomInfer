@@ -426,6 +426,14 @@ struct StepProfile {
   double d2h_wait_ms = 0.0;
   double part_ms = 0.0;
   double gpu_moe_enq_ms = 0.0;
+  double int4_launch_ms = 0.0;
+  double dualbus_prestage_ms = 0.0;
+  double query_ms = 0.0;
+  double lookahead_ms = 0.0;
+  double cpu_wave1_wait_ms = 0.0;
+  double l3_wait_ms = 0.0;
+  uint32_t cpu_l2 = 0, gpu_l2 = 0, l3 = 0, int4_groups = 0;
+  uint32_t graph_builds = 0, graph_launches = 0, aux_layers = 0;
   double cpu_prep_ms = 0.0;
   double cpu_moe_ms = 0.0;
   double cpu_red_h2d_ms = 0.0;
@@ -756,9 +764,11 @@ class Hy4FlashModel final : public ILoomModel {
       ge.mapped_flag_ptr = mflag;
       ge.graph_flags = gflags;
       ++target_graph_captures_;
+      if (profile_enabled_) ++step_prof_.graph_builds;
     }
     if (loom_cuda_graph_launch(ge.graph.exec, compute_stream_) != 0) return LOOM_ERR_CUDA;
     ++target_graph_replays_;
+    if (profile_enabled_) ++step_prof_.graph_launches;
     return LOOM_OK;
   }
   LoomStatus run_mla_q_path(void* stream, const Hy4LayerGpu& lg, int32_t T);
@@ -886,7 +896,9 @@ class Hy4FlashModel final : public ILoomModel {
                                      const float* h_row_weights,
                                      int32_t total_rows,
                                      bool use_f64_acc = false,
-                                     int32_t zero_init_num_tokens = 0);
+                                     int32_t zero_init_num_tokens = 0,
+                                     int32_t layer_tokens = 0,
+                                     int32_t split_row = 0);
   LoomStatus run_latent_moe_layer(uint32_t layer_idx,
                                   const Hy4LayerGpu& lg,
                                   int32_t T,
@@ -959,6 +971,9 @@ class Hy4FlashModel final : public ILoomModel {
   /* Runtime configuration & state */
   bool cpu_emulate_w4a4_ = true;
   bool is_int4_moe_ = false;
+  uint32_t initial_expert_slots_ = 0;
+  bool decode_regrow_pending_ = true;
+  bool dualbus_pins_pending_ = false;
   bool use_f32_lm_head_ = false;
   bool use_fp8_backbone_ = true;
   bool use_kv_b_fp8_ = true;
@@ -1007,7 +1022,7 @@ class Hy4FlashModel final : public ILoomModel {
   std::string layer_major_prefill_;
 
   static constexpr int kHy4DualBusWave = 4;
-  static constexpr int kHy4DualBusSlots = 2 * kHy4DualBusWave; /* Double-buffered 2x4 wave ring (~30 MiB) */
+  static constexpr int kHy4Int4Wave = 2 * kHy4DualBusWave;
   void* compute_stream_ = nullptr;
   void* copy_stream_ = nullptr;
   void* aux_stream_ = nullptr;

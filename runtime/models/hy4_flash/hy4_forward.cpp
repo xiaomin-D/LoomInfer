@@ -181,6 +181,7 @@ LoomStatus Hy4FlashModel::prefill_chunk_ex(const LoomPrefillBatchDesc& batch,
     }
   }
   drain_pending_promote();
+  decode_regrow_pending_ = true;
 
   for (uint32_t s = 0; s < batch.num_seqs; ++s) {
     const uint64_t seq_id = batch.seq_ids[s];
@@ -428,6 +429,10 @@ LoomStatus Hy4FlashModel::decode_verify(const LoomDecodeBatchDesc& batch,
     float p0_display = 0.0f;
     double draft_ms = 0.0;
     speculative::SpecVerifyPlan plan{};
+    const bool calibrate_head = is_int4_moe_ && fast_gpu_greedy &&
+        dfly_drafter_.uses_logit_correction() && dfly_drafter_.has_confidence_head();
+    std::vector<int32_t> draft_toks;
+    std::vector<float> draft_probs;
 
     if (use_tree_drafter) {
       blocks::DFly2TreeCandidates tree_cands{};
@@ -445,8 +450,8 @@ LoomStatus Hy4FlashModel::decode_verify(const LoomDecodeBatchDesc& batch,
       plan = speculative::build_tree_verify_plan(last_tok, base_kv_len, K_draft, draft_ms,
                                                  any_dsa_sparse, tree_cands, verify_cost_model_);
     } else {
-      std::vector<int32_t> draft_toks(static_cast<size_t>(K_draft), 0);
-      std::vector<float> draft_probs(static_cast<size_t>(K_draft), 1.0f);
+      draft_toks.resize(static_cast<size_t>(K_draft));
+      draft_probs.assign(static_cast<size_t>(K_draft), 1.0f);
       const uint64_t t_d0 = pal::monotonic_ns();
       LoomStatus st = dfly_drafter_.draft_tokens(
           compute_stream_, base_kv_len, last_tok,
@@ -461,7 +466,7 @@ LoomStatus Hy4FlashModel::decode_verify(const LoomDecodeBatchDesc& batch,
       p0_display = (K_draft > 0) ? draft_probs[0] : 0.0f;
       plan = speculative::build_linear_verify_plan(
           last_tok, K_draft, draft_ms, adaptive_k_enabled_ && conf_adaptive_k_enabled_,
-          draft_toks.data(), draft_probs.data(), verify_cost_model_);
+          draft_toks.data(), draft_probs.data(), verify_cost_model_, calibrate_head);
     }
 
     const int32_t T_verify = plan.T_verify;
@@ -635,7 +640,14 @@ LoomStatus Hy4FlashModel::decode_verify(const LoomDecodeBatchDesc& batch,
 
     /* 7. Speculative telemetry + 2-param Normalized-LMS online verify cost model (C(T) = base + T*slope). */
     if (adaptive_k_enabled_ && conf_adaptive_k_enabled_) {
-      verify_cost_model_.update(T_verify, verify_ms, K, accepted, pred_matched);
+      if (calibrate_head) {
+        // A full accept also gives a label for the first trimmed draft
+        // from the bonus prediction, even when the planner picked K=0.
+        verify_cost_model_.observe_confidence_head(
+            draft_probs.data(), draft_toks.data(), target_preds.data(),
+            std::min(K_draft, static_cast<int32_t>(accepted)));
+      }
+      verify_cost_model_.update(T_verify, verify_ms, calibrate_head ? 0 : K, accepted, pred_matched);
     } else if (adaptive_k_enabled_ && K_max >= 3) {
       update_legacy_adaptive_k(seq, K, K_max, accepted);
     }
@@ -654,17 +666,22 @@ LoomStatus Hy4FlashModel::decode_verify(const LoomDecodeBatchDesc& batch,
     if (profile_enabled_) {
       std::fprintf(stderr,
                    "[Loom][DFly2] pos=%d -> accepted=%u/%d (%s=%d/%d p0=%.2f draft=%.2f ms, verify=%.2f ms, "
-                   "avg_acc=%.2f, step_hit=%.1f%%, cum_hit=%.1f%%)\n",
+                   "avg_acc=%.2f, step_hit=%.1f%%, cum_hit=%.1f%%) bonus_match=%d\n",
                    base_kv_len, accepted, T_verify, (tree_mask != 0ULL) ? "tree" : "k*", K, K_draft,
                    p0_display, draft_ms, verify_ms,
                    static_cast<double>(spec_total_accepted_) / static_cast<double>(spec_total_steps_),
                    expert_cache_.step_hit_rate() * 100.0,
-                   expert_cache_.hit_rate() * 100.0);
+                   expert_cache_.hit_rate() * 100.0,
+                   (calibrate_head && K < K_draft && accepted == static_cast<uint32_t>(K + 1))
+                       ? static_cast<int>(draft_toks[K] == target_preds[K]) : -1);
       std::fprintf(stderr,
                    "[Loom][PROFILE] T=%d | draft=%.2f | verify=%.2f [engram=%.2f attn_enq=%.2f router_enq=%.2f "
                    "d2h_wait=%.2f part=%.2f gpu_moe_enq=%.2f cpu_prep=%.2f cpu_moe=%.2f cpu_red_h2d=%.2f "
                    "post_enq=%.2f head_sync=%.2f] | rb_sync=%.2f | promote=%.2f (%u exp) | "
-                   "uniq_hit=%u uniq_miss=%u assign_hit=%u assign_miss=%u\n",
+                   "uniq_hit=%u uniq_miss=%u assign_hit=%u assign_miss=%u "
+                   "cpu_l2=%u gpu_l2=%u l3=%u int4_groups=%u int4_launch=%.2f db_prestage=%.2f "
+                   "query=%.2f lookahead=%.2f cpu_wave1_wait=%.2f l3_wait=%.2f "
+                   "graph_builds=%u graph_launches=%u aux_layers=%u l1_slots=%u\n",
                    T_verify, draft_ms, verify_ms,
                    step_prof_.engram_ms, step_prof_.attn_enq_ms, step_prof_.router_enq_ms,
                    step_prof_.d2h_wait_ms, step_prof_.part_ms, step_prof_.gpu_moe_enq_ms,
@@ -672,7 +689,12 @@ LoomStatus Hy4FlashModel::decode_verify(const LoomDecodeBatchDesc& batch,
                    step_prof_.post_enq_ms, step_prof_.head_sync_ms,
                    rb_ms, prom_ms, n_prom,
                    step_prof_.uniq_hits, step_prof_.uniq_misses,
-                   step_prof_.assign_hits, step_prof_.assign_misses);
+                   step_prof_.assign_hits, step_prof_.assign_misses,
+                   step_prof_.cpu_l2, step_prof_.gpu_l2, step_prof_.l3, step_prof_.int4_groups,
+                   step_prof_.int4_launch_ms, step_prof_.dualbus_prestage_ms, step_prof_.query_ms,
+                   step_prof_.lookahead_ms, step_prof_.cpu_wave1_wait_ms, step_prof_.l3_wait_ms,
+                   step_prof_.graph_builds, step_prof_.graph_launches, step_prof_.aux_layers,
+                   expert_cache_.capacity_slots());
       if (shuttle_.is_experts_l3_tiered()) {
         const auto& ss = shuttle_.stats();
         std::fprintf(stderr,
@@ -732,10 +754,21 @@ LoomStatus Hy4FlashModel::forward_seq_multi(SeqState& seq,
       (expert_cache_.capacity_slots() > 0 || shuttle_.is_experts_l3_tiered()) &&
       can_use_dec_router_pkt(T);
   step_lookahead_active_ = enable_step_lookahead;
-  expert_cache_.begin_step(/*prepare_lookahead_victims=*/(dualbus_pct_ > 0 && !is_prefill), 256u);
-  reset_step_lookahead_state(&seq, new_kv_len);
-  shuttle_.begin_expert_step();
-  shuttle_.begin_forward_step(copy_stream_);
+  // Layer-major prefill temporaries have gone out of scope. Re-evaluate
+  // actual CUDA free memory once, after sequence KV and decode scratch exist.
+  // Do not chase KV growth with new allocations on subsequent decode steps.
+  if (!is_prefill && is_int4_moe_ && decode_regrow_pending_) {
+    decode_regrow_pending_ = false;
+    const auto& hw = shuttle_.hw();
+    if (!hw.unified_memory && !hw.simulated_vram_cap && hw.l1_budget_bytes >= (24ULL << 30) &&
+        expert_cache_.capacity_slots() < initial_expert_slots_) {
+      /* Keep persistent Path B prefill staging allocated across consecutive requests so the next
+       * request's prefill does not re-allocate 222.8 MiB and trigger Elastic L1 Reclaim churn. */
+      shuttle_.reclaim_idle_l1_to_experts(expert_cache_, vram_used_bytes_, initial_expert_slots_,
+                                         /*active_decode=*/true);
+    }
+  }
+  // Start first-layer I/O before scanning cold victims and aging L2.
   if (engram_prefetcher_.active()) {
     int32_t lookback[8];
     const int32_t lb_n = std::min<int32_t>(cfg_.engram_max_ngram_size - 1, 8);
@@ -743,6 +776,10 @@ LoomStatus Hy4FlashModel::forward_seq_multi(SeqState& seq,
     engram_prefetcher_.submit(token_ids, T, pos0, lookback, lb_n, tree_parents);
   }
 
+  expert_cache_.begin_step(/*prepare_lookahead_victims=*/(dualbus_pct_ > 0 && !is_prefill), 256u);
+  reset_step_lookahead_state(&seq, new_kv_len);
+  shuttle_.begin_expert_step();
+  shuttle_.begin_forward_step(copy_stream_);
   const int32_t D = cfg_.hidden_size;
   const int32_t HC = cfg_.hc_mult;
 
@@ -839,13 +876,22 @@ LoomStatus Hy4FlashModel::forward_seq_multi(SeqState& seq,
         can_use_dec_router_pkt(T) && (dec_pkt_bytes > 0ULL) && ((dec_pkt_bytes & 15ULL) == 0ULL) &&
         (s.d_dec_router_pkt_mapped.ptr != nullptr) && (s.d_router_flag_mapped.ptr != nullptr);
     const bool include_shared_in_graph = use_mapped_router;
+    // Both decode paths have disjoint Q/KV and router/latent outputs.
+    // Block-scaled FP8 and BF16 use no dequant workspace for T <= 8.
+    const bool mixed_int4_dag =
+        is_int4_moe_ && lg.q_b_proj.is_fp8_block128() && lg.linear_gate.is_fp8_block128() &&
+        lg.kv_b_proj.bf16.ptr && (lg.routed_down_proj.bf16.ptr || lg.routed_down_proj.is_fp8()) &&
+        loom_device_backend_kind() == LOOM_DEVICE_BACKEND_CUDA;
+    const bool fp8_dag =
+        use_fp8_backbone_ && use_kv_b_fp8_ &&
+        (lg.q_b_proj.is_fp8() || lg.q_b_proj.is_fp8_block128()) &&
+        lg.kv_b_proj.is_fp8() && lg.routed_down_proj.is_fp8();
     const bool use_aux_dag =
         use_piecewise_graphs && layer_is_l1 && !lg.is_dense_mlp &&
-        (T >= 1 && T <= 8) && use_fp8_backbone_ && use_kv_b_fp8_ &&
-        (lg.q_b_proj.is_fp8() || lg.q_b_proj.is_fp8_block128()) && lg.kv_b_proj.is_fp8() &&
-        lg.routed_down_proj.is_fp8() &&
+        (fp8_dag || mixed_int4_dag) &&
         aux_stream_ != nullptr && ev_graph_fork_[0] != nullptr && ev_graph_join_[0] != nullptr &&
         ev_graph_fork_[1] != nullptr && ev_graph_join_[1] != nullptr;
+    if (profile_enabled_ && use_aux_dag) ++step_prof_.aux_layers;
     const uint32_t router_graph_flags =
         (use_mapped_router ? 1u : 0u) |
         (emit_next_router_in_graph ? 2u : 0u) |
@@ -863,7 +909,7 @@ LoomStatus Hy4FlashModel::forward_seq_multi(SeqState& seq,
       }
       if (!include_router) return LOOM_OK;
       if (use_aux) {
-        /* Multi-stream CUDA Graph DAG: overlap routed_down_proj (3072->1536 FP8) on aux_stream_
+        /* Multi-stream CUDA Graph DAG: overlap routed_down_proj (3072->1536) on aux_stream_
          * against router_topk(l) + 1LA next_router_topk(l+1) on compute_stream_ (100% disjoint!). */
         if (loom_cuda_event_record(ev_graph_fork_[1], compute_stream_) != 0 ||
             loom_cuda_stream_wait_event(aux_stream_, ev_graph_fork_[1]) != 0) {
@@ -1201,6 +1247,10 @@ LoomStatus Hy4FlashModel::forward_seq_multi(SeqState& seq,
   if (!is_prefill) {
     ema_decode_hit_ = 0.75 * ema_decode_hit_ + 0.25 * expert_cache_.step_hit_rate();
   }
+  if (dualbus_pins_pending_) {
+    shuttle_.finish_dualbus_dma_batch(0);
+    dualbus_pins_pending_ = false;
+  }
   shuttle_.finish_lookahead_batch();
   shuttle_.drain_l3_prefetch();
   cur_seq_for_kv_prefetch_ = nullptr;
@@ -1225,13 +1275,21 @@ LoomStatus Hy4FlashModel::forward_seq_multi(SeqState& seq,
                    "[Loom][PROFILE] T=%d (no-spec,prefill=%d) | engram=%.2f attn_enq=%.2f router_enq=%.2f "
                    "d2h_wait=%.2f part=%.2f gpu_moe_enq=%.2f cpu_prep=%.2f cpu_moe=%.2f cpu_red_h2d=%.2f "
                    "post_enq=%.2f head_sync=%.2f | promote=%.2f (%u exp) | "
-                   "uniq_hit=%u uniq_miss=%u assign_hit=%u assign_miss=%u\n",
+                   "uniq_hit=%u uniq_miss=%u assign_hit=%u assign_miss=%u "
+                   "cpu_l2=%u gpu_l2=%u l3=%u int4_groups=%u int4_launch=%.2f db_prestage=%.2f "
+                   "query=%.2f lookahead=%.2f cpu_wave1_wait=%.2f l3_wait=%.2f "
+                   "graph_builds=%u graph_launches=%u aux_layers=%u l1_slots=%u\n",
                    T, is_prefill ? 1 : 0, step_prof_.engram_ms, step_prof_.attn_enq_ms, step_prof_.router_enq_ms,
                    step_prof_.d2h_wait_ms, step_prof_.part_ms, step_prof_.gpu_moe_enq_ms,
                    step_prof_.cpu_prep_ms, step_prof_.cpu_moe_ms, step_prof_.cpu_red_h2d_ms,
                    step_prof_.post_enq_ms, step_prof_.head_sync_ms, prom_ms, n_prom,
                    step_prof_.uniq_hits, step_prof_.uniq_misses,
-                   step_prof_.assign_hits, step_prof_.assign_misses);
+                   step_prof_.assign_hits, step_prof_.assign_misses,
+                   step_prof_.cpu_l2, step_prof_.gpu_l2, step_prof_.l3, step_prof_.int4_groups,
+                   step_prof_.int4_launch_ms, step_prof_.dualbus_prestage_ms, step_prof_.query_ms,
+                   step_prof_.lookahead_ms, step_prof_.cpu_wave1_wait_ms, step_prof_.l3_wait_ms,
+                   step_prof_.graph_builds, step_prof_.graph_launches, step_prof_.aux_layers,
+                   expert_cache_.capacity_slots());
     }
   }
 
