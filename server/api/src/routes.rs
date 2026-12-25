@@ -15,8 +15,8 @@ use crate::protocol::openai::{
     format_chat_sse_role_chunk, format_chat_sse_tool_call_delta_chunk, format_chat_sse_usage_chunk,
     format_completion_response_with_logprobs, format_completion_sse_chunk_with_logprobs,
     format_completion_sse_usage_chunk, parse_chat_completion_request, parse_completion_request,
-    ChatReplyContent, CompletionPrompt, HealthResponse, ModelInfoResponse, ModelsListResponse,
-    OpenAiReplyMeta, OpenAiUsageCounts,
+    ChatReplyContent, CompletionPrompt, HealthResponse, HealthStatus, ModelInfoResponse,
+    ModelsListResponse, OpenAiReplyMeta, OpenAiUsageCounts,
 };
 use crate::protocol::responses::{
     build_responses_payload, parse_responses_request, ResponsesReplyContent, ResponsesSseEmitter,
@@ -133,9 +133,11 @@ async fn fallback_method_not_allowed(uri: Uri) -> Response {
 fn map_submit_error(path: &str, err: WorkerError) -> Response {
     match err {
         WorkerError::InvalidRequest(_) => bad_request(path, &err.to_string()),
-        WorkerError::ShutDown | WorkerError::ClosedBeforeAccept | WorkerError::NotRunning => {
-            service_unavailable(path, &err.to_string())
-        }
+        WorkerError::ShutDown
+        | WorkerError::ClosedBeforeAccept
+        | WorkerError::NotRunning
+        | WorkerError::ReloadFailed
+        | WorkerError::RestartRequired => service_unavailable(path, &err.to_string()),
     }
 }
 
@@ -657,7 +659,7 @@ struct RootInfoResponse {
 
 #[derive(Serialize)]
 struct UnhealthyResponse {
-    status: &'static str,
+    status: HealthStatus,
     error: &'static str,
 }
 
@@ -699,16 +701,19 @@ async fn handle_root() -> Response {
 }
 
 async fn handle_health(State(ctx): State<ServerContext>) -> Response {
-    if !ctx.worker.is_alive() {
+    let residency = ctx.worker.residency();
+    let status = HealthStatus::from_worker(ctx.worker.is_alive(), residency);
+    if matches!(status, HealthStatus::Unhealthy) {
         let dto = UnhealthyResponse {
-            status: "unhealthy",
+            status,
             error: "engine worker thread is not running",
         };
-        return serialize_json_response("/health", StatusCode::SERVICE_UNAVAILABLE, &dto);
+        return serialize_json_response("/health", status.http_status(), &dto);
     }
     let caps = ctx.worker.capabilities();
     let dto = HealthResponse {
-        status: "ok",
+        residency,
+        status,
         model: &ctx.model_id,
         layers: caps.num_layers,
         hidden_size: caps.hidden_size,
@@ -717,7 +722,7 @@ async fn handle_health(State(ctx): State<ServerContext>) -> Response {
         max_draft_k: caps.max_draft_k,
         dummy_weights: ctx.worker.is_dummy_weights(),
     };
-    serialize_json_response("/health", StatusCode::OK, &dto)
+    serialize_json_response("/health", status.http_status(), &dto)
 }
 
 async fn handle_models(State(ctx): State<ServerContext>) -> Response {
@@ -774,10 +779,11 @@ async fn handle_metrics(
 }
 
 async fn handle_system(State(ctx): State<ServerContext>) -> Response {
-    let (telem, stats) = match ctx.worker.metrics() {
-        Ok(m) => m,
-        Err(err) => return service_unavailable("/system", &err.to_string()),
-    };
+    if !ctx.worker.is_alive() {
+        return service_unavailable("/system", &WorkerError::NotRunning.to_string());
+    }
+    let snapshot = ctx.worker.snapshot();
+    let (telem, stats) = (snapshot.telem, snapshot.stats);
     let caps = ctx.worker.capabilities();
     let rt = ctx.runtime_stats.snapshot_and_sample(
         stats.total_tokens_generated,
@@ -786,6 +792,7 @@ async fn handle_system(State(ctx): State<ServerContext>) -> Response {
     );
     let hw = ctx.hardware.sample(Some(&telem));
     let dto = build_system_response(SystemResponseInput {
+        residency: snapshot.residency,
         model_id: &ctx.model_id,
         caps: &caps,
         dummy_weights: ctx.worker.is_dummy_weights(),
@@ -2082,6 +2089,124 @@ mod tests {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_string()))
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn health_and_system_flatten_residency_and_report_readiness() {
+        use crate::worker::{ModelResidency, ModelState};
+        let (ctx, _commands, _shutdown) = mock_server_context();
+        let app = build_router(ctx.clone());
+        for (state, restart_required) in [
+            (ModelState::Ready, false),
+            (ModelState::Unloaded, false),
+            (ModelState::Loading, false),
+            (ModelState::Unloading, false),
+            (ModelState::LoadFailed, false),
+            (ModelState::RestartRequired, true),
+        ] {
+            let residency = ModelResidency {
+                model_state: state,
+                idle_timeout_secs: 2,
+                load_count: 3,
+                last_load_ms: 17,
+            };
+            ctx.worker.set_residency_for_test(residency);
+            for path in ["/health", "/system"] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(path)
+                            .header(header::HOST, "127.0.0.1:8080")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let failed_health = path == "/health"
+                    && matches!(state, ModelState::LoadFailed | ModelState::RestartRequired);
+                assert_eq!(
+                    response.status(),
+                    if path == "/health" && restart_required {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    } else {
+                        StatusCode::OK
+                    }
+                );
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let fields = if path == "/health" {
+                    assert_eq!(
+                        json["status"],
+                        if failed_health { "degraded" } else { "ok" }
+                    );
+                    &json
+                } else {
+                    &json["framework"]
+                };
+                assert!(fields.get("residency").is_none());
+                assert_eq!(fields["restart_required"], restart_required);
+                if matches!(state, ModelState::LoadFailed | ModelState::RestartRequired) {
+                    assert_eq!(fields["model_state"], "load_failed");
+                }
+                for (key, value) in serde_json::to_value(residency)
+                    .unwrap()
+                    .as_object()
+                    .unwrap()
+                {
+                    assert_eq!(&fields[key], value, "{path}: {key}");
+                }
+            }
+        }
+        ctx.worker.mark_exited_for_test();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .header(header::HOST, "127.0.0.1:8080")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["status"], "unhealthy");
+        assert_eq!(json["error"], "engine worker thread is not running");
+        ctx.hardware.shutdown();
+    }
+
+    #[tokio::test]
+    async fn reload_errors_return_http_503_before_json_or_sse() {
+        for error in [WorkerError::ReloadFailed, WorkerError::RestartRequired] {
+            let (ctx, commands, _shutdown) = mock_server_context();
+            let app = build_router(ctx.clone());
+            let expected = error.to_string();
+            let responder = std::thread::spawn(move || {
+                for _ in 0..2 {
+                    let EngineCmd::Submit { reply, .. } = commands.recv().unwrap() else {
+                        panic!("expected submit");
+                    };
+                    let _ = reply.send(Err(error.clone()));
+                }
+            });
+            for stream in [false, true] {
+                let body =
+                    serde_json::json!({"prompt": "Hello", "max_tokens": 1, "stream": stream});
+                let response = app
+                    .clone()
+                    .oneshot(json_post("/v1/completions", &body.to_string()))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(json["error"]["message"], expected);
+            }
+            responder.join().unwrap();
+            ctx.hardware.shutdown();
+        }
     }
 
     #[test]

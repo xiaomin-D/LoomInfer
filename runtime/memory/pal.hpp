@@ -87,6 +87,12 @@ void* alloc_hugepages_2mb(size_t bytes);
 void free_hugepages_2mb(void* ptr, size_t bytes);
 
 /* 3. Physical core affinity pinning & low-power futex backoff. */
+struct ThreadAffinityMask {
+  std::vector<uint32_t> os_cores;
+  bool valid = false;
+};
+bool get_current_thread_affinity(ThreadAffinityMask& out);
+bool set_current_thread_affinity(const ThreadAffinityMask& mask);
 bool pin_current_thread_to_core(uint32_t os_core_id);
 std::vector<uint32_t> detect_physical_core_ids();
 void futex_wait_u64_timeout(std::atomic<uint64_t>* addr, uint64_t expected, uint32_t timeout_us);
