@@ -1,6 +1,7 @@
 //! Shared typed JSON wire primitives, strict request validation, tool normalization,
 //! and OpenAI/Anthropic error envelopes.
 
+use crate::vision::{format_image_sentinel, new_image_sentinel_prefix, RawImageInput};
 use loom_common::{SamplingError, SamplingParams};
 use loom_tokenizer::{
     mix64, qualify_tool_name, ReasoningEffort, ResponseFormat, ToolCall, ToolDefinition, ToolKind,
@@ -991,28 +992,91 @@ pub(crate) enum ObjectContentPolicy {
     Reject,
 }
 
-/// Supported text-only content part objects (rejects unsupported multimodal blocks such as
-/// `image_url`, `input_image`, `input_audio`, or `document`).
+/// Wire payload for OpenAI `image_url` (`{"url": "...", "detail": "..."}` or shorthand string).
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ImageUrlWire {
+    Url(String),
+    Object {
+        url: String,
+        #[serde(default)]
+        #[allow(dead_code)]
+        detail: Option<String>,
+    },
+}
+
+impl ImageUrlWire {
+    pub fn into_url(self) -> String {
+        match self {
+            Self::Url(u) => u,
+            Self::Object { url, .. } => url,
+        }
+    }
+}
+
+/// Supported typed content part objects (text + inline image inputs; rejects unsupported
+/// modalities such as `input_audio` or `document`).
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum TypedContentPartWire {
-    Text { text: String },
-    InputText { text: String },
-    OutputText { text: String },
-    ReasoningText { text: String },
-    SummaryText { text: String },
-    Refusal { refusal: String },
+    Text {
+        text: String,
+    },
+    InputText {
+        text: String,
+    },
+    OutputText {
+        text: String,
+    },
+    ReasoningText {
+        text: String,
+    },
+    SummaryText {
+        text: String,
+    },
+    Refusal {
+        refusal: String,
+    },
+    ImageUrl {
+        image_url: ImageUrlWire,
+    },
+    InputImage {
+        #[serde(default)]
+        image_url: Option<ImageUrlWire>,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        #[allow(dead_code)]
+        detail: Option<String>,
+    },
+}
+
+enum ParsedContentPart {
+    Text(String),
+    Image(RawImageInput),
 }
 
 impl TypedContentPartWire {
-    pub fn into_text(self) -> String {
+    fn into_part(self) -> Result<ParsedContentPart, ProtocolError> {
         match self {
             Self::Text { text }
             | Self::InputText { text }
             | Self::OutputText { text }
             | Self::ReasoningText { text }
-            | Self::SummaryText { text } => text,
-            Self::Refusal { refusal } => refusal,
+            | Self::SummaryText { text } => Ok(ParsedContentPart::Text(text)),
+            Self::Refusal { refusal } => Ok(ParsedContentPart::Text(refusal)),
+            Self::ImageUrl { image_url } => Ok(ParsedContentPart::Image(RawImageInput::DataUrl(
+                image_url.into_url(),
+            ))),
+            Self::InputImage { image_url, url, .. } => {
+                let resolved = image_url
+                    .map(ImageUrlWire::into_url)
+                    .or(url)
+                    .ok_or_else(|| {
+                        ProtocolError::invalid("input_image block requires 'image_url' or 'url'")
+                    })?;
+                Ok(ParsedContentPart::Image(RawImageInput::DataUrl(resolved)))
+            }
         }
     }
 }
@@ -1026,15 +1090,15 @@ pub(crate) enum ContentPartWire {
 }
 
 impl ContentPartWire {
-    pub fn into_text(self) -> String {
+    fn into_part(self) -> Result<ParsedContentPart, ProtocolError> {
         match self {
-            Self::Text(s) => s,
-            Self::Typed(t) => t.into_text(),
+            Self::Text(s) => Ok(ParsedContentPart::Text(s)),
+            Self::Typed(t) => t.into_part(),
         }
     }
 }
 
-/// Message content payload: plain string, array of typed text parts, or (for tool results) a JSON object.
+/// Message content payload: plain string, array of typed text/image parts, or (for tool results) a JSON object.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum MessageContentWire {
@@ -1052,20 +1116,70 @@ impl MessageContentWire {
         match self {
             Self::Text(s) => Ok(s),
             Self::Parts(parts) => {
-                let texts: Vec<String> = parts
-                    .into_iter()
-                    .map(ContentPartWire::into_text)
-                    .filter(|s| !s.is_empty())
-                    .collect();
+                let mut texts = Vec::with_capacity(parts.len());
+                for p in parts {
+                    match p.into_part()? {
+                        ParsedContentPart::Text(s) => {
+                            if !s.is_empty() {
+                                texts.push(s);
+                            }
+                        }
+                        ParsedContentPart::Image(_) => {
+                            return Err(ProtocolError::invalid(
+                                "image content blocks are only supported in user messages",
+                            ));
+                        }
+                    }
+                }
                 Ok(texts.join(joiner))
             }
             Self::Object(obj) => match object_policy {
                 ObjectContentPolicy::Stringify => serde_json::to_string(&obj)
                     .map_err(|e| ProtocolError::invalid(format!("invalid tool output JSON: {e}"))),
                 ObjectContentPolicy::Reject => Err(ProtocolError::invalid(
-                    "message 'content' must be a string or array of text content parts",
+                    "message 'content' must be a string or array of content parts",
                 )),
             },
+        }
+    }
+
+    pub fn into_text_and_images(
+        self,
+        object_policy: ObjectContentPolicy,
+        joiner: &str,
+        images: &mut Vec<RawImageInput>,
+        sentinel_prefix: &mut String,
+    ) -> Result<String, ProtocolError> {
+        match self {
+            Self::Text(s) => Ok(s),
+            Self::Parts(parts) => {
+                let mut chunks = Vec::with_capacity(parts.len());
+                for p in parts {
+                    match p.into_part()? {
+                        ParsedContentPart::Text(s) => {
+                            if !s.is_empty() {
+                                chunks.push(s);
+                            }
+                        }
+                        ParsedContentPart::Image(img) => {
+                            if images.len() >= crate::vision::MAX_IMAGES_PER_REQUEST {
+                                return Err(ProtocolError::invalid(format!(
+                                    "request exceeds maximum of {} images",
+                                    crate::vision::MAX_IMAGES_PER_REQUEST
+                                )));
+                            }
+                            if sentinel_prefix.is_empty() {
+                                *sentinel_prefix = new_image_sentinel_prefix();
+                            }
+                            let idx = images.len();
+                            images.push(img);
+                            chunks.push(format_image_sentinel(sentinel_prefix, idx));
+                        }
+                    }
+                }
+                Ok(chunks.join(joiner))
+            }
+            Self::Object(_) => self.into_text(object_policy, joiner),
         }
     }
 }
@@ -1200,13 +1314,35 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_multimodal_content_blocks_are_rejected() {
+    fn multimodal_image_blocks_parse_for_user_and_unsupported_modalities_reject() {
+        let parsed: MessageContentWire = serde_json::from_str(
+            r#"[{"type":"text","text":"Describe: "},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAA"}}]"#,
+        )
+        .unwrap();
+        let mut images = Vec::new();
+        let mut prefix = String::new();
+        let txt = parsed
+            .into_text_and_images(ObjectContentPolicy::Reject, "", &mut images, &mut prefix)
+            .unwrap();
+        assert_eq!(images.len(), 1);
+        assert!(!prefix.is_empty());
+        assert!(txt.starts_with("Describe: "));
+        assert!(txt.contains(&prefix));
+
+        // Non-user text-only extraction still rejects image blocks.
+        let parsed2: MessageContentWire = serde_json::from_str(
+            r#"[{"type":"input_image","image_url":"data:image/png;base64,AAA"}]"#,
+        )
+        .unwrap();
+        assert!(parsed2.into_text(ObjectContentPolicy::Reject, "").is_err());
+
+        // Unsupported audio / document blocks remain rejected at wire parse time.
         assert!(serde_json::from_str::<MessageContentWire>(
-            r#"[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAA"}}]"#
+            r#"[{"type":"input_audio","data":"AAA"}]"#
         )
         .is_err());
         assert!(serde_json::from_str::<MessageContentWire>(
-            r#"[{"type":"input_audio","data":"AAA"}]"#
+            r#"[{"type":"document","data":"AAA"}]"#
         )
         .is_err());
     }

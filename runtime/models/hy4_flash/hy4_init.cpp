@@ -242,15 +242,31 @@ LoomStatus Hy4FlashModel::load(const LoomEngineConfig& cfg) {
   const uint64_t est_total_expert_bytes =
       static_cast<uint64_t>(est_moe_layers) * static_cast<uint64_t>(cfg_.n_routed_experts) * est_one_expert_bytes;
 
+  const bool hy4_vision_ops_ready =
+      (hy4_ops_->struct_size >= LOOM_EXT_HY4_V2_VISION_SIZE) &&
+      (hy4_ops_->vit_add_pos_embed_bilinear_bf16 != nullptr) &&
+      (hy4_ops_->vit_layernorm_bf16 != nullptr) &&
+      (hy4_ops_->vit_gelu_exact_bf16 != nullptr) &&
+      (hy4_ops_->vit_bidirectional_attn_bf16 != nullptr) &&
+      (hy4_ops_->vit_patch_merge_2x2_bf16 != nullptr) &&
+      (hy4_ops_->vit_append_image_newline_bf16 != nullptr) &&
+      (hy4_ops_->rope_mrope_interleaved_bf16 != nullptr) &&
+      (hy4_ops_->kv_norm_mrope_write_devpos != nullptr) &&
+      (hy4_ops_->kv_norm_mrope_write_mxfp8_devpos != nullptr) &&
+      (hy4_ops_->indexer_pool_groups_mrope_bf16 != nullptr) &&
+      (hy4_ops_->indexer_pool_groups_mrope_mxfp4 != nullptr);
+  const bool want_vision = tc.hy4_vision && cfg_.has_vision && hy4_vision_ops_ready;
+  const uint64_t est_vision_host_bytes = want_vision ? (960ULL * 1024 * 1024) : 0ULL;
+
   blocks::LoaderOptions lopts{};
-  lopts.skip_vision = true;
+  lopts.skip_vision = !want_vision;
   lopts.pack_nvfp4_experts = true;
   lopts.pin_for_cuda = true;
   lopts.allow_partial_pinning = true;
   lopts.max_layers_override = cfg.max_layers_override;
   lopts.pinned_budget_bytes = cfg.pinned_budget_bytes;
   lopts.expert_ram_budget_bytes =
-      shuttle_.recommended_loader_expert_ram_budget(est_backbone_bytes, est_total_expert_bytes);
+      shuttle_.recommended_loader_expert_ram_budget(est_backbone_bytes + est_vision_host_bytes, est_total_expert_bytes);
 
   st = loader_.load_directory(cfg.hf_model_dir, lopts);
   if (st != LOOM_OK) {
@@ -269,6 +285,20 @@ LoomStatus Hy4FlashModel::load(const LoomEngineConfig& cfg) {
   const uint64_t t_gpu0 = pal::monotonic_ns();
   st = init_engram_hasher();
   if (st != LOOM_OK) return st;
+  if (cfg_.has_vision && engram_hasher_.initialized()) {
+    engram_hasher_.set_visual_token_ids(cfg_.vision_cfg.image_token_id, cfg_.vision_cfg.video_token_id);
+  }
+
+  /* Load native ViT weights into Host RAM BEFORE release_all_mmaps_keep_fds() (0 B permanent VRAM!). */
+  if (want_vision) {
+    const LoomStatus vst = vision_encoder_.load(loader_, cfg_.vision_cfg);
+    if (vst != LOOM_OK) {
+      std::fprintf(stderr,
+                   "[Loom][Hy4Flash] WARNING: Vision tower load failed (%d); continuing in text-only mode\n",
+                   static_cast<int>(vst));
+      vision_encoder_.reset();
+    }
+  }
 
   const bool can_load_dfly_precheck =
       tc.hy4_dfly2 &&
@@ -551,7 +581,7 @@ LoomStatus Hy4FlashModel::load(const LoomEngineConfig& cfg) {
   const char* lm_head_mode = lm_head_fp8_.is_fp8() ? "FP8" : (lm_head_bf16_.ptr ? "BF16" : "F32");
   std::fprintf(stderr,
                "[Loom][Hy4Flash] Loaded %s (%u/%u layers) in %.1f ms (GPU upload %.1f ms, "
-               "Backbone=%.2f GiB [%s,lm_head=%s], MoE=%s, KV=%s, DFly2=%s/%.2f GiB/maxK=%u, ExpertCache=%u slots / %.2f GiB, "
+               "Backbone=%.2f GiB [%s,lm_head=%s], MoE=%s, KV=%s, DFly2=%s/%.2f GiB/maxK=%u, Vision=%s/%.2f GiB Host, ExpertCache=%u slots / %.2f GiB, "
                "TotalVRAM=%.2f GiB, CudaGraph=%s, AdaptiveK=%s, DualBus=%d%%): "
                "engram_shards=%zu (%.2f GiB NVMe, direct_fds=%zu/%zu, io_threads=%u, row_cache=%.0f MiB) | experts=%zu (%s, L2=%.2f GiB / pinned=%.2f GiB) | "
                "hisparse(thresh=%d, hot_cap=%d, topk=%d)\n",
@@ -565,6 +595,8 @@ LoomStatus Hy4FlashModel::load(const LoomEngineConfig& cfg) {
                dfly_drafter_.loaded() ? "ON" : "OFF",
                static_cast<double>(dfly_drafter_.vram_bytes()) / (1024.0 * 1024.0 * 1024.0),
                caps_.max_draft_k,
+               vision_encoder_.loaded() ? "ON" : "OFF",
+               static_cast<double>(vision_encoder_.host_weight_bytes()) / (1024.0 * 1024.0 * 1024.0),
                expert_cache_.capacity_slots(),
                static_cast<double>(expert_cache_.vram_bytes()) / (1024.0 * 1024.0 * 1024.0),
                static_cast<double>(vram_used_bytes_) / (1024.0 * 1024.0 * 1024.0),
@@ -709,19 +741,103 @@ LoomStatus Hy4FlashModel::parse_config_json(const std::string& model_dir) {
   get_i32("compressed_indexer_group_topk", cfg_.compressed_indexer_group_topk);
   get_i32("compressed_indexer_candidate_topk", cfg_.compressed_indexer_candidate_topk);
 
+  bool mrope_supported = true;
+  std::string mrope_err;
   if (const auto* rp = j.get("rope_parameters"); rp && rp->is_obj()) {
+    struct ParsedMRoPE {
+      bool has_section = false;
+      int32_t section[3] = {0, 0, 0};
+      bool has_interleaved = false;
+      bool interleaved = true;
+    };
+    auto read_checked_i32 = [](const JsonVal& v, int32_t& out) -> bool {
+      if (!v.is_num()) return false;
+      const double d = v.num();
+      if (!std::isfinite(d) || std::floor(d) != d) return false;
+      if (d < 0.0 || d > static_cast<double>(std::numeric_limits<int32_t>::max())) return false;
+      out = static_cast<int32_t>(d);
+      return true;
+    };
+    auto parse_mrope = [&](const JsonVal& obj, ParsedMRoPE& dst) {
+      if (const auto* ms = obj.get("mrope_section")) {
+        if (!ms->is_arr() || ms->arr().size() != 3) {
+          mrope_supported = false;
+          mrope_err = "mrope_section must be a 3-element integer array";
+        } else {
+          int32_t tmp[3] = {0, 0, 0};
+          if (!read_checked_i32(ms->arr()[0], tmp[0]) ||
+              !read_checked_i32(ms->arr()[1], tmp[1]) ||
+              !read_checked_i32(ms->arr()[2], tmp[2])) {
+            mrope_supported = false;
+            mrope_err = "mrope_section contains non-integral or out-of-range element";
+          } else {
+            dst.has_section = true;
+            dst.section[0] = tmp[0];
+            dst.section[1] = tmp[1];
+            dst.section[2] = tmp[2];
+          }
+        }
+      }
+      if (const auto* mi = obj.get("mrope_interleaved")) {
+        if (!mi->is_bool()) {
+          mrope_supported = false;
+          mrope_err = "mrope_interleaved must be boolean";
+        } else {
+          dst.has_interleaved = true;
+          dst.interleaved = mi->boolean();
+        }
+      }
+    };
+    ParsedMRoPE root_mr{}, swa_mr{}, dsa_mr{};
+    parse_mrope(*rp, root_mr);
     if (const auto* swa = rp->get("sliding_attention"); swa && swa->is_obj()) {
       if (const auto* th = swa->get("rope_theta"); th && th->is_num()) {
         cfg_.rope_theta_swa = static_cast<float>(th->num());
       }
+      parse_mrope(*swa, swa_mr);
     }
     for (const char* k : {"deepseek_sparse_attention", "indexed_attention", "sparse_attention"}) {
       if (const auto* dsa = rp->get(k); dsa && dsa->is_obj()) {
         if (const auto* th = dsa->get("rope_theta"); th && th->is_num()) {
           cfg_.rope_theta_dsa = static_cast<float>(th->num());
         }
+        parse_mrope(*dsa, dsa_mr);
       }
     }
+    auto apply_mr = [&](const ParsedMRoPE& src) {
+      if (src.has_section) {
+        cfg_.mrope_section[0] = src.section[0];
+        cfg_.mrope_section[1] = src.section[1];
+        cfg_.mrope_section[2] = src.section[2];
+      }
+      if (src.has_interleaved) {
+        cfg_.mrope_interleaved = src.interleaved;
+      }
+    };
+    apply_mr(root_mr);
+    apply_mr(swa_mr);
+    apply_mr(dsa_mr);
+    if (swa_mr.has_section && dsa_mr.has_section &&
+        (swa_mr.section[0] != dsa_mr.section[0] ||
+         swa_mr.section[1] != dsa_mr.section[1] ||
+         swa_mr.section[2] != dsa_mr.section[2])) {
+      mrope_supported = false;
+      mrope_err = "distinct SWA and DSA mrope_section layouts are not supported";
+    }
+    if ((root_mr.has_interleaved && !root_mr.interleaved) ||
+        (swa_mr.has_interleaved && !swa_mr.interleaved) ||
+        (dsa_mr.has_interleaved && !dsa_mr.interleaved) ||
+        !cfg_.mrope_interleaved) {
+      mrope_supported = false;
+      mrope_err = "non-interleaved MRoPE (mrope_interleaved=false) is not supported";
+    }
+  }
+  const int64_t mrope_sum = static_cast<int64_t>(cfg_.mrope_section[0]) +
+                            static_cast<int64_t>(cfg_.mrope_section[1]) +
+                            static_cast<int64_t>(cfg_.mrope_section[2]);
+  if (mrope_sum != static_cast<int64_t>(cfg_.qk_rope_head_dim / 2)) {
+    mrope_supported = false;
+    mrope_err = "sum(mrope_section) does not match qk_rope_head_dim / 2";
   }
 
   cfg_.is_swa_layer.assign(cfg_.num_hidden_layers, false);
@@ -833,6 +949,109 @@ LoomStatus Hy4FlashModel::parse_config_json(const std::string& model_dir) {
     } else if (idxv->is_num() && cfg_.dfly_num_hidden_layers > 0) {
       cfg_.dfly_target_index_layers.assign(static_cast<size_t>(cfg_.dfly_num_hidden_layers),
                                            static_cast<uint32_t>(idxv->num()));
+    }
+  }
+  /* Parse native multimodal vision_config + special image/video token IDs + processor_config.json. */
+  cfg_.has_vision = false;
+  cfg_.vision_cfg = vision::Hy4VisionConfig{};
+  if (const auto* vc = root.get("vision_config"); vc && vc->is_obj()) {
+    cfg_.has_vision = true;
+    auto& vcfg = cfg_.vision_cfg;
+    vc->read_i32("hidden_size", vcfg.hidden_size);
+    vc->read_i32("intermediate_size", vcfg.intermediate_size);
+    vc->read_i32("num_hidden_layers", vcfg.num_hidden_layers);
+    vc->read_i32("num_attention_heads", vcfg.num_attention_heads);
+    vc->read_i32("num_channels", vcfg.num_channels);
+    vc->read_i32("patch_size", vcfg.patch_size);
+    vc->read_i32("spatial_merge_size", vcfg.spatial_merge_size);
+    vc->read_i32("out_hidden_size", vcfg.out_hidden_size);
+    vc->read_i32("perceive_intermediate_size", vcfg.perceive_intermediate_size);
+    vc->read_i32("max_image_size", vcfg.max_image_size);
+    vc->read_f32("rms_norm_eps", vcfg.rms_norm_eps);
+    vc->read_bool("use_image_newline_token", vcfg.use_image_newline_token);
+    vc->read_bool("use_2d_rope", vcfg.use_2d_rope);
+    if (const auto* ce = vc->get("cat_extra_token")) {
+      if (ce->is_bool()) vcfg.cat_extra_token = ce->boolean();
+      else if (ce->is_num()) vcfg.cat_extra_token = (ce->num() != 0.0);
+    }
+    if (const auto* pt = vc->get("projector_type"); pt && pt->is_str()) {
+      vcfg.projector_type = pt->str();
+    }
+    if (const auto* ha = vc->get("hidden_act"); ha && ha->is_str()) {
+      vcfg.hidden_act = ha->str();
+    }
+    if (const auto* im = vc->get("interpolate_mode"); im && im->is_str()) {
+      vcfg.interpolate_mode = im->str();
+    }
+    if (vcfg.out_hidden_size <= 0) vcfg.out_hidden_size = cfg_.hidden_size;
+
+    if (root.get("image_start_token_id")) {
+      root.read_i32("image_start_token_id", vcfg.image_start_token_id);
+    } else {
+      root.read_i32("vision_start_token_id", vcfg.image_start_token_id);
+    }
+    if (root.get("image_end_token_id")) {
+      root.read_i32("image_end_token_id", vcfg.image_end_token_id);
+    } else {
+      root.read_i32("vision_end_token_id", vcfg.image_end_token_id);
+    }
+    root.read_i32("image_token_id", vcfg.image_token_id);
+    root.read_i32("image_newline_token_id", vcfg.image_newline_token_id);
+    root.read_i32("video_start_token_id", vcfg.video_start_token_id);
+    root.read_i32("video_end_token_id", vcfg.video_end_token_id);
+    root.read_i32("video_token_id", vcfg.video_token_id);
+
+    for (const char* proc_fn : {"processor_config.json", "preprocessor_config.json"}) {
+      const std::filesystem::path pp = std::filesystem::path(model_dir) / proc_fn;
+      std::ifstream pifs(pp);
+      if (!pifs) continue;
+      std::stringstream pss;
+      pss << pifs.rdbuf();
+      const std::string pstr = pss.str();
+      JsonVal proot;
+      MiniJsonParser pparser(pstr);
+      if (!pparser.parse(proot) || !proot.is_obj()) continue;
+      const JsonVal* ip = proot.get("image_processor");
+      const JsonVal& pj = (ip && ip->is_obj()) ? *ip : proot;
+      bool found_img_proc = (ip && ip->is_obj());
+      if (const auto* sz = pj.get("size"); sz && sz->is_obj()) {
+        if (sz->get("shortest_edge")) { sz->read_i32("shortest_edge", vcfg.min_pixels); found_img_proc = true; }
+        if (sz->get("longest_edge")) { sz->read_i32("longest_edge", vcfg.max_pixels); found_img_proc = true; }
+      }
+      if (pj.get("min_pixels")) { pj.read_i32("min_pixels", vcfg.min_pixels); found_img_proc = true; }
+      if (pj.get("max_pixels")) { pj.read_i32("max_pixels", vcfg.max_pixels); found_img_proc = true; }
+      if (const auto* arr = pj.get("image_mean"); arr && arr->is_arr() && arr->arr().size() == 3) {
+        if (arr->arr()[0].is_num() && arr->arr()[1].is_num() && arr->arr()[2].is_num()) {
+          for (size_t i = 0; i < 3; ++i) vcfg.image_mean[i] = static_cast<float>(arr->arr()[i].num());
+          found_img_proc = true;
+        }
+      }
+      if (const auto* arr = pj.get("image_std"); arr && arr->is_arr() && arr->arr().size() == 3) {
+        if (arr->arr()[0].is_num() && arr->arr()[1].is_num() && arr->arr()[2].is_num()) {
+          for (size_t i = 0; i < 3; ++i) vcfg.image_std[i] = static_cast<float>(arr->arr()[i].num());
+          found_img_proc = true;
+        }
+      }
+      if (found_img_proc) break;
+    }
+
+    std::string verr;
+    if (!mrope_supported) {
+      std::fprintf(stderr, "[Loom][Hy4Flash] Disabling vision: unsupported MRoPE config (%s)\n", mrope_err.c_str());
+      cfg_.has_vision = false;
+    } else if (!vision::Hy4VisionEncoder::validate_config(vcfg, &verr)) {
+      std::fprintf(stderr, "[Loom][Hy4Flash] Disabling vision: invalid vision_config (%s)\n", verr.c_str());
+      cfg_.has_vision = false;
+    } else if (vcfg.out_hidden_size != cfg_.hidden_size) {
+      std::fprintf(stderr,
+                   "[Loom][Hy4Flash] Disabling vision: vision out_hidden_size (%d) != text hidden_size (%d)\n",
+                   vcfg.out_hidden_size, cfg_.hidden_size);
+      cfg_.has_vision = false;
+    } else if (vcfg.image_start_token_id < 0 || vcfg.image_start_token_id >= cfg_.vocab_size ||
+               vcfg.image_end_token_id < 0 || vcfg.image_end_token_id >= cfg_.vocab_size ||
+               vcfg.image_token_id < 0 || vcfg.image_token_id >= cfg_.vocab_size) {
+      std::fprintf(stderr, "[Loom][Hy4Flash] Disabling vision: special image token IDs out of vocab range\n");
+      cfg_.has_vision = false;
     }
   }
   return LOOM_OK;

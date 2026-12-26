@@ -235,6 +235,10 @@ class EngramHasher {
   bool initialized() const { return initialized_; }
   int32_t num_hash_cols() const { return num_hash_cols_; }
   const std::vector<EngramLayerHashConfig>& layers() const { return layers_; }
+  void set_visual_token_ids(int32_t image_token_id, int32_t video_token_id) {
+    image_token_id_ = image_token_id;
+    video_token_id_ = video_token_id;
+  }
 
   const EngramLayerHashConfig* find_by_0based_layer(uint32_t layer_idx) const {
     for (const auto& l : layers_) {
@@ -260,7 +264,9 @@ class EngramHasher {
     for (int32_t t = 0; t < num_tokens; ++t) {
       int32_t* dst = out_buckets + static_cast<size_t>(t) * num_hash_cols_;
       const int32_t own = token_ids[t];
-      if (own < 0 || own >= vocab_size_ || own == pad_token_id_) {
+      if (own < 0 || own >= vocab_size_ || own == pad_token_id_ ||
+          (image_token_id_ >= 0 && own == image_token_id_) ||
+          (video_token_id_ >= 0 && own == video_token_id_)) {
         for (int32_t c = 0; c < num_hash_cols_; ++c) dst[c] = -1;
         continue;
       }
@@ -577,6 +583,8 @@ class EngramHasher {
   bool initialized_ = false;
   int32_t vocab_size_ = 0;
   int32_t pad_token_id_ = 0;
+  int32_t image_token_id_ = -1;
+  int32_t video_token_id_ = -1;
   int32_t pad_id_ = 0;
   int32_t max_ngram_size_ = 3;
   int32_t n_heads_ = 8;

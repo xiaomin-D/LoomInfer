@@ -1376,8 +1376,8 @@ void test_p1_abi_firewall_versioning_and_single_engine() {
   ::unsetenv("LOOM_TEST_FAULT_INJECT");
 
   /* 0. Dynamic ABI version query + loom_last_error() non-NULL contract. */
-  CHECK(loom_abi_version() == LOOM_ABI_VERSION && loom_abi_version() == 3u,
-        "loom_abi_version() must return LOOM_ABI_VERSION (3)");
+  CHECK(loom_abi_version() == LOOM_ABI_VERSION && loom_abi_version() == 4u,
+        "loom_abi_version() must return LOOM_ABI_VERSION (4)");
   CHECK(loom_last_error() != nullptr, "loom_last_error() must never return NULL");
 
   /* 1. Strict loom_engine_init struct_size, reserved padding, set_flags & override validation. */

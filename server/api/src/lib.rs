@@ -6,4 +6,5 @@ pub mod logging;
 pub mod protocol;
 pub mod routes;
 pub mod telemetry;
+pub mod vision;
 pub mod worker;

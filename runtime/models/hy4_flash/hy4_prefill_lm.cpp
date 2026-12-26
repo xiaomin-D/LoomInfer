@@ -110,7 +110,7 @@ LoomStatus Hy4FlashModel::forward_seq_prefill_layer_major(SeqState& seq,
     host_pin_guard.p2 = h_shared_all.data();
   }
 
-  /* 1. Token Embedding across chunks c = 0 .. C-1 */
+  /* 1. Token Embedding across chunks c = 0 .. C-1 (with vision embedding splicing) */
   for (int32_t c = 0; c < C; ++c) {
     const int32_t c_off = c * kSub;
     const int32_t c_n = std::min(kSub, T_all - c_off);
@@ -120,6 +120,7 @@ LoomStatus Hy4FlashModel::forward_seq_prefill_layer_major(SeqState& seq,
         loom_cuda_embed_lookup_ihc(compute_stream_, embed_tokens_dev(),
                                    static_cast<const int32_t*>(s.d_token_ids.ptr),
                                    c_n, cfg_.vocab_size, D, HC, s.d_residual.ptr) != 0 ||
+        inject_vision_embeddings(compute_stream_, seq, pos0 + c_off, c_n) != LOOM_OK ||
         loom_cuda_memcpy_d2h(compute_stream_,
                              h_res_all.data() + static_cast<size_t>(c_off) * res_tok_elems,
                              s.d_residual.ptr,
@@ -129,16 +130,42 @@ LoomStatus Hy4FlashModel::forward_seq_prefill_layer_major(SeqState& seq,
     }
   }
 
+  const bool has_vision_scratch = (s.d_rope_positions.ptr != nullptr);
   const int32_t* d_pos0_ptr = static_cast<const int32_t*>(s.d_step_pos_kvlen.ptr);
-  auto upload_chunk_meta = [&](int32_t c_pos0, int32_t c_n) -> LoomStatus {
+  const int32_t* d_rope_pos_ptr =
+      has_vision_scratch ? static_cast<const int32_t*>(s.d_rope_positions.ptr)
+                         : static_cast<const int32_t*>(s.d_positions.ptr);
+  auto upload_chunk_meta = [&](int32_t c_pos0, int32_t c_n, bool& out_use_mrope) -> LoomStatus {
     auto* h_pos = s.h_step_positions.as<int32_t>();
+    auto* h_rope_pos = has_vision_scratch ? s.h_step_rope_positions.as<int32_t>() : nullptr;
+    auto* h_mrope_pos = has_vision_scratch ? s.h_step_mrope_positions.as<int32_t>() : nullptr;
     auto* h_pk = s.h_step_pos_kvlen.as<int32_t>();
-    for (int32_t t = 0; t < c_n; ++t) h_pos[t] = c_pos0 + t;
+    out_use_mrope = false;
+    for (int32_t t = 0; t < c_n; ++t) {
+      h_pos[t] = c_pos0 + t;
+      if (has_vision_scratch) {
+        if (seq.has_vision()) {
+          int32_t p3[3];
+          seq.mrope_pos_for(c_pos0 + t, p3);
+          h_rope_pos[t] = p3[0];
+          h_mrope_pos[static_cast<size_t>(t) * 3ULL + 0] = p3[0];
+          h_mrope_pos[static_cast<size_t>(t) * 3ULL + 1] = p3[1];
+          h_mrope_pos[static_cast<size_t>(t) * 3ULL + 2] = p3[2];
+          if (p3[0] != p3[1] || p3[0] != p3[2]) out_use_mrope = true;
+        } else {
+          h_rope_pos[t] = c_pos0 + t;
+        }
+      }
+    }
     h_pk[0] = c_pos0;
     h_pk[1] = c_pos0 + c_n;
     h_pk[2] = 0;
     h_pk[3] = 0;
     if (loom_cuda_memcpy_h2d(compute_stream_, s.d_positions.ptr, h_pos, static_cast<size_t>(c_n) * 4) != 0 ||
+        (has_vision_scratch && loom_cuda_memcpy_h2d(compute_stream_, s.d_rope_positions.ptr, h_rope_pos,
+                                                    static_cast<size_t>(c_n) * 4) != 0) ||
+        (out_use_mrope && loom_cuda_memcpy_h2d(compute_stream_, s.d_mrope_positions.ptr, h_mrope_pos,
+                                               static_cast<size_t>(c_n) * 3ULL * 4ULL) != 0) ||
         loom_cuda_memcpy_h2d(compute_stream_, s.d_step_pos_kvlen.ptr, h_pk, 4 * sizeof(int32_t)) != 0) {
       return LOOM_ERR_CUDA;
     }
@@ -162,8 +189,10 @@ LoomStatus Hy4FlashModel::forward_seq_prefill_layer_major(SeqState& seq,
       const int32_t c_pos0 = pos0 + c_off;
       const int32_t c_new_kv = c_pos0 + c_n;
       const bool is_last_c = (c == C - 1);
-      LoomStatus cst = upload_chunk_meta(c_pos0, c_n);
+      bool c_use_mrope = false;
+      LoomStatus cst = upload_chunk_meta(c_pos0, c_n, c_use_mrope);
       if (cst != LOOM_OK) return cst;
+      const int32_t* c_mrope_ptr = c_use_mrope ? static_cast<const int32_t*>(s.d_mrope_positions.ptr) : nullptr;
       if (loom_cuda_memcpy_h2d(compute_stream_, s.d_residual.ptr,
                                h_res_all.data() + static_cast<size_t>(c_off) * res_tok_elems,
                                static_cast<size_t>(c_n) * res_tok_elems * sizeof(uint16_t)) != 0) {
@@ -176,11 +205,13 @@ LoomStatus Hy4FlashModel::forward_seq_prefill_layer_major(SeqState& seq,
         if (cst != LOOM_OK) return cst;
       }
       const uint64_t tp_a0 = profile_enabled_ ? pal::monotonic_ns() : 0;
-      if ((cst = run_mla_pre_proj(compute_stream_, lg, c_n, /*use_dual_qkv=*/false)) != LOOM_OK) return cst;
+      if ((cst = run_mla_pre_proj(compute_stream_, lg, c_n, /*use_dual_qkv=*/false,
+                                  d_rope_pos_ptr, c_mrope_ptr)) != LOOM_OK) return cst;
 
       if (lg.is_swa) {
-        if ((cst = run_kv_norm_rope_write(compute_stream_, lg, s.d_kv_a.ptr, d_pos_ptr, d_pos0_ptr,
-                                          c_n, seq.swa_ring_cap, seq.swa_kv_mxfp8[l].ptr, nullptr, nullptr)) != LOOM_OK ||
+        if ((cst = run_kv_norm_rope_write(compute_stream_, lg, s.d_kv_a.ptr, d_rope_pos_ptr, d_pos0_ptr,
+                                          c_n, seq.swa_ring_cap, seq.swa_kv_mxfp8[l].ptr, nullptr, nullptr,
+                                          c_mrope_ptr)) != LOOM_OK ||
             (cst = run_mla_dense_attn(compute_stream_, lg, s.d_q_abs.ptr, q_pe_ptr, d_pos_ptr, c_n,
                                       nullptr, c_new_kv, seq.swa_ring_cap, lg.sliding_window, nullptr,
                                       seq.swa_kv_mxfp8[l].ptr, nullptr, nullptr, s.d_out_lat.ptr)) != LOOM_OK) {
@@ -188,20 +219,26 @@ LoomStatus Hy4FlashModel::forward_seq_prefill_layer_major(SeqState& seq,
         }
       } else {
         auto& hpool = seq.hisparse[l];
-        if ((cst = run_kv_norm_rope_write(compute_stream_, lg, s.d_kv_a.ptr, d_pos_ptr, nullptr,
-                                          c_n, /*ring_cap=*/0, s.d_new_kv_mxfp8.ptr, nullptr, nullptr)) != LOOM_OK) {
+        if ((cst = run_kv_norm_rope_write(compute_stream_, lg, s.d_kv_a.ptr, d_rope_pos_ptr, nullptr,
+                                          c_n, /*ring_cap=*/0, s.d_new_kv_mxfp8.ptr, nullptr, nullptr,
+                                          c_mrope_ptr)) != LOOM_OK) {
           return cst;
         }
         if (!hpool.append_kv_mxfp8(compute_stream_, c_pos0, c_n, s.d_new_kv_mxfp8.ptr)) return LOOM_ERR_OOM_VRAM;
         if (lg.indexer.present) {
           const auto iv = lg.indexer.view();
+          std::vector<int32_t> c_grp_mrope;
+          const bool has_c_grp_mrope = build_indexer_group_mrope(
+              seq, c_pos0, c_n, cfg_.compressed_indexer_compress_ratio, c_grp_mrope);
           if (loom_cuda_gemm_bf16(compute_stream_, s.d_normed.ptr, iv.token_key_proj, nullptr,
                                   c_n, 128, D, 1.0f, 0.0f, s.d_idx_tok_k.ptr) != 0 ||
               loom_cuda_rmsnorm_bf16(compute_stream_, s.d_idx_tok_k.ptr, iv.token_key_norm,
                                      c_n, 128, cfg_.rms_norm_eps, s.d_idx_tok_k_norm.ptr) != 0 ||
               !hpool.update_indexer_groups(compute_stream_, c_pos0, c_n, s.d_idx_tok_k_norm.ptr, iv,
                                            cfg_.rms_norm_eps, lg.rope_theta,
-                                           s.d_idx_raw_groups.ptr, s.d_idx_grp_pos.ptr)) {
+                                           s.d_idx_raw_groups.ptr, s.d_idx_grp_pos.ptr,
+                                           has_c_grp_mrope ? c_grp_mrope.data() : nullptr,
+                                           cfg_.mrope_section[1], cfg_.mrope_section[2])) {
             return LOOM_ERR_CUDA;
           }
         }
@@ -217,7 +254,8 @@ LoomStatus Hy4FlashModel::forward_seq_prefill_layer_major(SeqState& seq,
                                                 /*allow_gpu_fastpath=*/kv_prefetch_enabled_,
                                                 /*warm_seed_last=*/(is_last_c && kv_prefetch_enabled_),
                                                 /*dfly_src_row0=*/c_n - 1, /*dfly_cnt=*/is_last_c ? 1 : 0,
-                                                /*dfly_dst_row=*/0, /*dfly_alloc_rows=*/1)) != LOOM_OK) {
+                                                /*dfly_dst_row=*/0, /*dfly_alloc_rows=*/1, nullptr,
+                                                d_rope_pos_ptr, c_mrope_ptr)) != LOOM_OK) {
           return cst;
         }
       }
@@ -455,6 +493,7 @@ LoomStatus Hy4FlashModel::forward_seq_prefill_layer_major(SeqState& seq,
 
   committed = true;
   seq.kv_len = pos0 + T_all;
+  seq.release_consumed_vision_embeddings();
   *out_pred_token = h_toks_ptr[0];
   return LOOM_OK;
 }

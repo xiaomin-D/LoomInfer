@@ -478,11 +478,16 @@ LoomStatus Hy4FlashModel::ensure_scratch(int32_t T) {
   const size_t max_sf = std::max(loom_cuda_nvfp4_sf_bytes(cap, D), loom_cuda_nvfp4_sf_bytes(cap, max_inter));
   const int32_t idx_h = cfg_.compressed_indexer_num_attention_heads;
   const int32_t idx_topk_w = (hisparse_group_budget_ + 1) * std::max(1, cfg_.compressed_indexer_compress_ratio);
+  const bool alloc_vision_scratch = vision_encoder_.loaded();
 
   auto& s = scratch_;
+  /* Invalidate cap_t BEFORE destructive reallocation so a mid-growth OOM can never leave a stale capacity! */
+  s.cap_t = 0;
   auto ok = [&](DevBuf& b, size_t n) { return b.alloc(n, &vram_used_bytes_); };
   if (!ok(s.d_token_ids, static_cast<size_t>(cap) * 4) ||
       !ok(s.d_positions, static_cast<size_t>(cap) * 4) ||
+      (alloc_vision_scratch && !ok(s.d_rope_positions, static_cast<size_t>(cap) * 4)) ||
+      (alloc_vision_scratch && !ok(s.d_mrope_positions, static_cast<size_t>(cap) * 3 * 4)) ||
       !ok(s.d_step_pos_kvlen, 4 * sizeof(int32_t)) ||
       !ok(s.d_residual, static_cast<size_t>(cap) * HC * D * 2) ||
       !ok(s.d_residual_tmp, static_cast<size_t>(cap) * HC * D * 2) ||
@@ -511,7 +516,7 @@ LoomStatus Hy4FlashModel::ensure_scratch(int32_t T) {
       !ok(s.d_idx_tok_k, static_cast<size_t>(cap) * 128 * 2) ||
       !ok(s.d_idx_tok_k_norm, static_cast<size_t>(cap) * 128 * 2) ||
       !ok(s.d_idx_raw_groups, static_cast<size_t>(cap + 16) * 128 * 2) ||
-      !ok(s.d_idx_grp_pos, static_cast<size_t>(cap + 4) * 4) ||
+      !ok(s.d_idx_grp_pos, static_cast<size_t>(cap + 4) * (alloc_vision_scratch ? 3ULL : 1ULL) * 4ULL) ||
       !ok(s.d_idx_q, static_cast<size_t>(cap) * idx_h * 128 * 2) ||
       !ok(s.d_idx_hw, static_cast<size_t>(cap) * idx_h * 4) ||
       !ok(s.d_idx_topk_log, static_cast<size_t>(cap) * idx_topk_w * 4) ||
@@ -543,6 +548,10 @@ LoomStatus Hy4FlashModel::ensure_scratch(int32_t T) {
   s.h_routed_lat_f32.ensure(static_cast<size_t>(cap) * cfg_.routed_expert_hidden_size * sizeof(double));
   s.h_step_tokens.ensure(static_cast<size_t>(cap) * sizeof(int32_t));
   s.h_step_positions.ensure(static_cast<size_t>(cap) * sizeof(int32_t));
+  if (alloc_vision_scratch) {
+    s.h_step_rope_positions.ensure(static_cast<size_t>(cap) * sizeof(int32_t));
+    s.h_step_mrope_positions.ensure(static_cast<size_t>(cap) * 3ULL * sizeof(int32_t));
+  }
   s.h_step_pos_kvlen.ensure(4 * sizeof(int32_t));
   if (s.d_tree_idx_tok_k.size() != active_num_layers_) {
     s.d_tree_idx_tok_k.resize(active_num_layers_);
@@ -737,7 +746,191 @@ LoomStatus Hy4FlashModel::ensure_sparse_prefill_kv_buf(int32_t new_kv, const blo
   return LOOM_OK;
 }
 
-LoomStatus Hy4FlashModel::run_mla_q_path(void* stream, const Hy4LayerGpu& lg, int32_t T) {
+LoomVisionConfig Hy4FlashModel::vision_config() const {
+  LoomVisionConfig out{};
+  out.struct_size = LOOM_VISION_CONFIG_V1_SIZE;
+  out.image_start_token_id = -1;
+  out.image_end_token_id = -1;
+  out.image_token_id = -1;
+  if (!vision_encoder_.loaded()) {
+    out.enabled = 0u;
+    return out;
+  }
+  const auto& vc = vision_encoder_.config();
+  out.enabled = 1u;
+  out.patch_size = static_cast<uint32_t>(vc.patch_size);
+  out.merge_size = static_cast<uint32_t>(vc.spatial_merge_size);
+  out.min_pixels = static_cast<uint32_t>(vc.min_pixels);
+  out.max_pixels = static_cast<uint32_t>(vc.max_pixels);
+  out.use_image_newline = vc.use_image_newline_token ? 1u : 0u;
+  out.image_start_token_id = vc.image_start_token_id;
+  out.image_end_token_id = vc.image_end_token_id;
+  out.image_token_id = vc.image_token_id;
+  return out;
+}
+
+LoomStatus Hy4FlashModel::set_sequence_images(uint64_t seq_id,
+                                              const LoomImageInput* images,
+                                              uint32_t num_images) {
+  auto it = seqs_.find(seq_id);
+  if (it == seqs_.end()) return LOOM_ERR_NOT_FOUND;
+  SeqState& seq = it->second;
+  if (seq.corrupt) return LOOM_ERR_SEQ_CORRUPT;
+  if (seq.kv_len != 0) return LOOM_ERR_INVALID_ARG;
+
+  if (num_images == 0u) {
+    seq.vision_spans.clear();
+    seq.mrope_position_delta = 0;
+    return LOOM_OK;
+  }
+  if (!images) return LOOM_ERR_INVALID_ARG;
+  if (!vision_encoder_.loaded()) return LOOM_ERR_UNSUPPORTED_MODEL;
+
+  const auto& vcfg = vision_encoder_.config();
+  uint64_t prev_end = 0;
+  uint64_t max_vit_vram = 0;
+  std::vector<vision::Hy4VisionImageGeometry> geoms(num_images);
+  for (uint32_t i = 0; i < num_images; ++i) {
+    const auto& img = images[i];
+    if (!img.rgb_bytes || img.width == 0u || img.height == 0u || img.num_tokens == 0u) {
+      return LOOM_ERR_INVALID_ARG;
+    }
+    const uint64_t span_begin = img.token_offset;
+    const uint64_t span_end = span_begin + static_cast<uint64_t>(img.num_tokens);
+    if (i > 0u && span_begin < prev_end) {
+      return LOOM_ERR_INVALID_ARG;
+    }
+    if (span_end > static_cast<uint64_t>(caps_.max_context_len) ||
+        span_end > static_cast<uint64_t>(INT32_MAX)) {
+      return LOOM_ERR_INVALID_ARG;
+    }
+    if (!vision::Hy4VisionEncoder::compute_image_geometry(img.width, img.height, vcfg, geoms[i]) ||
+        geoms[i].num_tokens != static_cast<int32_t>(img.num_tokens)) {
+      return LOOM_ERR_INVALID_ARG;
+    }
+    max_vit_vram = std::max(max_vit_vram, vision_encoder_.estimate_transient_vram_bytes(geoms[i]));
+    prev_end = span_end;
+  }
+
+  drain_pending_promote();
+  if (max_vit_vram > 0u) {
+    shuttle_.ensure_l1_capacity(max_vit_vram, memory::ObjectClass::kScratch,
+                                expert_cache_, compute_stream_, &vram_used_bytes_);
+    uint64_t free_vram = 0, total_vram = 0;
+    if (loom_cuda_mem_get_info(&free_vram, &total_vram) == 0 && total_vram > 0u && free_vram < max_vit_vram) {
+      set_last_error_detail("insufficient free GPU VRAM for transient vision encoder workspace");
+      return LOOM_ERR_OOM_VRAM;
+    }
+  }
+
+  std::vector<SeqState::VisionSpan> new_spans;
+  new_spans.reserve(num_images);
+  int32_t delta = 0;
+  for (uint32_t i = 0; i < num_images; ++i) {
+    const auto& img = images[i];
+    SeqState::VisionSpan sp{};
+    sp.token_offset = static_cast<int32_t>(img.token_offset);
+    sp.num_tokens = static_cast<int32_t>(img.num_tokens);
+    vision::Hy4VisionImageGeometry geom{};
+    const LoomStatus est = vision_encoder_.encode_image(
+        compute_stream_, img.rgb_bytes, img.width, img.height, hy4_ops_, sp.embeddings_bf16, geom);
+    if (est != LOOM_OK) return est;
+    if (geom.num_tokens != sp.num_tokens ||
+        sp.embeddings_bf16.size() != static_cast<size_t>(sp.num_tokens) * static_cast<size_t>(cfg_.hidden_size)) {
+      return LOOM_ERR_INTERNAL;
+    }
+    sp.grid_rows = geom.token_rows;
+    sp.grid_cols = geom.token_cols;
+    delta += std::max(sp.grid_rows, sp.grid_cols) - sp.num_tokens;
+    new_spans.push_back(std::move(sp));
+  }
+
+  seq.vision_spans = std::move(new_spans);
+  seq.mrope_position_delta = delta;
+  return LOOM_OK;
+}
+
+LoomStatus Hy4FlashModel::validate_vision_chunk(const SeqState& seq,
+                                                const int32_t* toks,
+                                                int32_t pos0,
+                                                int32_t T,
+                                                bool is_prefill,
+                                                bool emit_next) const {
+  if (!seq.has_vision()) return LOOM_OK;
+  const int32_t img_tok = cfg_.vision_cfg.image_token_id;
+  const int32_t chunk_end = pos0 + T;
+  for (const auto& sp : seq.vision_spans) {
+    const int32_t sp_end = sp.token_offset + sp.num_tokens;
+    if (!is_prefill) {
+      if (sp_end > pos0) {
+        return LOOM_ERR_INVALID_ARG;
+      }
+      continue;
+    }
+    const int32_t ov_beg = std::max(pos0, sp.token_offset);
+    const int32_t ov_end = std::min(chunk_end, sp_end);
+    for (int32_t p = ov_beg; p < ov_end; ++p) {
+      if (!toks || toks[p - pos0] != img_tok) {
+        return LOOM_ERR_INVALID_ARG;
+      }
+    }
+    if (emit_next && sp_end > chunk_end) {
+      return LOOM_ERR_INVALID_ARG;
+    }
+  }
+  return LOOM_OK;
+}
+
+LoomStatus Hy4FlashModel::inject_vision_embeddings(void* stream,
+                                                   const SeqState& seq,
+                                                   int32_t pos0,
+                                                   int32_t T,
+                                                   int32_t local_tok_off) {
+  if (!seq.has_vision() || T <= 0) return LOOM_OK;
+  const int32_t D = cfg_.hidden_size;
+  const int32_t HC = cfg_.hc_mult;
+  const int32_t chunk_end = pos0 + T;
+  for (const auto& sp : seq.vision_spans) {
+    if (sp.embeddings_bf16.empty()) continue;
+    const int32_t sp_end = sp.token_offset + sp.num_tokens;
+    const int32_t ov_beg = std::max(pos0, sp.token_offset);
+    const int32_t ov_end = std::min(chunk_end, sp_end);
+    if (ov_beg >= ov_end) continue;
+    const int32_t ov_n = ov_end - ov_beg;
+    const int32_t src_row = ov_beg - sp.token_offset;
+    const int32_t dst_row = local_tok_off + (ov_beg - pos0);
+    const size_t copy_bytes = static_cast<size_t>(ov_n) * static_cast<size_t>(D) * sizeof(uint16_t);
+    const uint16_t* src_ptr = sp.embeddings_bf16.data() + static_cast<size_t>(src_row) * static_cast<size_t>(D);
+    uint8_t* dst_res = static_cast<uint8_t*>(scratch_.d_residual.ptr) +
+                       static_cast<size_t>(dst_row) * static_cast<size_t>(HC) * static_cast<size_t>(D) * sizeof(uint16_t);
+    if (loom_cuda_memcpy_h2d(stream, scratch_.d_hidden.ptr, src_ptr, copy_bytes) != 0 ||
+        loom_cuda_broadcast_rows_ihc(stream, scratch_.d_hidden.ptr, ov_n, D, HC, dst_res) != 0) {
+      return LOOM_ERR_CUDA;
+    }
+  }
+  return LOOM_OK;
+}
+
+bool Hy4FlashModel::build_indexer_group_mrope(const SeqState& seq,
+                                              int32_t pos0,
+                                              int32_t num_tokens,
+                                              int32_t compress_ratio,
+                                              std::vector<int32_t>& out_pos3) const {
+  if (!seq.has_vision() || compress_ratio <= 0 || num_tokens <= 0) return false;
+  const int32_t old_groups = pos0 / compress_ratio;
+  const int32_t new_groups = (pos0 + num_tokens) / compress_ratio;
+  const int32_t n_new = new_groups - old_groups;
+  if (n_new <= 0) return false;
+  out_pos3.resize(static_cast<size_t>(n_new) * 3ULL);
+  for (int32_t i = 0; i < n_new; ++i) {
+    seq.mrope_pos_for((old_groups + i) * compress_ratio, out_pos3.data() + static_cast<size_t>(i) * 3ULL);
+  }
+  return true;
+}
+
+LoomStatus Hy4FlashModel::run_mla_q_path(void* stream, const Hy4LayerGpu& lg, int32_t T,
+                                         const int32_t* d_rope_pos,
+                                         const int32_t* d_mrope_pos3) {
   auto& s = scratch_;
   const int32_t H = lg.num_heads;
   const int32_t NOPE = lg.qk_nope_dim;
@@ -746,15 +939,25 @@ LoomStatus Hy4FlashModel::run_mla_q_path(void* stream, const Hy4LayerGpu& lg, in
   if (loom_cuda_rmsnorm_bf16(stream, s.d_q_a.ptr, lg.q_a_layernorm.ptr,
                              T, cfg_.q_lora_rank, cfg_.rms_norm_eps, s.d_q_c.ptr) != 0 ||
       run_dense_linear(stream, s.d_q_c.ptr, lg.q_b_proj, nullptr,
-                       T, H * QK, cfg_.q_lora_rank, 1.0f, 0.0f, s.d_q.ptr) != LOOM_OK ||
-      hy4_ops_->rope_interleaved_bf16(stream, s.d_q.ptr, static_cast<const int32_t*>(s.d_positions.ptr), T, H, QK, H * QK, NOPE, ROPE, lg.rope_theta) != 0 ||
-      run_kv_b_q_abs(stream, s.d_q.ptr, lg, T, s.d_q_abs.ptr) != LOOM_OK) {
+                       T, H * QK, cfg_.q_lora_rank, 1.0f, 0.0f, s.d_q.ptr) != LOOM_OK) {
+    return LOOM_ERR_CUDA;
+  }
+  const int32_t rope_rc = d_mrope_pos3
+      ? hy4_ops_->rope_mrope_interleaved_bf16(
+            stream, s.d_q.ptr, d_mrope_pos3, T, H, QK, H * QK, NOPE, ROPE,
+            cfg_.mrope_section[1], cfg_.mrope_section[2], lg.rope_theta)
+      : hy4_ops_->rope_interleaved_bf16(
+            stream, s.d_q.ptr, d_rope_pos ? d_rope_pos : static_cast<const int32_t*>(s.d_positions.ptr),
+            T, H, QK, H * QK, NOPE, ROPE, lg.rope_theta);
+  if (rope_rc != 0 || run_kv_b_q_abs(stream, s.d_q.ptr, lg, T, s.d_q_abs.ptr) != LOOM_OK) {
     return LOOM_ERR_CUDA;
   }
   return LOOM_OK;
 }
 
-LoomStatus Hy4FlashModel::run_mla_pre_proj(void* stream, const Hy4LayerGpu& lg, int32_t T, bool use_dual_qkv) {
+LoomStatus Hy4FlashModel::run_mla_pre_proj(void* stream, const Hy4LayerGpu& lg, int32_t T, bool use_dual_qkv,
+                                           const int32_t* d_rope_pos,
+                                           const int32_t* d_mrope_pos3) {
   auto& s = scratch_;
   const int32_t D = cfg_.hidden_size;
   const int32_t HC = cfg_.hc_mult;
@@ -777,7 +980,7 @@ LoomStatus Hy4FlashModel::run_mla_pre_proj(void* stream, const Hy4LayerGpu& lg, 
       return LOOM_ERR_CUDA;
     }
   }
-  return run_mla_q_path(stream, lg, T);
+  return run_mla_q_path(stream, lg, T, d_rope_pos, d_mrope_pos3);
 }
 
 LoomStatus Hy4FlashModel::run_linear_gate(void* stream,
@@ -900,12 +1103,24 @@ LoomStatus Hy4FlashModel::run_kv_norm_rope_write(void* stream,
                                                  int32_t ring_cap,
                                                  void* dst_mxfp8,
                                                  void* dst_kvc,
-                                                 void* dst_kpe) {
+                                                 void* dst_kpe,
+                                                 const int32_t* d_mrope_pos3) {
   const int32_t KV_RANK = cfg_.kv_lora_rank;
   const int32_t ROPE = lg.qk_rope_dim;
-  const int32_t rc = use_lowbit_kv_
-      ? hy4_ops_->kv_norm_rope_write_mxfp8_devpos(stream, d_kv_a, lg.kv_a_layernorm.ptr, d_pos, d_pos0, T, KV_RANK, ROPE, ring_cap, cfg_.rms_norm_eps, lg.rope_theta, dst_mxfp8)
-      : hy4_ops_->kv_norm_rope_write_devpos(stream, d_kv_a, lg.kv_a_layernorm.ptr, d_pos, d_pos0, T, KV_RANK, ROPE, cfg_.rms_norm_eps, lg.rope_theta, dst_kvc, dst_kpe);
+  int32_t rc = 0;
+  if (d_mrope_pos3) {
+    rc = use_lowbit_kv_
+        ? hy4_ops_->kv_norm_mrope_write_mxfp8_devpos(
+              stream, d_kv_a, lg.kv_a_layernorm.ptr, d_mrope_pos3, d_pos0, T, KV_RANK, ROPE, ring_cap,
+              cfg_.mrope_section[1], cfg_.mrope_section[2], cfg_.rms_norm_eps, lg.rope_theta, dst_mxfp8)
+        : hy4_ops_->kv_norm_mrope_write_devpos(
+              stream, d_kv_a, lg.kv_a_layernorm.ptr, d_mrope_pos3, d_pos0, T, KV_RANK, ROPE,
+              cfg_.mrope_section[1], cfg_.mrope_section[2], cfg_.rms_norm_eps, lg.rope_theta, dst_kvc, dst_kpe);
+  } else {
+    rc = use_lowbit_kv_
+        ? hy4_ops_->kv_norm_rope_write_mxfp8_devpos(stream, d_kv_a, lg.kv_a_layernorm.ptr, d_pos, d_pos0, T, KV_RANK, ROPE, ring_cap, cfg_.rms_norm_eps, lg.rope_theta, dst_mxfp8)
+        : hy4_ops_->kv_norm_rope_write_devpos(stream, d_kv_a, lg.kv_a_layernorm.ptr, d_pos, d_pos0, T, KV_RANK, ROPE, cfg_.rms_norm_eps, lg.rope_theta, dst_kvc, dst_kpe);
+  }
   return (rc == 0) ? LOOM_OK : LOOM_ERR_CUDA;
 }
 
@@ -964,9 +1179,12 @@ LoomStatus Hy4FlashModel::run_dsa_sparse_attend(void* stream,
                                                 int32_t dfly_cnt,
                                                 int32_t dfly_dst_row,
                                                 int32_t dfly_alloc_rows,
-                                                bool* out_dfly_captured) {
+                                                bool* out_dfly_captured,
+                                                const int32_t* d_rope_pos,
+                                                const int32_t* d_mrope_pos3) {
   auto& s = scratch_;
-  LoomStatus st = run_indexer_score_topk(stream, lg, hpool, d_q_c, d_normed, d_pos, T);
+  LoomStatus st = run_indexer_score_topk(stream, lg, hpool, d_q_c, d_normed, d_pos, T,
+                                         /*allow_elastic_shrink=*/true, d_rope_pos, d_mrope_pos3);
   if (st != LOOM_OK) return st;
 
   if (dfly_cnt > 0 && dfly_drafter_.loaded() &&
@@ -1109,6 +1327,8 @@ void Hy4FlashModel::reset_seq_state(SeqState& seq, bool apply_topic_decay) {
   seq.ema_accept_len = 0.0f;
   seq.cached_prefix_blocks = 0;
   seq.swa_valid_from_block = 0;
+  seq.vision_spans.clear();
+  seq.mrope_position_delta = 0;
   if (apply_topic_decay) {
     if (expert_cache_.used_slots() > 0 && expert_cache_.used_slots() == expert_cache_.capacity_slots()) {
       expert_cache_.apply_topic_decay(0.50f);
@@ -1157,7 +1377,9 @@ LoomStatus Hy4FlashModel::run_indexer_score_topk(void* stream,
                                                  const void* d_normed,
                                                  const int32_t* d_positions,
                                                  int32_t T,
-                                                 bool allow_elastic_shrink) {
+                                                 bool allow_elastic_shrink,
+                                                 const int32_t* d_rope_pos,
+                                                 const int32_t* d_mrope_pos3) {
   auto& s = scratch_;
   const auto iv = lg.indexer.view();
   const int32_t n_groups = hpool.num_complete_groups();
@@ -1187,8 +1409,17 @@ LoomStatus Hy4FlashModel::run_indexer_score_topk(void* stream,
     s.idx_scores_cap = ncap;
   }
   if (loom_cuda_gemm_bf16(stream, d_q_c, iv.query_proj, nullptr,
-                          T, iv.num_heads * 128, cfg_.q_lora_rank, 1.0f, 0.0f, s.d_idx_q.ptr) != 0 ||
-      hy4_ops_->rope_interleaved_bf16(stream, s.d_idx_q.ptr, d_positions, T, iv.num_heads, 128, iv.num_heads * 128, 64, 64, lg.rope_theta) != 0 ||
+                          T, iv.num_heads * 128, cfg_.q_lora_rank, 1.0f, 0.0f, s.d_idx_q.ptr) != 0) {
+    return LOOM_ERR_CUDA;
+  }
+  const int32_t q_rope_rc = d_mrope_pos3
+      ? hy4_ops_->rope_mrope_interleaved_bf16(
+            stream, s.d_idx_q.ptr, d_mrope_pos3, T, iv.num_heads, 128, iv.num_heads * 128, 64, 64,
+            cfg_.mrope_section[1], cfg_.mrope_section[2], lg.rope_theta)
+      : hy4_ops_->rope_interleaved_bf16(
+            stream, s.d_idx_q.ptr, d_rope_pos ? d_rope_pos : d_positions,
+            T, iv.num_heads, 128, iv.num_heads * 128, 64, 64, lg.rope_theta);
+  if (q_rope_rc != 0 ||
       loom_cuda_gemm_bf16_f32out(stream, d_normed, iv.head_weight_proj,
                                  T, iv.num_heads, cfg_.hidden_size, 1.0f, 0.0f,
                                  static_cast<float*>(s.d_idx_hw.ptr)) != 0 ||

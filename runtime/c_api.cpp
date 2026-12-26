@@ -142,6 +142,29 @@ static_assert(offsetof(LoomEffectiveConfig, struct_size) == 0 &&
                   offsetof(LoomEffectiveConfig, ram_budget_gib) == 40 &&
                   offsetof(LoomEffectiveConfig, dense_quant) == 48,
               "LoomEffectiveConfig offset mismatch");
+static_assert(sizeof(LoomVisionConfig) == 40 &&
+                  sizeof(LoomVisionConfig) >= LOOM_VISION_CONFIG_V1_SIZE &&
+                  alignof(LoomVisionConfig) == 4,
+              "LoomVisionConfig ABI mismatch");
+static_assert(offsetof(LoomVisionConfig, struct_size) == 0 &&
+                  offsetof(LoomVisionConfig, enabled) == 4 &&
+                  offsetof(LoomVisionConfig, patch_size) == 8 &&
+                  offsetof(LoomVisionConfig, merge_size) == 12 &&
+                  offsetof(LoomVisionConfig, min_pixels) == 16 &&
+                  offsetof(LoomVisionConfig, max_pixels) == 20 &&
+                  offsetof(LoomVisionConfig, use_image_newline) == 24 &&
+                  offsetof(LoomVisionConfig, image_start_token_id) == 28 &&
+                  offsetof(LoomVisionConfig, image_end_token_id) == 32 &&
+                  offsetof(LoomVisionConfig, image_token_id) == 36,
+              "LoomVisionConfig offset mismatch");
+static_assert(sizeof(LoomImageInput) == 24 && alignof(LoomImageInput) == 8,
+              "LoomImageInput ABI mismatch");
+static_assert(offsetof(LoomImageInput, rgb_bytes) == 0 &&
+                  offsetof(LoomImageInput, width) == 8 &&
+                  offsetof(LoomImageInput, height) == 12 &&
+                  offsetof(LoomImageInput, token_offset) == 16 &&
+                  offsetof(LoomImageInput, num_tokens) == 20,
+              "LoomImageInput offset mismatch");
 
 namespace {
 
@@ -796,6 +819,82 @@ LoomStatus loom_engine_get_effective_config(LoomEngineHandle handle, LoomEffecti
     std::memcpy(out_cfg, &handle->effective_config, copy_bytes);
     out_cfg->struct_size = static_cast<uint32_t>(copy_bytes);
     return LOOM_OK;
+  });
+}
+
+LoomStatus loom_engine_get_vision_config(LoomEngineHandle handle, LoomVisionConfig* out_cfg) {
+  return loom_ffi_guard("loom_engine_get_vision_config", [&]() -> LoomStatus {
+    if (!handle || !handle->model || !out_cfg) {
+      set_last_error("handle and out_cfg must be non-NULL");
+      return LOOM_ERR_INVALID_ARG;
+    }
+    if (out_cfg->struct_size < LOOM_VISION_CONFIG_V1_SIZE) {
+      set_last_errorf("LoomVisionConfig.struct_size too small: got %u, minimum %u",
+                      out_cfg->struct_size, LOOM_VISION_CONFIG_V1_SIZE);
+      return LOOM_ERR_INVALID_ARG;
+    }
+    LoomVisionConfig vcfg = handle->model->vision_config();
+    vcfg.struct_size = static_cast<uint32_t>(sizeof(LoomVisionConfig));
+    const size_t copy_bytes =
+        std::min<size_t>(static_cast<size_t>(out_cfg->struct_size), sizeof(LoomVisionConfig));
+    std::memcpy(out_cfg, &vcfg, copy_bytes);
+    out_cfg->struct_size = static_cast<uint32_t>(copy_bytes);
+    return LOOM_OK;
+  });
+}
+
+LoomStatus loom_seq_set_images(LoomEngineHandle handle,
+                               uint64_t seq_id,
+                               const LoomImageInput* images,
+                               uint32_t num_images) {
+  return loom_ffi_guard("loom_seq_set_images", [&]() -> LoomStatus {
+    if (!handle || !handle->model) {
+      set_last_error("handle must be non-NULL and initialized");
+      return LOOM_ERR_INVALID_ARG;
+    }
+    if (num_images > 0u && !images) {
+      set_last_error("images must be non-NULL when num_images > 0");
+      return LOOM_ERR_INVALID_ARG;
+    }
+    if (num_images == 0u && images != nullptr) {
+      set_last_error("images must be NULL when num_images == 0");
+      return LOOM_ERR_INVALID_ARG;
+    }
+    const uint32_t max_ctx = handle->model->capabilities().max_context_len;
+    uint64_t prev_end = 0u;
+    for (uint32_t i = 0u; i < num_images; ++i) {
+      const LoomImageInput& img = images[i];
+      if (!img.rgb_bytes || img.width == 0u || img.height == 0u || img.num_tokens == 0u) {
+        set_last_errorf("images[%u] has null buffer or zero width/height/num_tokens", i);
+        return LOOM_ERR_INVALID_ARG;
+      }
+      if (img.width > 65536u || img.height > 65536u ||
+          static_cast<uint64_t>(img.width) * static_cast<uint64_t>(img.height) > (1ULL << 26)) {
+        set_last_errorf("images[%u] dimensions %ux%u exceed safe pixel cap", i, img.width, img.height);
+        return LOOM_ERR_INVALID_ARG;
+      }
+      const uint64_t start = static_cast<uint64_t>(img.token_offset);
+      const uint64_t end = start + static_cast<uint64_t>(img.num_tokens);
+      if (i > 0u && start < prev_end) {
+        set_last_errorf("images[%u] token_offset %u overlaps or is unsorted relative to previous end %llu",
+                        i, img.token_offset, static_cast<unsigned long long>(prev_end));
+        return LOOM_ERR_INVALID_ARG;
+      }
+      if (max_ctx > 0u && end > static_cast<uint64_t>(max_ctx)) {
+        set_last_errorf("images[%u] token range [%u, %llu) exceeds max_context_len %u",
+                        i, img.token_offset, static_cast<unsigned long long>(end), max_ctx);
+        return LOOM_ERR_INVALID_ARG;
+      }
+      prev_end = end;
+    }
+    handle->bind_device();
+    handle->maybe_pin_driver_thread();
+    handle->model->clear_last_error_detail();
+    const LoomStatus st = handle->model->set_sequence_images(seq_id, images, num_images);
+    if (st != LOOM_OK && handle->model->last_error_detail()[0] != '\0') {
+      set_last_error(handle->model->last_error_detail());
+    }
+    return st;
   });
 }
 

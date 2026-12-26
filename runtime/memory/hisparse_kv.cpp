@@ -518,7 +518,9 @@ bool HiSparseKvPool::append_kv(void* stream, int32_t pos0, int32_t num_tokens,
 bool HiSparseKvPool::update_indexer_groups(void* stream, int32_t pos0, int32_t num_tokens,
                                            const void* d_tok_keys_bf16, const CompressedIndexerWeightsView& w,
                                            float eps, float rope_theta,
-                                           void* d_raw_groups_scratch, void* d_group_pos_scratch) {
+                                           void* d_raw_groups_scratch, void* d_group_pos_scratch,
+                                           const int32_t* h_grp_mrope_pos3_opt,
+                                           int32_t mrope_s1, int32_t mrope_s2) {
   if (!initialized_ || pos0 < 0 || num_tokens <= 0 || !d_tok_keys_bf16) return false;
   const int32_t R = compress_ratio_;
   const int32_t old_groups = pos0 / R, old_tail = pos0 % R;
@@ -549,25 +551,47 @@ bool HiSparseKvPool::update_indexer_groups(void* stream, int32_t pos0, int32_t n
       return false;
     }
 
-    const int32_t need_grp = old_groups + n_new_groups;
-    if (h_tmp_grp_pos_cap_ < need_grp) {
-      if (host_[kHTmpGrpPos].pinned && loom_cuda_stream_sync(stream) != 0) return false;
-      const int32_t ncap = std::max<int32_t>(need_grp * 2, 2048);
-      if (!alloc_host(host_[kHTmpGrpPos], static_cast<size_t>(ncap) * sizeof(int32_t))) return false;
-      auto* h_all = reinterpret_cast<int32_t*>(host_[kHTmpGrpPos].data());
-      for (int32_t g = 0; g < ncap; ++g) h_all[g] = g * R;
-      h_tmp_grp_pos_cap_ = ncap;
-    }
-    const auto* h_grp_pos = reinterpret_cast<const int32_t*>(host_[kHTmpGrpPos].data()) + old_groups;
-    if (loom_cuda_memcpy_h2d(stream, d_group_pos_scratch, h_grp_pos,
-                             static_cast<size_t>(n_new_groups) * sizeof(int32_t)) != 0) {
-      return false;
-    }
-
     if (!hy4_ops_) return false;
-    const int32_t pool_rc = lowbit_mxfp8_
-        ? hy4_ops_->indexer_pool_groups_mxfp4(stream, d_raw_groups_scratch, w.key_val_proj, w.key_gate_proj, w.intra_group_ape, w.key_norm, static_cast<const int32_t*>(d_group_pos_scratch), n_new_groups, R, eps, rope_theta, ptr_off(dev_[kGroupFp4].ptr, static_cast<size_t>(old_groups) * LOOM_IDX_MXFP4_DATA_BYTES), ptr_off(dev_[kGroupUe].ptr, static_cast<size_t>(old_groups) * LOOM_IDX_MXFP4_SCALE_BYTES))
-        : hy4_ops_->indexer_pool_groups_bf16(stream, d_raw_groups_scratch, w.key_val_proj, w.key_gate_proj, w.intra_group_ape, w.key_norm, static_cast<const int32_t*>(d_group_pos_scratch), n_new_groups, R, eps, rope_theta, ptr_off(dev_[kGroupKeys].ptr, static_cast<size_t>(old_groups) * row_bytes));
+    int32_t pool_rc = 0;
+    if (h_grp_mrope_pos3_opt) {
+      if (hy4_ops_->struct_size < LOOM_EXT_HY4_V2_VISION_SIZE ||
+          !hy4_ops_->indexer_pool_groups_mrope_bf16 ||
+          !hy4_ops_->indexer_pool_groups_mrope_mxfp4) {
+        return false;
+      }
+      if (loom_cuda_memcpy_h2d(stream, d_group_pos_scratch, h_grp_mrope_pos3_opt,
+                               static_cast<size_t>(n_new_groups) * 3ULL * sizeof(int32_t)) != 0) {
+        return false;
+      }
+      pool_rc = lowbit_mxfp8_
+          ? hy4_ops_->indexer_pool_groups_mrope_mxfp4(
+                stream, d_raw_groups_scratch, w.key_val_proj, w.key_gate_proj, w.intra_group_ape, w.key_norm,
+                static_cast<const int32_t*>(d_group_pos_scratch), n_new_groups, R, mrope_s1, mrope_s2, eps, rope_theta,
+                ptr_off(dev_[kGroupFp4].ptr, static_cast<size_t>(old_groups) * LOOM_IDX_MXFP4_DATA_BYTES),
+                ptr_off(dev_[kGroupUe].ptr, static_cast<size_t>(old_groups) * LOOM_IDX_MXFP4_SCALE_BYTES))
+          : hy4_ops_->indexer_pool_groups_mrope_bf16(
+                stream, d_raw_groups_scratch, w.key_val_proj, w.key_gate_proj, w.intra_group_ape, w.key_norm,
+                static_cast<const int32_t*>(d_group_pos_scratch), n_new_groups, R, mrope_s1, mrope_s2, eps, rope_theta,
+                ptr_off(dev_[kGroupKeys].ptr, static_cast<size_t>(old_groups) * row_bytes));
+    } else {
+      const int32_t need_grp = old_groups + n_new_groups;
+      if (h_tmp_grp_pos_cap_ < need_grp) {
+        if (host_[kHTmpGrpPos].pinned && loom_cuda_stream_sync(stream) != 0) return false;
+        const int32_t ncap = std::max<int32_t>(need_grp * 2, 2048);
+        if (!alloc_host(host_[kHTmpGrpPos], static_cast<size_t>(ncap) * sizeof(int32_t))) return false;
+        auto* h_all = reinterpret_cast<int32_t*>(host_[kHTmpGrpPos].data());
+        for (int32_t g = 0; g < ncap; ++g) h_all[g] = g * R;
+        h_tmp_grp_pos_cap_ = ncap;
+      }
+      const auto* h_grp_pos = reinterpret_cast<const int32_t*>(host_[kHTmpGrpPos].data()) + old_groups;
+      if (loom_cuda_memcpy_h2d(stream, d_group_pos_scratch, h_grp_pos,
+                               static_cast<size_t>(n_new_groups) * sizeof(int32_t)) != 0) {
+        return false;
+      }
+      pool_rc = lowbit_mxfp8_
+          ? hy4_ops_->indexer_pool_groups_mxfp4(stream, d_raw_groups_scratch, w.key_val_proj, w.key_gate_proj, w.intra_group_ape, w.key_norm, static_cast<const int32_t*>(d_group_pos_scratch), n_new_groups, R, eps, rope_theta, ptr_off(dev_[kGroupFp4].ptr, static_cast<size_t>(old_groups) * LOOM_IDX_MXFP4_DATA_BYTES), ptr_off(dev_[kGroupUe].ptr, static_cast<size_t>(old_groups) * LOOM_IDX_MXFP4_SCALE_BYTES))
+          : hy4_ops_->indexer_pool_groups_bf16(stream, d_raw_groups_scratch, w.key_val_proj, w.key_gate_proj, w.intra_group_ape, w.key_norm, static_cast<const int32_t*>(d_group_pos_scratch), n_new_groups, R, eps, rope_theta, ptr_off(dev_[kGroupKeys].ptr, static_cast<size_t>(old_groups) * row_bytes));
+    }
     if (pool_rc != 0) return false;
 
     if (new_tail > 0 &&

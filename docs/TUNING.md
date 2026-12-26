@@ -48,7 +48,7 @@ corresponding CLI flags are omitted:
 | `LOOM_CORS_ALLOW_ORIGIN` | `--cors-allow-origin` | *(unset / off)* | Comma-separated CORS origin allowlist. |
 | `LOOM_ALLOWED_HOSTS` | `--allowed-hosts` | *(localhost only)* | Comma-separated extra allowed `Host` header values. |
 
-## Tier 1: Stable (TOML + Supported Runtime Env) (38)
+## Tier 1: Stable (TOML + Supported Runtime Env) (39)
 
 User-facing runtime configuration backed by `loom.toml` and/or supported environment overrides.
 
@@ -69,6 +69,7 @@ User-facing runtime configuration backed by `loom.toml` and/or supported environ
 | `LOOM_HOTSET_PATH` | `shuttle` | `auto` | — | Explicit file path for persistent expert hotset profile. |
 | `LOOM_HY4_DFLY2` | `hy4` | `1` | `hy4.dfly2` | Enable Hy4-Flash DFly2 speculative drafter (`0` disables). |
 | `LOOM_HY4_LOWBIT_KV` | `hy4` | `1` | `hy4.lowbit_kv` | Enable OCP MXFP8 KV cache compression for Hy4-Flash. |
+| `LOOM_HY4_VISION` | `hy4` | `1` | `hy4.vision` | Enable native Hy4/Hy4.1-Flash multimodal vision tower (`0` disables vision weight loading). |
 | `LOOM_L2_EXPERT_GIB` | `shuttle` | `auto` | — | Explicit L2 pinned host RAM budget in GiB for MoE experts. |
 | `LOOM_L3_CACHE_DIR` | `shuttle` | *(empty)* | `shuttle.l3_cache_dir` | Directory for persistent L3 Radix KV cache and expert profile files. |
 | `LOOM_L3_IO_THREADS` | `shuttle` | `auto` | — | Number of O_DIRECT worker threads (1..32) for Shuttle L3 NVMe expert reads. |

@@ -13,6 +13,7 @@ futures-core = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
+image = { workspace = true }
 loom-common = { path = "../common" }
 loom-ffi = { path = "../ffi" }
 loom-scheduler = { path = "../scheduler" }

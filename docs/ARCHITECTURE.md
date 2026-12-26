@@ -21,9 +21,9 @@ LoomInfer/
 │   ├── api/                    #   loom-server: HTTP/1.1 + SSE (axum/tokio), OpenAI / Responses / Anthropic, /metrics, /system, /hardware
 │   ├── scheduler/              #   Deterministic FSM, unified mixed batching, adaptive speculative draft K
 │   ├── tokenizer/              #   Native HF BPE (O(N log N) heap merge), ChatDialect registry & stream parser, JSON-Schema DFA
-│   └── ffi/                    #   Safe FFI bindings over pure-C11 runtime/include/loom.h (ABI v3)
+│   └── ffi/                    #   Safe FFI bindings over pure-C11 runtime/include/loom.h (ABI v4)
 ├── runtime/                    # Layer 2: C++20 heterogeneous runtime -> libloom_runner (sealed LOOM_API C11 exports)
-│   ├── include/loom.h          #   Component-owned pure-C11 engine ABI v3 (96B LoomEngineConfig, typed overrides, 1 FFI call/step)
+│   ├── include/loom.h          #   Component-owned pure-C11 engine ABI v4 (96B LoomEngineConfig, typed overrides, 1 FFI call/step)
 │   ├── c_api.cpp               #   C ABI entry points, exception firewall, architecture dispatch
 │   ├── execution/              #   Shared CPU/GPU-agnostic primitives: workspace.hpp (WorkspaceLedger), moe_executor.hpp
 │   ├── memory/                 #   ShuttlePaging (L1/L2/L3), ShuttleKvPool, HiSparseKv, RadixCache, kv_prefix_cache.hpp, cache_paths.cpp, pal_posix.cpp
@@ -54,7 +54,7 @@ runtime/    ──calls──▶  kernels/include/*.h     ──implemented by�
 ```
 
 - **Zero GPU SDK leakage in `runtime/`**: No `<cuda*>`, `<cutlass*>`, `<Metal*>`, or OS `#ifdef __APPLE__/__linux__/_WIN32` outside `runtime/memory/pal_posix.cpp` (enforced by `scripts/perf_lint.py`).
-- **Sealed dynamic symbol boundaries**: `libloom_runner.{so,dylib}` exports only its `LOOM_API` C11 entry points (`LOOM_ABI_VERSION = 3`); `libloom_device_ops.{so,dylib}` exports only its core runtime/primitive C11 symbols plus the three optional per-model extension table queries (`loom_dev_get_ext_{hy4,dsv41,qwen4}`) backed by C11 POD descriptors; `libloom_cpu_ops` seals strictly to `loom_cpu_*`.
+- **Sealed dynamic symbol boundaries**: `libloom_runner.{so,dylib}` exports only its `LOOM_API` C11 entry points (`LOOM_ABI_VERSION = 4`); `libloom_device_ops.{so,dylib}` exports only its core runtime/primitive C11 symbols plus the three optional per-model extension table queries (`loom_dev_get_ext_{hy4,dsv41,qwen4}`) backed by C11 POD descriptors; `libloom_cpu_ops` seals strictly to `loom_cpu_*`.
 - **Fast incremental iteration**: Control-plane, scheduler, or model-graph edits rebuild `libloom_runner` without recompiling CUDA/CUTLASS or Metal kernels.
 - **Standalone `kernels/`**: Independently buildable (`cmake -S kernels`) and exportable via `find_package(LoomKernel)` (`LoomKernel::device_ops`, `LoomKernel::cpu_ops`) with zero upward dependencies on `runtime/`.
 - **Converged configuration & drift checks**: All runtime knobs parse once and validate fail-fast at engine initialization into `TuningConfig` (`CLI > OS Env > loom.toml > Auto`, passed directly through `LoomEngineConfig` with zero `setenv`/`env::set_var`); `scripts/perf_lint.py` guards C11 headers, platform isolation, Rust panic/env hygiene, `kernel_env_*` registration, and `docs/TUNING.md` registry parity.

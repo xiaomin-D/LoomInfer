@@ -88,6 +88,7 @@ if(LOOM_ENABLE_CUDA AND CMAKE_CUDA_COMPILER)
     csrc/dsv41/dsv41_quant_gemm.cu
     csrc/dsv41/dsv41_mhc_engram_gate.cu
     csrc/dsv41/dsv41_csa2_attn.cu
+    csrc/hy4/hy4_vision.cu
     csrc/muse/muse_ops.cu
   )
   find_package(CUDAToolkit REQUIRED)

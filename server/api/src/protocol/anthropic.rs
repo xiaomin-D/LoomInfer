@@ -7,6 +7,7 @@ use crate::protocol::wire::{
     ReasoningControlsWire, ResponseFormatWire, SamplingWire, StopWire, ToolArgumentsWire,
     ToolChoice, ToolChoiceWire, ToolNamespaceWire,
 };
+use crate::vision::{format_image_sentinel, new_image_sentinel_prefix, RawImageInput};
 use loom_common::{SamplingParams, PREFIX_BLOCK_TOKENS};
 use loom_ffi::PrefixRetention;
 use loom_scheduler::FinishReason;
@@ -22,6 +23,8 @@ use serde_json::{Map, Value};
 pub(crate) struct AnthropicMessagesRequest {
     pub model: String,
     pub messages: Vec<ChatMessage>,
+    pub images: Vec<RawImageInput>,
+    pub image_sentinel_prefix: String,
     pub tools: Vec<ToolDefinition>,
     pub max_tokens: usize,
     pub sampling: SamplingParams,
@@ -70,9 +73,19 @@ impl AnthropicUsage {
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+enum AnthropicImageSourceWire {
+    Base64 { media_type: String, data: String },
+    Url { url: String },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 enum AnthropicTypedBlockWire {
     Text {
         text: String,
+    },
+    Image {
+        source: AnthropicImageSourceWire,
     },
     Thinking {
         thinking: String,
@@ -198,6 +211,8 @@ pub(crate) fn parse_anthropic_messages_request(
         .to_string();
 
     let mut messages: Vec<ChatMessage> = Vec::new();
+    let mut images: Vec<RawImageInput> = Vec::new();
+    let mut image_sentinel_prefix = String::new();
     if let Some(sys_wire) = raw.system {
         let sys = sys_wire.into_text(ObjectContentPolicy::Reject, "\n\n")?;
         if !sys.is_empty() {
@@ -258,6 +273,11 @@ pub(crate) fn parse_anthropic_messages_request(
                                         "tool_result block is not allowed in assistant messages",
                                     ));
                                 }
+                                AnthropicTypedBlockWire::Image { .. } => {
+                                    return Err(ProtocolError::invalid(
+                                        "image block is not allowed in assistant messages",
+                                    ));
+                                }
                             },
                         }
                     }
@@ -278,6 +298,34 @@ pub(crate) fn parse_anthropic_messages_request(
                             AnthropicContentBlockWire::Text(s) => text_parts.push(s),
                             AnthropicContentBlockWire::Typed(blk) => match *blk {
                                 AnthropicTypedBlockWire::Text { text } => text_parts.push(text),
+                                AnthropicTypedBlockWire::Image { source } => {
+                                    if role != ChatRole::User {
+                                        return Err(ProtocolError::invalid(
+                                            "image content blocks are only supported in user messages",
+                                        ));
+                                    }
+                                    if images.len() >= crate::vision::MAX_IMAGES_PER_REQUEST {
+                                        return Err(ProtocolError::invalid(format!(
+                                            "request exceeds maximum of {} images",
+                                            crate::vision::MAX_IMAGES_PER_REQUEST
+                                        )));
+                                    }
+                                    if image_sentinel_prefix.is_empty() {
+                                        image_sentinel_prefix = new_image_sentinel_prefix();
+                                    }
+                                    let idx = images.len();
+                                    let raw_img = match source {
+                                        AnthropicImageSourceWire::Base64 { media_type, data } => {
+                                            RawImageInput::Base64 { media_type, data }
+                                        }
+                                        AnthropicImageSourceWire::Url { url } => {
+                                            RawImageInput::DataUrl(url)
+                                        }
+                                    };
+                                    images.push(raw_img);
+                                    text_parts
+                                        .push(format_image_sentinel(&image_sentinel_prefix, idx));
+                                }
                                 AnthropicTypedBlockWire::ToolResult {
                                     tool_use_id,
                                     is_error,
@@ -392,6 +440,8 @@ pub(crate) fn parse_anthropic_messages_request(
     Ok(AnthropicMessagesRequest {
         model,
         messages,
+        images,
+        image_sentinel_prefix,
         tools,
         max_tokens,
         sampling,
