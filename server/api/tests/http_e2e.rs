@@ -14,6 +14,7 @@ use loom_server::protocol::responses::ResponseStore;
 use loom_server::protocol::unix_timestamp_secs;
 use loom_server::routes::build_router;
 use loom_server::telemetry::{HardwareProbe, RuntimeStats, ServerRuntimeMeta};
+use loom_server::vision::VisionAdmissionPool;
 use loom_server::worker::spawn_engine_worker;
 use loom_tokenizer::Tokenizer;
 use serde::de::IgnoredAny;
@@ -87,6 +88,7 @@ impl TestServer {
             runtime_stats: RuntimeStats::new(),
             hardware: hardware.clone(),
             response_store: ResponseStore::new(),
+            vision_pool: VisionAdmissionPool::default(),
             shutdown_rx,
         };
         Self {

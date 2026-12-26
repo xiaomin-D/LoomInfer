@@ -20,7 +20,7 @@ use crate::protocol::openai::{
 };
 use crate::protocol::responses::{
     build_responses_payload, parse_responses_request, ResponsesReplyContent, ResponsesSseEmitter,
-    ResponsesUsage, StoredResponse,
+    ResponsesUsage, StoredResponse, MAX_SINGLE_RESPONSE_IMAGE_BYTES,
 };
 use crate::protocol::wire::MaxTokensRequirement;
 use crate::protocol::{
@@ -30,6 +30,11 @@ use crate::protocol::{
 use crate::telemetry::{
     build_system_response, format_metrics_prometheus, MetricsResponse, RequestRecord,
     SystemResponseInput,
+};
+use crate::vision::{
+    decode_all_images_with_pool, new_image_sentinel_prefix, remap_image_sentinels,
+    splice_vision_prompt_tokens, strip_image_sentinels, RawImageInput, VisionError,
+    MAX_IMAGES_PER_REQUEST,
 };
 use crate::worker::{StreamEvent, TokenLogprobInfo, WorkerError, WorkerHandle};
 use axum::body::Body;
@@ -43,7 +48,7 @@ use bytes::Bytes;
 use futures_core::Stream;
 use loom_common::{compute_prefix_block_hashes, SamplingParams, PREFIX_BLOCK_TOKENS};
 use loom_ffi::{LoomModelCapabilities, PrefixRetention};
-use loom_scheduler::{FinishReason, RequestParams};
+use loom_scheduler::{FinishReason, RequestParams, ScheduledImage};
 use loom_tokenizer::{
     ChatDelta, ChatMessage, ChatRole, ChatStreamParser, ChatTemplateOptions, CompiledSchema,
     ReasoningEffort, Tokenizer, ToolCall, ToolDefinition,
@@ -133,9 +138,17 @@ async fn fallback_method_not_allowed(uri: Uri) -> Response {
 fn map_submit_error(path: &str, err: WorkerError) -> Response {
     match err {
         WorkerError::InvalidRequest(_) => bad_request(path, &err.to_string()),
-        WorkerError::ShutDown | WorkerError::ClosedBeforeAccept | WorkerError::NotRunning => {
-            service_unavailable(path, &err.to_string())
-        }
+        WorkerError::ShutDown
+        | WorkerError::ClosedBeforeAccept
+        | WorkerError::NotRunning
+        | WorkerError::Overloaded => service_unavailable(path, &err.to_string()),
+    }
+}
+
+fn vision_error_response(path: &str, err: VisionError) -> Response {
+    match err {
+        VisionError::Invalid(e) => bad_request(path, &e.to_string()),
+        VisionError::Overloaded(msg) => service_unavailable(path, &msg),
     }
 }
 
@@ -382,17 +395,58 @@ pub fn clamp_max_tokens_to_context(
     requested.min(remaining)
 }
 
-fn encode_chat_prompt_tokens(
+async fn encode_chat_prompt_and_images_unchecked(
     ctx: &ServerContext,
     messages: &[ChatMessage],
     tools: &[ToolDefinition],
     reasoning_effort: ReasoningEffort,
-) -> Result<Vec<i32>, ProtocolError> {
+    raw_images: Vec<RawImageInput>,
+    sentinel_prefix: &str,
+) -> Result<(Vec<i32>, Vec<ScheduledImage>), VisionError> {
     let tok = ctx.worker.tokenizer();
     let formatted = format_chat_prompt(tok, messages, tools, reasoning_effort);
-    let tokens = tok.encode_i32(&formatted, false);
+    if raw_images.is_empty() {
+        return Ok((tok.encode_i32(&formatted, false), Vec::new()));
+    }
+    let vision_cfg = ctx.worker.vision_config();
+    if !vision_cfg.is_enabled() {
+        return Err(ProtocolError::invalid("active model does not support image inputs").into());
+    }
+    let _decode_permit = ctx.vision_pool.acquire_decode_permit().await?;
+    let pool = ctx.vision_pool.clone();
+    let decoded = tokio::task::spawn_blocking(move || {
+        decode_all_images_with_pool(&raw_images, &vision_cfg, Some(&pool))
+    })
+    .await
+    .map_err(|e| VisionError::Overloaded(format!("image decoding worker failed: {e}")))??;
+    Ok(splice_vision_prompt_tokens(
+        &formatted,
+        tok,
+        decoded,
+        &vision_cfg,
+        sentinel_prefix,
+    )?)
+}
+
+async fn encode_multimodal_chat_prompt(
+    ctx: &ServerContext,
+    messages: &[ChatMessage],
+    tools: &[ToolDefinition],
+    reasoning_effort: ReasoningEffort,
+    raw_images: Vec<RawImageInput>,
+    sentinel_prefix: &str,
+) -> Result<(Vec<i32>, Vec<ScheduledImage>), VisionError> {
+    let (tokens, scheduled_images) = encode_chat_prompt_and_images_unchecked(
+        ctx,
+        messages,
+        tools,
+        reasoning_effort,
+        raw_images,
+        sentinel_prefix,
+    )
+    .await?;
     validate_prompt_tokens(&tokens, &ctx.worker.capabilities())?;
-    Ok(tokens)
+    Ok((tokens, scheduled_images))
 }
 
 fn build_request_params(
@@ -415,6 +469,14 @@ fn build_request_params(
     params.eos_token_ids = tok.stop_token_ids();
     params.stop_sequences = stop_sequences;
     params
+}
+
+fn attach_scheduled_images(params: &mut RequestParams, images: Vec<ScheduledImage>) {
+    if !images.is_empty() {
+        params.images = images;
+        params.prefix_hashes.clear();
+        params.keep_as_prefix = false;
+    }
 }
 
 fn log_generation(
@@ -1078,19 +1140,23 @@ async fn handle_chat_completions(State(ctx): State<ServerContext>, body: Body) -
     };
 
     let tok = ctx.worker.tokenizer();
-    let prompt_tokens = match encode_chat_prompt_tokens(
+    let (prompt_tokens, scheduled_images) = match encode_multimodal_chat_prompt(
         &ctx,
         &parsed.messages,
         &parsed.tools,
         parsed.reasoning_effort,
-    ) {
-        Ok(t) => t,
-        Err(err) => return bad_request(path, &err.to_string()),
+        parsed.images,
+        &parsed.image_sentinel_prefix,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => return vision_error_response(path, err),
     };
 
     let prompt_n_init = prompt_tokens.len();
     let max_ctx = ctx.worker.capabilities().max_context_len;
-    let params = build_request_params(
+    let mut params = build_request_params(
         tok,
         prompt_tokens,
         parsed.max_tokens,
@@ -1098,6 +1164,7 @@ async fn handle_chat_completions(State(ctx): State<ServerContext>, body: Body) -
         parsed.sampling,
         parsed.stop,
     );
+    attach_scheduled_images(&mut params, scheduled_images);
 
     let dialect_kind = tok.dialect_kind();
     let has_schema = compiled_schema.is_some();
@@ -1445,6 +1512,12 @@ async fn handle_responses(State(ctx): State<ServerContext>, body: Body) -> Respo
         let Some(prev) = ctx.response_store.get(prev_id) else {
             return bad_request(path, &format!("previous_response_id not found: {prev_id}"));
         };
+        if prev.images_omitted {
+            return bad_request(
+                path,
+                "cannot chain previous_response_id across a multimodal turn whose images were not retained in memory",
+            );
+        }
         // Per the Responses API specification, prior `instructions` are not inherited
         // across turns chained via `previous_response_id`.
         let mut combined = prev.messages;
@@ -1462,6 +1535,38 @@ async fn handle_responses(State(ctx): State<ServerContext>, body: Body) -> Respo
             let new_sys = new_msgs.remove(0);
             combined.insert(0, new_sys);
         }
+        if !prev.images.is_empty() || !parsed.images.is_empty() {
+            let total_imgs = prev.images.len().saturating_add(parsed.images.len());
+            if total_imgs > MAX_IMAGES_PER_REQUEST {
+                return bad_request(
+                    path,
+                    &format!(
+                        "chained Responses conversation contains {total_imgs} images, exceeding maximum of {MAX_IMAGES_PER_REQUEST}"
+                    ),
+                );
+            }
+            let unified_prefix = new_image_sentinel_prefix();
+            if let Err(err) = remap_image_sentinels(
+                &mut combined,
+                &prev.image_sentinel_prefix,
+                &unified_prefix,
+                0,
+            ) {
+                return bad_request(path, &err.to_string());
+            }
+            if let Err(err) = remap_image_sentinels(
+                &mut new_msgs,
+                &parsed.image_sentinel_prefix,
+                &unified_prefix,
+                prev.images.len(),
+            ) {
+                return bad_request(path, &err.to_string());
+            }
+            let mut combined_images = prev.images;
+            combined_images.extend(parsed.images);
+            parsed.images = combined_images;
+            parsed.image_sentinel_prefix = unified_prefix;
+        }
         combined.extend(new_msgs);
         parsed.messages = combined;
     }
@@ -1471,19 +1576,36 @@ async fn handle_responses(State(ctx): State<ServerContext>, body: Body) -> Respo
     };
 
     let tok = ctx.worker.tokenizer();
-    let prompt_tokens = match encode_chat_prompt_tokens(
+    let raw_images = std::mem::take(&mut parsed.images);
+    let (retained_images, retained_images_omitted) = if parsed.store && !raw_images.is_empty() {
+        let total_raw_bytes: usize = raw_images.iter().fold(0usize, |acc, img| {
+            acc.saturating_add(img.approx_wire_bytes())
+        });
+        if total_raw_bytes <= MAX_SINGLE_RESPONSE_IMAGE_BYTES {
+            (raw_images.clone(), false)
+        } else {
+            (Vec::new(), true)
+        }
+    } else {
+        (Vec::new(), false)
+    };
+    let (prompt_tokens, scheduled_images) = match encode_multimodal_chat_prompt(
         &ctx,
         &parsed.messages,
         &parsed.tools,
         parsed.reasoning_effort,
-    ) {
-        Ok(t) => t,
-        Err(err) => return bad_request(path, &err.to_string()),
+        raw_images,
+        &parsed.image_sentinel_prefix,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => return vision_error_response(path, err),
     };
 
     let prompt_n_init = prompt_tokens.len();
     let max_ctx = ctx.worker.capabilities().max_context_len;
-    let params = build_request_params(
+    let mut params = build_request_params(
         tok,
         prompt_tokens,
         parsed.max_output_tokens,
@@ -1491,6 +1613,7 @@ async fn handle_responses(State(ctx): State<ServerContext>, body: Body) -> Respo
         parsed.sampling,
         parsed.stop.clone(),
     );
+    attach_scheduled_images(&mut params, scheduled_images);
 
     let dialect_kind = tok.dialect_kind();
     let has_schema = compiled_schema.is_some();
@@ -1636,12 +1759,24 @@ async fn handle_responses(State(ctx): State<ServerContext>, body: Body) -> Respo
             {
                 if let Some(payload) = emitter.take_final_payload() {
                     let mut stored_msgs = parsed.messages.clone();
+                    let keep_sentinels = !retained_images.is_empty() && !retained_images_omitted;
+                    if !keep_sentinels {
+                        strip_image_sentinels(&mut stored_msgs, &parsed.image_sentinel_prefix);
+                    }
                     stored_msgs.push(emitter.assistant_message());
                     ctx_bg.response_store.insert(StoredResponse {
                         id: resp_id.clone(),
                         payload,
                         messages: stored_msgs,
                         has_instructions_system: parsed.has_instructions_system,
+                        images: retained_images,
+                        image_sentinel_prefix: if keep_sentinels {
+                            parsed.image_sentinel_prefix.clone()
+                        } else {
+                            String::new()
+                        },
+                        images_omitted: retained_images_omitted,
+                        image_bytes: 0,
                     });
                 }
             }
@@ -1703,6 +1838,10 @@ async fn handle_responses(State(ctx): State<ServerContext>, body: Body) -> Respo
         let resp = serialize_json_response(path, StatusCode::OK, &payload);
         if parsed.store && matches!(st.finish_reason, FinishReason::Stop | FinishReason::Length) {
             let mut stored_msgs = parsed.messages.clone();
+            let keep_sentinels = !retained_images.is_empty() && !retained_images_omitted;
+            if !keep_sentinels {
+                strip_image_sentinels(&mut stored_msgs, &parsed.image_sentinel_prefix);
+            }
             stored_msgs.push(ChatMessage {
                 role: ChatRole::Assistant,
                 content: out.text,
@@ -1715,6 +1854,14 @@ async fn handle_responses(State(ctx): State<ServerContext>, body: Body) -> Respo
                 payload,
                 messages: stored_msgs,
                 has_instructions_system: parsed.has_instructions_system,
+                images: retained_images,
+                image_sentinel_prefix: if keep_sentinels {
+                    parsed.image_sentinel_prefix.clone()
+                } else {
+                    String::new()
+                },
+                images_omitted: retained_images_omitted,
+                image_bytes: 0,
             });
         }
         let status_label = match st.finish_reason {
@@ -1742,15 +1889,21 @@ async fn handle_anthropic_count_tokens(State(ctx): State<ServerContext>, body: B
         Ok(p) => p,
         Err(err) => return bad_request(path, &err.to_string()),
     };
-    let tok = ctx.worker.tokenizer();
-    let formatted = format_chat_prompt(
-        tok,
+    let (tokens, _imgs) = match encode_chat_prompt_and_images_unchecked(
+        &ctx,
         &parsed.messages,
         &parsed.tools,
         parsed.reasoning_effort,
-    );
+        parsed.images,
+        &parsed.image_sentinel_prefix,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => return vision_error_response(path, err),
+    };
     let dto = CountTokensResponse {
-        input_tokens: tok.encode(&formatted, false).len(),
+        input_tokens: tokens.len(),
     };
     serialize_json_response(path, StatusCode::OK, &dto)
 }
@@ -1776,19 +1929,29 @@ async fn handle_anthropic_messages(State(ctx): State<ServerContext>, body: Body)
     };
 
     let tok = ctx.worker.tokenizer();
-    let prompt_tokens = match encode_chat_prompt_tokens(
+    let has_images = !parsed.images.is_empty();
+    let prefix_retention = if has_images {
+        PrefixRetention::Drop
+    } else {
+        PrefixRetention::Keep
+    };
+    let (prompt_tokens, scheduled_images) = match encode_multimodal_chat_prompt(
         &ctx,
         &parsed.messages,
         &parsed.tools,
         parsed.reasoning_effort,
-    ) {
-        Ok(t) => t,
-        Err(err) => return bad_request(path, &err.to_string()),
+        parsed.images,
+        &parsed.image_sentinel_prefix,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => return vision_error_response(path, err),
     };
 
     let prompt_n_init = prompt_tokens.len();
     let max_ctx = ctx.worker.capabilities().max_context_len;
-    let params = build_request_params(
+    let mut params = build_request_params(
         tok,
         prompt_tokens,
         parsed.max_tokens,
@@ -1796,6 +1959,7 @@ async fn handle_anthropic_messages(State(ctx): State<ServerContext>, body: Body)
         parsed.sampling,
         parsed.stop_sequences,
     );
+    attach_scheduled_images(&mut params, scheduled_images);
 
     let dialect_kind = tok.dialect_kind();
     let has_schema = compiled_schema.is_some();
@@ -1864,7 +2028,7 @@ async fn handle_anthropic_messages(State(ctx): State<ServerContext>, body: Body)
                                     st.prompt_n,
                                     st.cached_n,
                                     0,
-                                    PrefixRetention::Keep,
+                                    prefix_retention,
                                 );
                                 for (ev_name, data) in emitter.start(usage) {
                                     if !send_frame(&sse_tx, sse_event_frame(ev_name, &data)).await {
@@ -1883,7 +2047,7 @@ async fn handle_anthropic_messages(State(ctx): State<ServerContext>, body: Body)
                                     st.prompt_n,
                                     st.cached_n,
                                     0,
-                                    PrefixRetention::Keep,
+                                    prefix_retention,
                                 );
                                 for (ev_name, data) in emitter.start(usage) {
                                     if !send_frame(&sse_tx, sse_event_frame(ev_name, &data)).await {
@@ -1956,7 +2120,7 @@ async fn handle_anthropic_messages(State(ctx): State<ServerContext>, body: Body)
             }
             if !emitter.is_started() {
                 let usage =
-                    AnthropicUsage::from_counts(st.prompt_n, st.cached_n, 0, PrefixRetention::Keep);
+                    AnthropicUsage::from_counts(st.prompt_n, st.cached_n, 0, prefix_retention);
                 for (ev_name, data) in emitter.start(usage) {
                     if !send_frame(&sse_tx, sse_event_frame(ev_name, &data)).await {
                         return;
@@ -1981,7 +2145,7 @@ async fn handle_anthropic_messages(State(ctx): State<ServerContext>, body: Body)
                 st.prompt_n,
                 st.cached_n,
                 st.completion_n,
-                PrefixRetention::Keep,
+                prefix_retention,
             );
             for (ev_name, data) in emitter.finish(stop_reason, stop_seq, final_usage) {
                 let _ = send_frame(&sse_tx, sse_event_frame(ev_name, &data)).await;
@@ -2020,7 +2184,7 @@ async fn handle_anthropic_messages(State(ctx): State<ServerContext>, body: Body)
             st.prompt_n,
             st.cached_n,
             st.completion_n,
-            PrefixRetention::Keep,
+            prefix_retention,
         );
         let body = format_anthropic_message_response(AnthropicMessageReply {
             msg_id: &msg_id,
@@ -2069,6 +2233,7 @@ mod tests {
             runtime_stats: RuntimeStats::new(),
             hardware,
             response_store: ResponseStore::new(),
+            vision_pool: crate::vision::VisionAdmissionPool::default(),
             shutdown_rx,
         };
         (ctx, cmd_rx, shutdown_tx)
@@ -2347,6 +2512,404 @@ mod tests {
         );
 
         responder.join().unwrap();
+        ctx.hardware.shutdown();
+    }
+
+    fn mock_server_context_with_vision(
+        vision_cfg: loom_ffi::LoomVisionConfig,
+    ) -> (
+        ServerContext,
+        std::sync::mpsc::Receiver<EngineCmd>,
+        watch::Sender<bool>,
+    ) {
+        let (worker, cmd_rx) = WorkerHandle::mock_for_test_with_vision(vision_cfg);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let hardware = HardwareProbe::new(0, "");
+        let ctx = ServerContext {
+            worker,
+            model_id: Arc::from("loom-test"),
+            api_key: None,
+            cors_allow_origins: Arc::from([]),
+            allowed_hosts: Arc::from(build_allowed_hosts("127.0.0.1", &[])),
+            limiter: ConnLimiter::new(16),
+            started_at: unix_timestamp_secs(),
+            runtime_meta: Arc::new(ServerRuntimeMeta::default()),
+            runtime_stats: RuntimeStats::new(),
+            hardware,
+            response_store: ResponseStore::new(),
+            vision_pool: crate::vision::VisionAdmissionPool::default(),
+            shutdown_rx,
+        };
+        (ctx, cmd_rx, shutdown_tx)
+    }
+
+    fn sample_png_base64() -> String {
+        use image::{ImageBuffer, ImageFormat, Rgb};
+        use std::io::Cursor;
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let img: ImageBuffer<Rgb<u8>, Vec<u8>> =
+            ImageBuffer::from_fn(64, 64, |x, y| Rgb([(x * 4) as u8, (y * 4) as u8, 200]));
+        let mut buf = Cursor::new(Vec::new());
+        img.write_to(&mut buf, ImageFormat::Png).unwrap();
+        let bytes = buf.into_inner();
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = *chunk.get(1).unwrap_or(&0);
+            let b2 = *chunk.get(2).unwrap_or(&0);
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(b2 & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn multimodal_image_routes_validate_and_splice_across_all_three_apis() {
+        let b64 = sample_png_base64();
+        let data_url = format!("data:image/png;base64,{b64}");
+
+        // 1. Vision-disabled engine rejects image requests with HTTP 400.
+        let (ctx_disabled, _rx_dis, _sh_dis) = mock_server_context();
+        let app_disabled = build_router(ctx_disabled.clone());
+        let resp_dis = app_disabled
+            .oneshot(json_post(
+                "/v1/chat/completions",
+                &format!(
+                    r#"{{"model":"loom-test","messages":[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"{data_url}"}}}}]}}]}}"#
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp_dis.status(), StatusCode::BAD_REQUEST);
+        ctx_disabled.hardware.shutdown();
+
+        // 2. Vision-enabled engine decodes images, splices tokens, disables prefix cache, and
+        //    rejects remote HTTP URLs + non-user image blocks.
+        let vision_cfg = loom_ffi::LoomVisionConfig {
+            struct_size: std::mem::size_of::<loom_ffi::LoomVisionConfig>() as u32,
+            enabled: 1,
+            patch_size: 16,
+            merge_size: 2,
+            min_pixels: 4096,
+            max_pixels: 4_194_304,
+            use_image_newline: 1,
+            image_start_token_id: 120_118,
+            image_end_token_id: 120_119,
+            image_token_id: 120_120,
+        };
+        let (ctx, cmd_rx, _sh_tx) = mock_server_context_with_vision(vision_cfg);
+        let app = build_router(ctx.clone());
+
+        // Remote URL rejected with 400
+        let resp_ssrf = app
+            .clone()
+            .oneshot(json_post(
+                "/v1/chat/completions",
+                r#"{"model":"loom-test","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/x.png"}}]}]}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp_ssrf.status(), StatusCode::BAD_REQUEST);
+
+        // System-role image rejected with 400
+        let resp_sys = app
+            .clone()
+            .oneshot(json_post(
+                "/v1/chat/completions",
+                &format!(
+                    r#"{{"model":"loom-test","messages":[{{"role":"system","content":[{{"type":"image_url","image_url":{{"url":"{data_url}"}}}}]}},{{"role":"user","content":"hi"}}]}}"#
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp_sys.status(), StatusCode::BAD_REQUEST);
+
+        // Anthropic count_tokens includes 1 + 6 + 1 = 8 vision tokens vs text-only prompt
+        let count_text = app
+            .clone()
+            .oneshot(json_post(
+                "/v1/messages/count_tokens",
+                r#"{"model":"loom-test","messages":[{"role":"user","content":"describe"}]}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(count_text.status(), StatusCode::OK);
+        let text_json: serde_json::Value =
+            serde_json::from_slice(&count_text.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let count_vis = app
+            .clone()
+            .oneshot(json_post(
+                "/v1/messages/count_tokens",
+                &format!(
+                    r#"{{"model":"loom-test","messages":[{{"role":"user","content":[{{"type":"text","text":"describe"}},{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{b64}"}}}}]}}]}}"#
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(count_vis.status(), StatusCode::OK);
+        let vis_json: serde_json::Value =
+            serde_json::from_slice(&count_vis.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(
+            vis_json["input_tokens"].as_u64().unwrap()
+                >= text_json["input_tokens"].as_u64().unwrap() + 8
+        );
+
+        // Inspect submitted RequestParams across OpenAI Chat, Responses, and Anthropic Messages
+        let responder = std::thread::spawn(move || {
+            for seq_id in [10u64, 11u64, 12u64] {
+                let EngineCmd::Submit { params, reply, .. } = cmd_rx.recv().unwrap() else {
+                    panic!("expected Submit");
+                };
+                assert_eq!(params.images.len(), 1, "seq {seq_id} missing image");
+                assert!(
+                    params.prefix_hashes.is_empty(),
+                    "vision must disable prefix hashes"
+                );
+                assert!(
+                    !params.keep_as_prefix,
+                    "vision must disable prefix retention"
+                );
+                let img = &params.images[0];
+                assert_eq!((img.width, img.height, img.num_tokens), (64, 64, 6));
+                let off = img.token_offset as usize;
+                assert_eq!(params.prompt_tokens[off - 1], 120_118);
+                assert!(params.prompt_tokens[off..off + 6]
+                    .iter()
+                    .all(|&t| t == 120_120));
+                assert_eq!(params.prompt_tokens[off + 6], 120_119);
+
+                let (ev_tx, ev_rx) = mpsc::channel(8);
+                let _ = reply.send(Ok(SubmitReply {
+                    seq_id,
+                    events: ev_rx,
+                }));
+                let _ = ev_tx.blocking_send(StreamEvent::Started {
+                    prompt_tokens: params.prompt_tokens.len(),
+                    cached_prompt_tokens: 0,
+                });
+                let _ = ev_tx.blocking_send(StreamEvent::Delta {
+                    text: "ok".to_string(),
+                    logprobs: Vec::new(),
+                });
+                let _ = ev_tx.blocking_send(StreamEvent::Finished {
+                    reason: FinishReason::Stop,
+                    prompt_tokens: params.prompt_tokens.len(),
+                    cached_prompt_tokens: 0,
+                    completion_tokens: 1,
+                    matched_stop: None,
+                });
+            }
+        });
+
+        let r_chat = app
+            .clone()
+            .oneshot(json_post(
+                "/v1/chat/completions",
+                &format!(
+                    r#"{{"model":"loom-test","messages":[{{"role":"user","content":[{{"type":"text","text":"what is this?"}},{{"type":"image_url","image_url":{{"url":"{data_url}"}}}}]}}]}}"#
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r_chat.status(), StatusCode::OK);
+
+        let r_resp = app
+            .clone()
+            .oneshot(json_post(
+                "/v1/responses",
+                &format!(
+                    r#"{{"model":"loom-test","input":[{{"role":"user","content":[{{"type":"input_text","text":"what is this?"}},{{"type":"input_image","image_url":"{data_url}"}}]}}]}}"#
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r_resp.status(), StatusCode::OK);
+
+        let r_anth = app
+            .clone()
+            .oneshot(json_post(
+                "/v1/messages",
+                &format!(
+                    r#"{{"model":"loom-test","max_tokens":16,"messages":[{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{b64}"}}}},{{"type":"text","text":"what is this?"}}]}}]}}"#
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r_anth.status(), StatusCode::OK);
+
+        responder.join().unwrap();
+        assert_eq!(
+            ctx.vision_pool.active_rgb_bytes(),
+            0,
+            "all global RGB byte leases must release after completion"
+        );
+        ctx.hardware.shutdown();
+    }
+
+    #[tokio::test]
+    async fn responses_previous_response_id_retains_images_and_rejects_excess_count_or_overload() {
+        let b64 = sample_png_base64();
+        let data_url = format!("data:image/png;base64,{b64}");
+        let vision_cfg = loom_ffi::LoomVisionConfig {
+            struct_size: std::mem::size_of::<loom_ffi::LoomVisionConfig>() as u32,
+            enabled: 1,
+            patch_size: 16,
+            merge_size: 2,
+            min_pixels: 4096,
+            max_pixels: 4_194_304,
+            use_image_newline: 1,
+            image_start_token_id: 120_118,
+            image_end_token_id: 120_119,
+            image_token_id: 120_120,
+        };
+        let (ctx, cmd_rx, _sh_tx) = mock_server_context_with_vision(vision_cfg);
+        let app = build_router(ctx.clone());
+
+        // 17 images in a single request must be rejected early during wire parsing with 400.
+        let seventeen: Vec<String> = (0..17)
+            .map(|_| format!(r#"{{"type":"image_url","image_url":{{"url":"{data_url}"}}}}"#))
+            .collect();
+        let r_17 = app
+            .clone()
+            .oneshot(json_post(
+                "/v1/chat/completions",
+                &format!(
+                    r#"{{"model":"loom-test","messages":[{{"role":"user","content":[{}]}}]}}"#,
+                    seventeen.join(",")
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r_17.status(), StatusCode::BAD_REQUEST);
+
+        // Multi-turn Responses chaining:
+        //   Turn 1: 1 image + text (store=true)
+        //   Turn 2: previous_response_id + text only -> MUST replay Turn 1's image (1 image)!
+        //   Turn 3: previous_response_id + 1 new image -> MUST carry BOTH images (2 images)!
+        let responder = std::thread::spawn(move || {
+            for (seq_id, expected_imgs) in [(20u64, 1usize), (21u64, 1usize), (22u64, 2usize)] {
+                let EngineCmd::Submit { params, reply, .. } = cmd_rx.recv().unwrap() else {
+                    panic!("expected Submit");
+                };
+                assert_eq!(
+                    params.images.len(),
+                    expected_imgs,
+                    "turn seq {seq_id} expected {expected_imgs} retained images"
+                );
+                for (idx, img) in params.images.iter().enumerate() {
+                    let off = img.token_offset as usize;
+                    let n = img.num_tokens as usize;
+                    assert_eq!(params.prompt_tokens[off - 1], 120_118, "img {idx} start");
+                    assert!(
+                        params.prompt_tokens[off..off + n]
+                            .iter()
+                            .all(|&t| t == 120_120),
+                        "img {idx} pad"
+                    );
+                    assert_eq!(params.prompt_tokens[off + n], 120_119, "img {idx} end");
+                }
+                if expected_imgs == 2 {
+                    assert!(
+                        params.images[1].token_offset
+                            > params.images[0].token_offset + params.images[0].num_tokens
+                    );
+                }
+                let (ev_tx, ev_rx) = mpsc::channel(8);
+                let _ = reply.send(Ok(SubmitReply {
+                    seq_id,
+                    events: ev_rx,
+                }));
+                let _ = ev_tx.blocking_send(StreamEvent::Started {
+                    prompt_tokens: params.prompt_tokens.len(),
+                    cached_prompt_tokens: 0,
+                });
+                let _ = ev_tx.blocking_send(StreamEvent::Delta {
+                    text: format!("turn-{seq_id}"),
+                    logprobs: Vec::new(),
+                });
+                let _ = ev_tx.blocking_send(StreamEvent::Finished {
+                    reason: FinishReason::Stop,
+                    prompt_tokens: params.prompt_tokens.len(),
+                    cached_prompt_tokens: 0,
+                    completion_tokens: 1,
+                    matched_stop: None,
+                });
+            }
+        });
+
+        let r1 = app
+            .clone()
+            .oneshot(json_post(
+                "/v1/responses",
+                &format!(
+                    r#"{{"model":"loom-test","store":true,"input":[{{"role":"user","content":[{{"type":"input_text","text":"turn 1"}},{{"type":"input_image","image_url":"{data_url}"}}]}}]}}"#
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let j1: serde_json::Value =
+            serde_json::from_slice(&r1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let resp1_id = j1["id"].as_str().unwrap().to_string();
+
+        let r2 = app
+            .clone()
+            .oneshot(json_post(
+                "/v1/responses",
+                &format!(
+                    r#"{{"model":"loom-test","store":true,"previous_response_id":"{resp1_id}","input":"what color was the shape?"}}"#
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let j2: serde_json::Value =
+            serde_json::from_slice(&r2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let resp2_id = j2["id"].as_str().unwrap().to_string();
+
+        let r3 = app
+            .clone()
+            .oneshot(json_post(
+                "/v1/responses",
+                &format!(
+                    r#"{{"model":"loom-test","store":true,"previous_response_id":"{resp2_id}","input":[{{"role":"user","content":[{{"type":"input_text","text":"compare with this"}},{{"type":"input_image","image_url":"{data_url}"}}]}}]}}"#
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+
+        responder.join().unwrap();
+        assert_eq!(ctx.vision_pool.active_rgb_bytes(), 0);
+
+        // Exhausting global vision_pool returns HTTP 503 Service Unavailable.
+        let mut ctx_tiny = ctx.clone();
+        ctx_tiny.vision_pool = crate::vision::VisionAdmissionPool::new(2, 1024);
+        let app_tiny = build_router(ctx_tiny);
+        let r_503 = app_tiny
+            .oneshot(json_post(
+                "/v1/chat/completions",
+                &format!(
+                    r#"{{"model":"loom-test","messages":[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"{data_url}"}}}}]}}]}}"#
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+
         ctx.hardware.shutdown();
     }
 }

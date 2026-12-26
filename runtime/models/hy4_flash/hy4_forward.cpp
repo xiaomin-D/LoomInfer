@@ -159,7 +159,8 @@ LoomStatus Hy4FlashModel::prefill_chunk(const LoomPrefillBatchDesc& batch,
 LoomStatus Hy4FlashModel::prefill_chunk_ex(const LoomPrefillBatchDesc& batch,
                                            const LoomSamplingParams& sampling,
                                            int32_t* out_first_tokens,
-                                           LoomTokenLogprob* out_first_logprobs) {
+                                           LoomTokenLogprob* out_first_logprobs,
+                                           bool emit_next) {
   if (!out_first_tokens) return LOOM_ERR_INVALID_ARG;
   if (!batch.seq_ids || !batch.cu_seqlens || !batch.pos_offsets || !batch.token_ids) {
     return LOOM_ERR_INVALID_ARG;
@@ -177,6 +178,10 @@ LoomStatus Hy4FlashModel::prefill_chunk_ex(const LoomPrefillBatchDesc& batch,
     if (pos0 != static_cast<uint32_t>(it->second.kv_len)) return LOOM_ERR_INVALID_ARG;
     if (static_cast<uint64_t>(pos0) + static_cast<uint64_t>(t1 - t0) >
         static_cast<uint64_t>(caps_.max_context_len)) {
+      return LOOM_ERR_INVALID_ARG;
+    }
+    if (validate_vision_chunk(it->second, batch.token_ids + t0, static_cast<int32_t>(pos0),
+                              static_cast<int32_t>(t1 - t0), /*is_prefill=*/true, emit_next) != LOOM_OK) {
       return LOOM_ERR_INVALID_ARG;
     }
   }
@@ -269,6 +274,7 @@ LoomStatus Hy4FlashModel::prefill_chunk_ex(const LoomPrefillBatchDesc& batch,
           seq.kv_len = pos0 + off + n;
           seq.token_history.insert(seq.token_history.end(), toks + off, toks + off + n);
         }
+        seq.release_consumed_vision_embeddings();
         if (is_last) {
           out_first_tokens[s] = tmp_pred;
         }
@@ -329,6 +335,9 @@ LoomStatus Hy4FlashModel::decode_verify(const LoomDecodeBatchDesc& batch,
         (sp.temperature <= 0.0f) && !sampling::has_logit_penalties(sp) && !has_mask && !need_lp;
 
     if (seq.kv_len < 0 || static_cast<int64_t>(seq.kv_len) + 1 > static_cast<int64_t>(caps_.max_context_len)) {
+      return LOOM_ERR_INVALID_ARG;
+    }
+    if (validate_vision_chunk(seq, &last_tok, seq.kv_len, 1, /*is_prefill=*/false, /*emit_next=*/true) != LOOM_OK) {
       return LOOM_ERR_INVALID_ARG;
     }
     const uint32_t max_k_by_ctx = static_cast<uint32_t>(
@@ -443,7 +452,8 @@ LoomStatus Hy4FlashModel::decode_verify(const LoomDecodeBatchDesc& batch,
           seq.hisparse, sparse_hist_ptrs, K_draft, tree_cands,
           lm_head_bf16_.ptr,
           lm_head_fp8_.is_fp8() ? lm_head_fp8_.fp8.ptr : nullptr,
-          lm_head_fp8_.is_fp8() ? static_cast<const float*>(lm_head_fp8_.fp8_scales.ptr) : nullptr);
+          lm_head_fp8_.is_fp8() ? static_cast<const float*>(lm_head_fp8_.fp8_scales.ptr) : nullptr,
+          seq.mrope_position_delta);
       if (st != LOOM_OK) return st;
       draft_ms = static_cast<double>(pal::monotonic_ns() - t_d0) / 1e6;
       p0_display = (tree_cands.num_cands > 0) ? tree_cands.probs[0] : 0.0f;
@@ -460,7 +470,8 @@ LoomStatus Hy4FlashModel::decode_verify(const LoomDecodeBatchDesc& batch,
           lm_head_bf16_.ptr,
           lm_head_fp8_.is_fp8() ? lm_head_fp8_.fp8.ptr : nullptr,
           lm_head_fp8_.is_fp8() ? static_cast<const float*>(lm_head_fp8_.fp8_scales.ptr) : nullptr,
-          draft_probs.data());
+          draft_probs.data(),
+          seq.mrope_position_delta);
       if (st != LOOM_OK) return st;
       draft_ms = static_cast<double>(pal::monotonic_ns() - t_d0) / 1e6;
       p0_display = (K_draft > 0) ? draft_probs[0] : 0.0f;
@@ -597,9 +608,15 @@ LoomStatus Hy4FlashModel::decode_verify(const LoomDecodeBatchDesc& batch,
                 }
               }
               const auto iv = layers_[l].indexer.view();
+              std::vector<int32_t> grp_mrope;
+              const bool has_grp_mrope = build_indexer_group_mrope(
+                  seq, base_kv_len, static_cast<int32_t>(accepted),
+                  cfg_.compressed_indexer_compress_ratio, grp_mrope);
               if (!hpool.update_indexer_groups(compute_stream_, base_kv_len, static_cast<int32_t>(accepted),
                                                tk_base, iv, cfg_.rms_norm_eps, layers_[l].rope_theta,
-                                               scratch_.d_idx_raw_groups.ptr, scratch_.d_idx_grp_pos.ptr)) {
+                                               scratch_.d_idx_raw_groups.ptr, scratch_.d_idx_grp_pos.ptr,
+                                               has_grp_mrope ? grp_mrope.data() : nullptr,
+                                               cfg_.mrope_section[1], cfg_.mrope_section[2])) {
                 seq.corrupt = true;
                 return LOOM_ERR_SEQ_CORRUPT;
               }
@@ -784,6 +801,9 @@ LoomStatus Hy4FlashModel::forward_seq_multi(SeqState& seq,
 
   auto* h_toks = s.h_step_tokens.as<int32_t>();
   auto* h_pos = s.h_step_positions.as<int32_t>();
+  const bool has_vision_scratch = (s.d_rope_positions.ptr != nullptr);
+  auto* h_rope_pos = has_vision_scratch ? s.h_step_rope_positions.as<int32_t>() : nullptr;
+  auto* h_mrope_pos = has_vision_scratch ? s.h_step_mrope_positions.as<int32_t>() : nullptr;
   auto* h_pk = s.h_step_pos_kvlen.as<int32_t>();
   std::memcpy(h_toks, token_ids, static_cast<size_t>(T) * sizeof(int32_t));
   if (custom_positions) {
@@ -791,12 +811,32 @@ LoomStatus Hy4FlashModel::forward_seq_multi(SeqState& seq,
   } else {
     for (int32_t t = 0; t < T; ++t) h_pos[t] = pos0 + t;
   }
+  bool use_mrope = false;
+  if (has_vision_scratch) {
+    if (seq.has_vision()) {
+      for (int32_t t = 0; t < T; ++t) {
+        int32_t p3[3];
+        seq.mrope_pos_for(h_pos[t], p3);
+        h_rope_pos[t] = p3[0];
+        h_mrope_pos[static_cast<size_t>(t) * 3ULL + 0] = p3[0];
+        h_mrope_pos[static_cast<size_t>(t) * 3ULL + 1] = p3[1];
+        h_mrope_pos[static_cast<size_t>(t) * 3ULL + 2] = p3[2];
+        if (p3[0] != p3[1] || p3[0] != p3[2]) use_mrope = true;
+      }
+    } else {
+      std::memcpy(h_rope_pos, h_pos, static_cast<size_t>(T) * sizeof(int32_t));
+    }
+  }
   h_pk[0] = pos0;
   h_pk[1] = new_kv_len;
   std::memcpy(h_pk + 2, &tree_mask, sizeof(uint64_t));
 
   if (loom_cuda_memcpy_h2d(compute_stream_, s.d_token_ids.ptr, h_toks, static_cast<size_t>(T) * 4) != 0 ||
       loom_cuda_memcpy_h2d(compute_stream_, s.d_positions.ptr, h_pos, static_cast<size_t>(T) * 4) != 0 ||
+      (has_vision_scratch && loom_cuda_memcpy_h2d(compute_stream_, s.d_rope_positions.ptr, h_rope_pos,
+                                                  static_cast<size_t>(T) * 4) != 0) ||
+      (use_mrope && loom_cuda_memcpy_h2d(compute_stream_, s.d_mrope_positions.ptr, h_mrope_pos,
+                                         static_cast<size_t>(T) * 3ULL * 4ULL) != 0) ||
       loom_cuda_memcpy_h2d(compute_stream_, s.d_step_pos_kvlen.ptr, h_pk, 4 * sizeof(int32_t)) != 0) {
     return LOOM_ERR_CUDA;
   }
@@ -804,19 +844,29 @@ LoomStatus Hy4FlashModel::forward_seq_multi(SeqState& seq,
   const int32_t* d_pos0_ptr = static_cast<const int32_t*>(s.d_step_pos_kvlen.ptr);
   const int32_t* d_kv_len_ptr = d_pos0_ptr + 1;
   const uint64_t* d_tree_mask_ptr = reinterpret_cast<const uint64_t*>(d_pos0_ptr + 2);
+  const int32_t* d_rope_pos_ptr =
+      has_vision_scratch ? static_cast<const int32_t*>(s.d_rope_positions.ptr)
+                         : static_cast<const int32_t*>(s.d_positions.ptr);
+  const int32_t* d_mrope_pos3_ptr = use_mrope ? static_cast<const int32_t*>(s.d_mrope_positions.ptr) : nullptr;
+  std::vector<int32_t> grp_mrope;
+  const bool has_grp_mrope = build_indexer_group_mrope(
+      seq, pos0, T, cfg_.compressed_indexer_compress_ratio, grp_mrope);
 
-  /* 1. Token Embedding -> 4-stream iHC residual [T, 4, 3072] */
+  /* 1. Token Embedding -> 4-stream iHC residual [T, 4, 3072], then splice any overlapping vision spans. */
   if (loom_cuda_embed_lookup_ihc(compute_stream_, embed_tokens_dev(),
                                  static_cast<const int32_t*>(s.d_token_ids.ptr),
                                  T, cfg_.vocab_size, D, HC, s.d_residual.ptr) != 0) {
     return LOOM_ERR_CUDA;
+  }
+  if ((st = inject_vision_embeddings(compute_stream_, seq, pos0, T)) != LOOM_OK) {
+    return st;
   }
   if (out_mutated) *out_mutated = true;
 
   /* Keep all prefill paths (cold T>8 and prefix-cached tail T<=8) strictly W8A16 precision-consistent
    * (fixes HY4-3: 0-ULP cold == prefix-cached parity!) while Decode/Verify keeps 100% MXFP8 + CUDA Graphs! */
   const bool allow_mxfp8_decode = !is_prefill;
-  const bool use_piecewise_graphs = !is_prefill && cuda_graphs_enabled_ && (T >= 1 && T <= 8);
+  const bool use_piecewise_graphs = !is_prefill && !use_mrope && cuda_graphs_enabled_ && (T >= 1 && T <= 8);
   if (use_piecewise_graphs && seq.layer_graphs[T].size() != active_num_layers_) {
     seq.layer_graphs[T].resize(active_num_layers_);
   }
@@ -996,18 +1046,18 @@ LoomStatus Hy4FlashModel::forward_seq_multi(SeqState& seq,
                    }
                    AuxGraphJoinGuard ajg{aux_stream_, compute_stream_, ev_graph_join_[0], true};
                    /* Overlap KV write + linear_gate (3072->4096) on aux_stream_ vs Q path on compute_stream_! */
-                   if (run_kv_norm_rope_write(aux_stream_, lg, s.d_kv_a.ptr, d_pos_ptr, d_pos0_ptr,
+                   if (run_kv_norm_rope_write(aux_stream_, lg, s.d_kv_a.ptr, d_rope_pos_ptr, d_pos0_ptr,
                                               T, seq.swa_ring_cap, swa_mx, swa_kvc, swa_kpe) != LOOM_OK ||
                        run_linear_gate(aux_stream_, lg, T, allow_mxfp8_decode) != LOOM_OK ||
-                       run_mla_q_path(compute_stream_, lg, T) != LOOM_OK ||
+                       run_mla_q_path(compute_stream_, lg, T, d_rope_pos_ptr) != LOOM_OK ||
                        ajg.join() != LOOM_OK) {
                      return LOOM_ERR_CUDA;
                    }
                    lg_done = true;
                  } else {
-                   cst = run_mla_pre_proj(compute_stream_, lg, T, /*use_dual_qkv=*/true);
+                   cst = run_mla_pre_proj(compute_stream_, lg, T, /*use_dual_qkv=*/true, d_rope_pos_ptr);
                    if (cst == LOOM_OK) {
-                     cst = run_kv_norm_rope_write(compute_stream_, lg, s.d_kv_a.ptr, d_pos_ptr, d_pos0_ptr,
+                     cst = run_kv_norm_rope_write(compute_stream_, lg, s.d_kv_a.ptr, d_rope_pos_ptr, d_pos0_ptr,
                                                   T, seq.swa_ring_cap, swa_mx, swa_kvc, swa_kpe);
                    }
                  }
@@ -1063,19 +1113,19 @@ LoomStatus Hy4FlashModel::forward_seq_multi(SeqState& seq,
                        return LOOM_ERR_CUDA;
                      }
                      AuxGraphJoinGuard djg{aux_stream_, compute_stream_, ev_graph_join_[0], true};
-                     if (run_kv_norm_rope_write(aux_stream_, lg, s.d_kv_a.ptr, d_pos_ptr, nullptr,
+                     if (run_kv_norm_rope_write(aux_stream_, lg, s.d_kv_a.ptr, d_rope_pos_ptr, nullptr,
                                                 T, /*ring_cap=*/0, s.d_new_kv_mxfp8.ptr, s.d_new_kv_c.ptr,
                                                 s.d_new_k_pe.ptr) != LOOM_OK ||
                          emit_dsa_tokk(aux_stream_) != LOOM_OK ||
-                         run_mla_q_path(compute_stream_, lg, T) != LOOM_OK ||
+                         run_mla_q_path(compute_stream_, lg, T, d_rope_pos_ptr) != LOOM_OK ||
                          djg.join() != LOOM_OK) {
                        return LOOM_ERR_CUDA;
                      }
                      return LOOM_OK;
                    }
-                   LoomStatus cst = run_mla_pre_proj(compute_stream_, lg, T, /*use_dual_qkv=*/true);
+                   LoomStatus cst = run_mla_pre_proj(compute_stream_, lg, T, /*use_dual_qkv=*/true, d_rope_pos_ptr);
                    if (cst == LOOM_OK) {
-                     cst = run_kv_norm_rope_write(compute_stream_, lg, s.d_kv_a.ptr, d_pos_ptr, nullptr,
+                     cst = run_kv_norm_rope_write(compute_stream_, lg, s.d_kv_a.ptr, d_rope_pos_ptr, nullptr,
                                                   T, /*ring_cap=*/0, s.d_new_kv_mxfp8.ptr, s.d_new_kv_c.ptr,
                                                   s.d_new_k_pe.ptr);
                    }
@@ -1085,13 +1135,14 @@ LoomStatus Hy4FlashModel::forward_seq_multi(SeqState& seq,
           return st;
         }
         dsa_kv_and_tokk_done = true;
-      } else if ((st = run_mla_pre_proj(compute_stream_, lg, T, /*use_dual_qkv=*/allow_mxfp8_decode)) != LOOM_OK) {
+      } else if ((st = run_mla_pre_proj(compute_stream_, lg, T, /*use_dual_qkv=*/allow_mxfp8_decode,
+                                        d_rope_pos_ptr, d_mrope_pos3_ptr)) != LOOM_OK) {
         return st;
       }
 
       if (lg.is_swa) {
-        if ((st = run_kv_norm_rope_write(compute_stream_, lg, s.d_kv_a.ptr, d_pos_ptr, d_pos0_ptr,
-                                         T, seq.swa_ring_cap, swa_mx, swa_kvc, swa_kpe)) != LOOM_OK ||
+        if ((st = run_kv_norm_rope_write(compute_stream_, lg, s.d_kv_a.ptr, d_rope_pos_ptr, d_pos0_ptr,
+                                         T, seq.swa_ring_cap, swa_mx, swa_kvc, swa_kpe, d_mrope_pos3_ptr)) != LOOM_OK ||
             (st = run_mla_dense_attn(compute_stream_, lg, s.d_q_abs.ptr, q_pe_ptr, d_pos_ptr, T,
                                      nullptr, new_kv_len, seq.swa_ring_cap, lg.sliding_window,
                                      (tree_mask != 0ULL) ? d_tree_mask_ptr : nullptr,
@@ -1101,9 +1152,9 @@ LoomStatus Hy4FlashModel::forward_seq_multi(SeqState& seq,
       } else {
         auto& hpool = seq.hisparse[l];
         if (!dsa_kv_and_tokk_done &&
-            (st = run_kv_norm_rope_write(compute_stream_, lg, s.d_kv_a.ptr, d_pos_ptr, nullptr,
+            (st = run_kv_norm_rope_write(compute_stream_, lg, s.d_kv_a.ptr, d_rope_pos_ptr, nullptr,
                                          T, /*ring_cap=*/0, s.d_new_kv_mxfp8.ptr, s.d_new_kv_c.ptr,
-                                         s.d_new_k_pe.ptr)) != LOOM_OK) {
+                                         s.d_new_k_pe.ptr, d_mrope_pos3_ptr)) != LOOM_OK) {
           return st;
         }
         if (kv_prefetch_in_flight_ && kv_prefetch_target_layer_ == l) {
@@ -1125,7 +1176,9 @@ LoomStatus Hy4FlashModel::forward_seq_multi(SeqState& seq,
             }
           } else if (!hpool.update_indexer_groups(compute_stream_, pos0, T, s.d_idx_tok_k_norm.ptr,
                                                   lg.indexer.view(), cfg_.rms_norm_eps, lg.rope_theta,
-                                                  s.d_idx_raw_groups.ptr, s.d_idx_grp_pos.ptr)) {
+                                                  s.d_idx_raw_groups.ptr, s.d_idx_grp_pos.ptr,
+                                                  has_grp_mrope ? grp_mrope.data() : nullptr,
+                                                  cfg_.mrope_section[1], cfg_.mrope_section[2])) {
             return LOOM_ERR_CUDA;
           }
         }
@@ -1145,7 +1198,8 @@ LoomStatus Hy4FlashModel::forward_seq_multi(SeqState& seq,
                                                /*warm_seed_last=*/(kv_prefetch_enabled_ && is_prefill),
                                                /*dfly_src_row0=*/emit_all_positions ? 0 : (T - 1),
                                                /*dfly_cnt=*/M_head, /*dfly_dst_row=*/0,
-                                               /*dfly_alloc_rows=*/M_head)) != LOOM_OK) {
+                                               /*dfly_alloc_rows=*/M_head, nullptr,
+                                               d_rope_pos_ptr, d_mrope_pos3_ptr)) != LOOM_OK) {
           return st;
         }
       }

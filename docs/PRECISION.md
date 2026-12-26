@@ -18,6 +18,8 @@ LoomInfer loads supported unmodified safetensors checkpoints directly with **zer
 
 **Hy4.1-Flash-INT4** uses the five-layer DFly2.1 drafter. It samples seven slots starting at the anchor and verifies up to eight tokens including the anchor. The draft layers and private vocabulary head use native block-scaled FP8 projections. Each slot adds an INT4 group-128 correction to its FP32 logits. The confidence head reads the slot hidden state and the scaled low-rank correction. Hy4.0 keeps its five-slot hidden correction, optional NVFP4 draft head and tree expansion.
 
+**Native Hy4 / Hy4.1-Flash Vision Tower (`LOOM_HY4_VISION=1`)**: All 441 `vit.*` weights (`patch_embedding`, 27 ViT layers, bilinear `position_embedding`, `perceive` RMSNorm + 2×2 patch merger + `image_newline`) run natively in **`BF16`** (with FP32 softmax, LayerNorm, exact `erf` GELU, and bilinear position interpolation). Vision weights reside in Host RAM (`~0.87 GiB`, `0 B` permanent vision-weight GPU VRAM; small per-token MRoPE position scratch is allocated only when vision is enabled), streaming one ViT layer (`~30.5 MiB`) onto GPU per image prefill and releasing all transient GPU buffers immediately afterward. Language layers apply Interleaved 3D MRoPE (`mrope_section = [12, 10, 10]`) during vision prefill and shift 1D positions by `mrope_position_delta` during subsequent decode and `DFly2` speculative verification, preserving exact text-only parity when no images are attached.
+
 ### Sensitivity Protection Rules
 
 - **Target `lm_head` is never silently downgraded**: Final vocabulary logits remain **`BF16 -> FP32`** across all supported models.

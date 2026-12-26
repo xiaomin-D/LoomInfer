@@ -215,6 +215,17 @@ int32_t loom_cuda_int4_g128_decode_layer_f64(void* stream, const LoomInt4DecodeM
 int32_t loom_cuda_int4_g128_decode_moe_f64(void* stream, const LoomInt4DecodeMoeDesc* desc);
 int32_t loom_cuda_int4_g128_decode_moe_set_f64(void* stream, const LoomInt4DecodeMoeDesc* desc);
 int32_t loom_cuda_dfly_confidence_sigmoid_bf16(void* stream, const void* hidden_bf16, const void* lc_low_bf16_opt, const void* proj_w_bf16, const void* proj_b_bf16_opt, int32_t hidden_dim, int32_t lc_rank, float* out_prob_f32);
+int32_t loom_cuda_vit_add_pos_embed_bilinear_bf16(void* stream, void* inout_patches_bf16, const void* pos_embed_table_bf16, int32_t pos_edge, int32_t grid_h, int32_t grid_w, int32_t hidden_dim);
+int32_t loom_cuda_vit_layernorm_bf16(void* stream, const void* x_bf16, const void* weight_bf16, const void* bias_bf16, int32_t rows, int32_t dim, float eps, void* out_bf16);
+int32_t loom_cuda_vit_gelu_exact_bf16(void* stream, void* inout_bf16, int64_t num_elems);
+int32_t loom_cuda_vit_bidirectional_attn_bf16(void* stream, const void* q_bf16, const void* k_bf16, const void* v_bf16, int32_t seq_len, int32_t num_heads, int32_t head_dim, float scale, void* out_bf16);
+int32_t loom_cuda_vit_patch_merge_2x2_bf16(void* stream, const void* in_bf16, int32_t grid_h, int32_t grid_w, int32_t hidden_dim, int32_t merge_size, void* out_bf16);
+int32_t loom_cuda_vit_append_image_newline_bf16(void* stream, const void* in_bf16, const void* newline_bf16, int32_t merged_h, int32_t merged_w, int32_t out_dim, void* out_bf16);
+int32_t loom_cuda_rope_mrope_interleaved_bf16(void* stream, void* x_bf16, const int32_t* mrope_pos3_dev, int32_t num_tokens, int32_t num_heads, int32_t head_stride, int32_t token_stride, int32_t rope_offset, int32_t rope_dim, int32_t mrope_s1, int32_t mrope_s2, float rope_theta);
+int32_t loom_cuda_kv_norm_mrope_write_devpos(void* stream, const void* kv_a_bf16, const void* kv_norm_w_bf16, const int32_t* mrope_pos3_dev, const int32_t* d_pos0, int32_t num_tokens, int32_t kv_lora_rank, int32_t qk_rope_dim, int32_t mrope_s1, int32_t mrope_s2, float eps, float rope_theta, void* dst_kv_c_bf16, void* dst_k_pe_bf16);
+int32_t loom_cuda_kv_norm_mrope_write_mxfp8_devpos(void* stream, const void* kv_a_bf16, const void* kv_norm_w_bf16, const int32_t* mrope_pos3_dev, const int32_t* d_pos0, int32_t num_tokens, int32_t kv_lora_rank, int32_t qk_rope_dim, int32_t ring_cap, int32_t mrope_s1, int32_t mrope_s2, float eps, float rope_theta, void* dst_mxfp8_rows);
+int32_t loom_cuda_indexer_pool_groups_mrope_bf16(void* stream, const void* raw_token_keys_bf16, const float* key_val_proj_f32, const float* key_gate_proj_f32, const float* intra_group_ape_f32, const void* key_norm_bf16, const int32_t* group_mrope_pos3_dev, int32_t num_groups, int32_t ratio, int32_t mrope_s1, int32_t mrope_s2, float eps, float rope_theta, void* out_group_keys_bf16);
+int32_t loom_cuda_indexer_pool_groups_mrope_mxfp4(void* stream, const void* raw_token_keys_bf16, const float* key_val_proj_f32, const float* key_gate_proj_f32, const float* intra_group_ape_f32, const void* key_norm_bf16, const int32_t* group_mrope_pos3_dev, int32_t num_groups, int32_t ratio, int32_t mrope_s1, int32_t mrope_s2, float eps, float rope_theta, void* out_group_keys_fp4, void* out_group_keys_ue8m0);
 
 #ifdef __cplusplus
 }

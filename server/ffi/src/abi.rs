@@ -1,4 +1,4 @@
-//! Pure-C11 ABI v3 struct definitions and `extern "C"` declarations mirroring
+//! Pure-C11 ABI v4 struct definitions and `extern "C"` declarations mirroring
 //! `runtime/include/loom.h`.
 
 use std::os::raw::{c_char, c_int};
@@ -6,10 +6,13 @@ use std::os::raw::{c_char, c_int};
 use loom_common::{SamplingParams, MAX_TOP_LOGPROBS, PREFIX_BLOCK_TOKENS};
 
 /// Expected runtime C ABI version (`LOOM_ABI_VERSION` in `runtime/include/loom.h`).
-pub const LOOM_ABI_VERSION: u32 = 3;
+pub const LOOM_ABI_VERSION: u32 = 4;
 
 /// Minimum v1 byte size of `LoomEffectiveConfig` (`LOOM_EFFECTIVE_CONFIG_V1_SIZE`).
 pub const LOOM_EFFECTIVE_CONFIG_V1_SIZE: u32 = 64;
+
+/// Minimum v1 byte size of `LoomVisionConfig` (`LOOM_VISION_CONFIG_V1_SIZE`).
+pub const LOOM_VISION_CONFIG_V1_SIZE: u32 = 40;
 
 /// Maximum number of top alternative logprobs returned per generated token (`LOOM_MAX_TOP_LOGPROBS`).
 pub const LOOM_MAX_TOP_LOGPROBS: usize = MAX_TOP_LOGPROBS as usize;
@@ -304,6 +307,56 @@ impl LoomEffectiveConfig {
     }
 }
 
+/// Versioned read-only multimodal vision capabilities mirroring `LoomVisionConfig`.
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct LoomVisionConfig {
+    pub struct_size: u32,
+    pub enabled: u32,
+    pub patch_size: u32,
+    pub merge_size: u32,
+    pub min_pixels: u32,
+    pub max_pixels: u32,
+    pub use_image_newline: u32,
+    pub image_start_token_id: i32,
+    pub image_end_token_id: i32,
+    pub image_token_id: i32,
+}
+
+impl Default for LoomVisionConfig {
+    fn default() -> Self {
+        Self {
+            struct_size: std::mem::size_of::<Self>() as u32,
+            enabled: 0,
+            patch_size: 0,
+            merge_size: 0,
+            min_pixels: 0,
+            max_pixels: 0,
+            use_image_newline: 0,
+            image_start_token_id: -1,
+            image_end_token_id: -1,
+            image_token_id: -1,
+        }
+    }
+}
+
+impl LoomVisionConfig {
+    pub fn is_enabled(&self) -> bool {
+        self.enabled != 0
+    }
+}
+
+/// Single decoded RGB8 image span mirroring `LoomImageInput`.
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct LoomImageInput {
+    pub rgb_bytes: *const u8,
+    pub width: u32,
+    pub height: u32,
+    pub token_offset: u32,
+    pub num_tokens: u32,
+}
+
 #[repr(C)]
 pub struct LoomEngineOpaque {
     _private: [u8; 0],
@@ -349,6 +402,16 @@ extern "C" {
         handle: *mut LoomEngineOpaque,
         out_cfg: *mut LoomEffectiveConfig,
     ) -> c_int;
+    pub(crate) fn loom_engine_get_vision_config(
+        handle: *mut LoomEngineOpaque,
+        out_cfg: *mut LoomVisionConfig,
+    ) -> c_int;
+    pub(crate) fn loom_seq_set_images(
+        handle: *mut LoomEngineOpaque,
+        seq_id: u64,
+        images: *const LoomImageInput,
+        num_images: u32,
+    ) -> c_int;
 }
 
 // Compile-time layout assertions mirroring the static_assert checks in runtime/c_api.cpp.
@@ -364,6 +427,10 @@ const _: () = {
     assert!(align_of::<LoomEngineConfig>() == 8);
     assert!(size_of::<LoomEffectiveConfig>() == 64);
     assert!(align_of::<LoomEffectiveConfig>() == 8);
+    assert!(size_of::<LoomVisionConfig>() == 40);
+    assert!(align_of::<LoomVisionConfig>() == 4);
+    assert!(size_of::<LoomImageInput>() == 24);
+    assert!(align_of::<LoomImageInput>() == 8);
     assert!(size_of::<LoomSamplingParams>() == 48);
     assert!(align_of::<LoomSamplingParams>() == 8);
     assert!(size_of::<LoomLogprobEntry>() == 8);

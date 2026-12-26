@@ -876,7 +876,7 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
     // batch waves when the backend also preserves their FP64 boundaries.
     const bool layer_w4a8 = is_int4_moe_ && cpu_emulate_w4a4_ && T > 0 && T <= 8 &&
         (L_DIM & 127) == 0 && (I_DIM & 127) == 0 &&
-        hy4_ops_->struct_size >= sizeof(LoomExtHy4Ops) && hy4_ops_->int4_g128_decode_layer_f64 &&
+        hy4_ops_->struct_size >= LOOM_EXT_HY4_V2_LAYER_SIZE && hy4_ops_->int4_g128_decode_layer_f64 &&
         hy4_ops_->int4_g128_decode_moe_f64 && hy4_ops_->int4_g128_decode_moe_set_f64;
     const int32_t layer_tokens = layer_w4a8 ? T : 0;
     const bool wide_wave = layer_w4a8 && d_l2_dualbus_buf_.bytes >= 2u * kHy4Int4Wave * expert_cache_.slot_bytes();
@@ -1251,7 +1251,10 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
                                    T, cfg_.q_lora_rank, cfg_.rms_norm_eps, s.d_q_c.ptr) == 0 &&
             run_indexer_score_topk(compute_stream_, nlg, hp_next, s.d_q_c.ptr, s.d_hidden.ptr,
                                    static_cast<const int32_t*>(s.d_positions.ptr), T,
-                                   /*allow_elastic_shrink=*/false) == LOOM_OK &&
+                                   /*allow_elastic_shrink=*/false,
+                                   s.d_rope_positions.ptr
+                                       ? static_cast<const int32_t*>(s.d_rope_positions.ptr)
+                                       : static_cast<const int32_t*>(s.d_positions.ptr)) == LOOM_OK &&
             loom_cuda_memcpy_d2h(compute_stream_, s.h_kv_pred_topk.as<void>(), s.d_idx_topk_log.ptr,
                                  static_cast<size_t>(T) * static_cast<size_t>(hp_next.topk_width()) * sizeof(int32_t)) == 0 &&
             loom_cuda_event_record(ev_kv_idx_done_, compute_stream_) == 0) {

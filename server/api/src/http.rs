@@ -6,6 +6,7 @@ use crate::config::RedactedSecret;
 use crate::protocol::format_api_error_json;
 use crate::protocol::responses::ResponseStore;
 use crate::telemetry::{HardwareProbe, RuntimeStats, ServerRuntimeMeta};
+use crate::vision::VisionAdmissionPool;
 use crate::worker::WorkerHandle;
 use axum::body::{Body, BodyDataStream};
 use axum::extract::{Request, State};
@@ -55,6 +56,7 @@ pub struct ServerContext {
     pub runtime_stats: RuntimeStats,
     pub hardware: HardwareProbe,
     pub response_store: ResponseStore,
+    pub vision_pool: VisionAdmissionPool,
     pub shutdown_rx: watch::Receiver<bool>,
 }
 

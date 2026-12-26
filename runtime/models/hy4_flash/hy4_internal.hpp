@@ -22,6 +22,7 @@
 #include "sampling/sampler.hpp"
 #include "speculative/dfly2_drafter.hpp"
 #include "speculative/spec_controller.hpp"
+#include "vision/hy4_vision_encoder.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -215,6 +216,12 @@ struct Hy4Config {
   std::vector<bool> is_swa_layer;
   std::vector<bool> is_dense_mlp_layer;
 
+  /* Native multimodal vision + Interleaved 3D MRoPE config */
+  vision::Hy4VisionConfig vision_cfg{};
+  bool has_vision = false;
+  int32_t mrope_section[3] = {12, 10, 10};
+  bool mrope_interleaved = true;
+
   LoomStatus validate_routed_experts(const blocks::SafetensorsLoader& loader) const {
     const auto format = loader.stats().expert_quant_format;
     if (format != blocks::ExpertQuantFormat::kNvfp4 && format != blocks::ExpertQuantFormat::kInt4G128) {
@@ -292,6 +299,56 @@ struct SeqState {
   uint32_t cached_prefix_blocks = 0;
   uint32_t swa_valid_from_block = 0;
   bool corrupt = false;
+
+  /* Per-sequence multimodal visual spans & 3D MRoPE coordinate geometry.
+   * Heavy `embeddings_bf16` host buffers are released as soon as prefill advances past each span,
+   * while the lightweight 4-int span metadata stays for exact MRoPE & straddling IndexPool groups. */
+  struct VisionSpan {
+    int32_t token_offset = 0;
+    int32_t num_tokens = 0;
+    int32_t grid_rows = 0;
+    int32_t grid_cols = 0;
+    std::vector<uint16_t> embeddings_bf16;
+  };
+  std::vector<VisionSpan> vision_spans;
+  int32_t mrope_position_delta = 0;
+
+  bool has_vision() const { return !vision_spans.empty(); }
+
+  void mrope_pos_for(int32_t pos, int32_t out_pos3[3]) const {
+    int32_t shift = 0;
+    for (const auto& sp : vision_spans) {
+      if (pos < sp.token_offset) {
+        const int32_t p = pos + shift;
+        out_pos3[0] = p;
+        out_pos3[1] = p;
+        out_pos3[2] = p;
+        return;
+      }
+      if (pos < sp.token_offset + sp.num_tokens) {
+        const int32_t base = sp.token_offset + shift;
+        const int32_t rel = pos - sp.token_offset;
+        out_pos3[0] = base;
+        out_pos3[1] = base + (rel / sp.grid_cols);
+        out_pos3[2] = base + (rel % sp.grid_cols);
+        return;
+      }
+      shift += std::max(sp.grid_rows, sp.grid_cols) - sp.num_tokens;
+    }
+    const int32_t p = pos + shift;
+    out_pos3[0] = p;
+    out_pos3[1] = p;
+    out_pos3[2] = p;
+  }
+
+  void release_consumed_vision_embeddings() {
+    for (auto& sp : vision_spans) {
+      if (!sp.embeddings_bf16.empty() && kv_len >= sp.token_offset + sp.num_tokens) {
+        sp.embeddings_bf16.clear();
+        sp.embeddings_bf16.shrink_to_fit();
+      }
+    }
+  }
 };
 
 struct UnifiedForwardSlice {
@@ -319,6 +376,8 @@ struct ForwardScratch {
 
   DevBuf d_token_ids;
   DevBuf d_positions;
+  DevBuf d_rope_positions;
+  DevBuf d_mrope_positions;
   DevBuf d_step_pos_kvlen;
   std::vector<DevBuf> d_tree_idx_tok_k;
   DevBuf d_residual;
@@ -436,6 +495,8 @@ struct ForwardScratch {
   PinnedHostBuf h_sample_topk_vals;
   PinnedHostBuf h_step_tokens;
   PinnedHostBuf h_step_positions;
+  PinnedHostBuf h_step_rope_positions;
+  PinnedHostBuf h_step_mrope_positions;
   PinnedHostBuf h_step_pos_kvlen;
   PinnedHostBuf h_kv_pred_topk;
 };
@@ -604,6 +665,10 @@ class Hy4FlashModel final : public ILoomModel {
 
   void release_sequence(uint64_t seq_id, bool keep_as_prefix = false) override;
   bool has_sequence(uint64_t seq_id) const override { return seqs_.find(seq_id) != seqs_.end(); }
+  bool sequence_is_at_start(uint64_t seq_id) const override {
+    auto it = seqs_.find(seq_id);
+    return it != seqs_.end() && it->second.kv_len == 0;
+  }
 
   LoomStatus prefill_chunk(const LoomPrefillBatchDesc& batch,
                            const LoomSamplingParams& sampling,
@@ -614,6 +679,11 @@ class Hy4FlashModel final : public ILoomModel {
 
   LoomStatus step_unified(const LoomUnifiedBatchDesc& batch,
                           LoomStepOutput* out_tokens) override;
+
+  LoomVisionConfig vision_config() const override;
+  LoomStatus set_sequence_images(uint64_t seq_id,
+                                 const LoomImageInput* images,
+                                 uint32_t num_images) override;
 
  private:
   /* hy4_init.cpp */
@@ -680,6 +750,7 @@ class Hy4FlashModel final : public ILoomModel {
   LoomStatus ensure_moe_gpu_scratch(int32_t rows, size_t need_sf_bytes);
   LoomStatus ensure_head_scratch(int32_t M_head);
   LoomStatus ensure_scratch(int32_t T);
+  LoomStatus ensure_vision_scratch();
   void invalidate_all_seq_graphs() {
     for (auto& kv : seqs_) kv.second.clear_graphs();
     for (int t = 0; t < 9; ++t) {
@@ -794,8 +865,12 @@ class Hy4FlashModel final : public ILoomModel {
     if (profile_enabled_) ++step_prof_.graph_launches;
     return LOOM_OK;
   }
-  LoomStatus run_mla_q_path(void* stream, const Hy4LayerGpu& lg, int32_t T);
-  LoomStatus run_mla_pre_proj(void* stream, const Hy4LayerGpu& lg, int32_t T, bool use_dual_qkv);
+  LoomStatus run_mla_q_path(void* stream, const Hy4LayerGpu& lg, int32_t T,
+                            const int32_t* d_rope_pos = nullptr,
+                            const int32_t* d_mrope_pos3 = nullptr);
+  LoomStatus run_mla_pre_proj(void* stream, const Hy4LayerGpu& lg, int32_t T, bool use_dual_qkv,
+                              const int32_t* d_rope_pos = nullptr,
+                              const int32_t* d_mrope_pos3 = nullptr);
   LoomStatus run_linear_gate(void* stream, const Hy4LayerGpu& lg, int32_t T, bool allow_mxfp8_reuse);
   LoomStatus run_kv_norm_rope_write(void* stream,
                                     const Hy4LayerGpu& lg,
@@ -806,7 +881,8 @@ class Hy4FlashModel final : public ILoomModel {
                                     int32_t ring_cap,
                                     void* dst_mxfp8,
                                     void* dst_kvc,
-                                    void* dst_kpe);
+                                    void* dst_kpe,
+                                    const int32_t* d_mrope_pos3 = nullptr);
   LoomStatus run_mla_dense_attn(void* stream,
                                 const Hy4LayerGpu& lg,
                                 const void* d_q_abs,
@@ -844,7 +920,9 @@ class Hy4FlashModel final : public ILoomModel {
                                    int32_t dfly_cnt,
                                    int32_t dfly_dst_row,
                                    int32_t dfly_alloc_rows,
-                                   bool* out_dfly_captured = nullptr);
+                                   bool* out_dfly_captured = nullptr,
+                                   const int32_t* d_rope_pos = nullptr,
+                                   const int32_t* d_mrope_pos3 = nullptr);
   LoomStatus run_router_topk(void* stream,
                              const void* d_in_bf16,
                              const Hy4LayerGpu& lg,
@@ -873,7 +951,25 @@ class Hy4FlashModel final : public ILoomModel {
                                     const void* d_normed,
                                     const int32_t* d_positions,
                                     int32_t T,
-                                    bool allow_elastic_shrink = true);
+                                    bool allow_elastic_shrink = true,
+                                    const int32_t* d_rope_pos = nullptr,
+                                    const int32_t* d_mrope_pos3 = nullptr);
+  LoomStatus validate_vision_chunk(const SeqState& seq,
+                                   const int32_t* toks,
+                                   int32_t pos0,
+                                   int32_t T,
+                                   bool is_prefill,
+                                   bool emit_next) const;
+  LoomStatus inject_vision_embeddings(void* stream,
+                                      const SeqState& seq,
+                                      int32_t pos0,
+                                      int32_t T,
+                                      int32_t local_tok_off = 0);
+  bool build_indexer_group_mrope(const SeqState& seq,
+                                 int32_t pos0,
+                                 int32_t num_tokens,
+                                 int32_t compress_ratio,
+                                 std::vector<int32_t>& out_pos3) const;
   LoomStatus run_lm_head_logits(void* stream, const void* d_final_norm, int32_t M_head, void* d_logits);
   void fill_engram_lookback(const SeqState& seq, int32_t pos0, int32_t* out_lb, int32_t lb_n) const;
   void reset_seq_state(SeqState& seq, bool apply_topic_decay);
@@ -970,7 +1066,8 @@ class Hy4FlashModel final : public ILoomModel {
   LoomStatus prefill_chunk_ex(const LoomPrefillBatchDesc& batch,
                               const LoomSamplingParams& sampling,
                               int32_t* out_first_tokens,
-                              LoomTokenLogprob* out_first_logprobs);
+                              LoomTokenLogprob* out_first_logprobs,
+                              bool emit_next = true);
   LoomStatus sample_logits_row(SeqState& seq,
                                uint64_t seq_id,
                                const float* logits_dev_row,
@@ -1097,6 +1194,7 @@ class Hy4FlashModel final : public ILoomModel {
   blocks::EngramHasher engram_hasher_{};
   blocks::AsyncEngramPrefetcher engram_prefetcher_{};
   blocks::DFly2Drafter dfly_drafter_{};
+  vision::Hy4VisionEncoder vision_encoder_{};
   blocks::GpuExpertCache expert_cache_{};
   blocks::KvPrefixCache prefix_cache_{};
   memory::ShuttlePager shuttle_{};
@@ -1126,6 +1224,7 @@ class Hy4FlashModel final : public ILoomModel {
   int32_t recycled_swa_ring_cap_ = 0;
   std::vector<LayerGraphEntry> recycled_swa_graphs_[9];
   ForwardScratch scratch_{};
+  bool vision_scratch_activated_ = false;
 
   /* Reusable host arrays for Path A / Path B / Path C MoE (pre-reserved to E at init) */
   execution::GroupedNvfp4HostScratch moe_grouped_scratch_;

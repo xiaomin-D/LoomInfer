@@ -9,9 +9,9 @@
 //!   channel so GPU work cancels promptly with zero extra-token leaks.
 
 use loom_ffi::{
-    EngineInitConfig, LoomEffectiveConfig, LoomEngine, LoomError, LoomModelCapabilities,
-    LoomStatus, LoomTelemetrySnapshot, LoomTokenLogprob, PrefixRetention, UnifiedSeqInput,
-    UnifiedSeqOutput,
+    EngineInitConfig, ImageInputRef, LoomEffectiveConfig, LoomEngine, LoomError,
+    LoomModelCapabilities, LoomStatus, LoomTelemetrySnapshot, LoomTokenLogprob, LoomVisionConfig,
+    PrefixRetention, UnifiedSeqInput, UnifiedSeqOutput,
 };
 use loom_scheduler::{
     FinishReason, RequestParams, Scheduler, SchedulerStats, StopCheck, StopSequenceMatcher,
@@ -20,7 +20,7 @@ use loom_scheduler::{
 use loom_tokenizer::{CompiledSchema, JsonConstrainedDecoder, StreamingDecoder, Tokenizer};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
@@ -35,6 +35,7 @@ pub enum WorkerError {
     ShutDown,
     ClosedBeforeAccept,
     NotRunning,
+    Overloaded,
     InvalidRequest(String),
 }
 
@@ -46,12 +47,17 @@ impl fmt::Display for WorkerError {
                 f.write_str("engine worker closed before accepting request")
             }
             Self::NotRunning => f.write_str("engine worker thread is not running"),
+            Self::Overloaded => {
+                f.write_str("engine worker submission queue is full; retry shortly")
+            }
             Self::InvalidRequest(msg) => f.write_str(msg),
         }
     }
 }
 
 impl std::error::Error for WorkerError {}
+
+const MAX_PENDING_SUBMITS: usize = 512;
 
 const POSTPROC_RING_CAPACITY: usize = 64;
 const STREAM_EVENT_CHANNEL_CAPACITY: usize = 64;
@@ -101,14 +107,23 @@ pub struct SubmitReply {
     pub events: tokio_mpsc::Receiver<StreamEvent>,
 }
 
+pub(crate) struct PendingSubmitGuard(Arc<AtomicUsize>);
+
+impl Drop for PendingSubmitGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub(crate) enum EngineCmd {
     Submit {
-        params: RequestParams,
+        params: Box<RequestParams>,
         skip_special_tokens: bool,
         preserve_chat_markup: bool,
         compiled_schema: Option<Arc<CompiledSchema>>,
         allow_thinking_prefix: bool,
         reply: oneshot::Sender<Result<SubmitReply, WorkerError>>,
+        _queue_guard: PendingSubmitGuard,
     },
     Cancel {
         seq_id: u64,
@@ -119,8 +134,10 @@ pub(crate) enum EngineCmd {
 #[derive(Clone)]
 pub struct WorkerHandle {
     tx: Sender<EngineCmd>,
+    pending_submits: Arc<AtomicUsize>,
     caps: LoomModelCapabilities,
     effective_cfg: LoomEffectiveConfig,
+    vision_cfg: LoomVisionConfig,
     effective_draft_k: u32,
     tokenizer: Arc<Tokenizer>,
     dummy_weights: bool,
@@ -135,6 +152,10 @@ impl WorkerHandle {
 
     pub fn effective_config(&self) -> LoomEffectiveConfig {
         self.effective_cfg
+    }
+
+    pub fn vision_config(&self) -> LoomVisionConfig {
+        self.vision_cfg
     }
 
     pub fn effective_draft_k(&self) -> u32 {
@@ -155,6 +176,13 @@ impl WorkerHandle {
 
     #[cfg(test)]
     pub(crate) fn mock_for_test() -> (Self, Receiver<EngineCmd>) {
+        Self::mock_for_test_with_vision(LoomVisionConfig::default())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mock_for_test_with_vision(
+        vision_cfg: LoomVisionConfig,
+    ) -> (Self, Receiver<EngineCmd>) {
         let (tx, rx) = mpsc::channel();
         let caps = LoomModelCapabilities {
             num_layers: 2,
@@ -167,8 +195,10 @@ impl WorkerHandle {
         };
         let handle = Self {
             tx,
+            pending_submits: Arc::new(AtomicUsize::new(0)),
             caps,
             effective_cfg: LoomEffectiveConfig::default(),
+            vision_cfg,
             effective_draft_k: 0,
             tokenizer: Arc::new(Tokenizer::dummy()),
             dummy_weights: true,
@@ -208,15 +238,32 @@ impl WorkerHandle {
         compiled_schema: Option<Arc<CompiledSchema>>,
         allow_thinking_prefix: bool,
     ) -> Result<SubmitReply, WorkerError> {
+        let mut cur = self.pending_submits.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_PENDING_SUBMITS {
+                return Err(WorkerError::Overloaded);
+            }
+            match self.pending_submits.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        let queue_guard = PendingSubmitGuard(Arc::clone(&self.pending_submits));
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(EngineCmd::Submit {
-                params,
+                params: Box::new(params),
                 skip_special_tokens,
                 preserve_chat_markup,
                 compiled_schema,
                 allow_thinking_prefix,
                 reply: reply_tx,
+                _queue_guard: queue_guard,
             })
             .map_err(|_| WorkerError::ShutDown)?;
         reply_rx
@@ -840,8 +887,17 @@ pub fn spawn_engine_worker(
 ) -> Result<(WorkerHandle, JoinHandle<()>), LoomError> {
     let dummy_weights = init_cfg.dummy_weights;
     let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCmd>();
-    let (init_tx, init_rx) =
-        mpsc::channel::<Result<(LoomModelCapabilities, LoomEffectiveConfig, u32), LoomError>>();
+    let (init_tx, init_rx) = mpsc::channel::<
+        Result<
+            (
+                LoomModelCapabilities,
+                LoomEffectiveConfig,
+                LoomVisionConfig,
+                u32,
+            ),
+            LoomError,
+        >,
+    >();
     let tok_worker = Arc::clone(&tokenizer);
     let alive = Arc::new(AtomicBool::new(false));
     let alive_worker = Arc::clone(&alive);
@@ -885,6 +941,13 @@ pub fn spawn_engine_worker(
                     return;
                 }
             };
+            let vision_cfg = match engine.vision_config() {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    tracing::warn!(error = %err, "engine.vision_config() failed; defaulting vision to disabled");
+                    LoomVisionConfig::default()
+                }
+            };
 
             let (postproc_tx, postproc_rx) =
                 mpsc::sync_channel::<PostProcMsg>(POSTPROC_RING_CAPACITY);
@@ -911,7 +974,7 @@ pub fn spawn_engine_worker(
                 None => caps.max_draft_k,
             };
             alive_worker.store(true, Ordering::Release);
-            let _ = init_tx.send(Ok((caps, effective_cfg, effective_max_k)));
+            let _ = init_tx.send(Ok((caps, effective_cfg, vision_cfg, effective_max_k)));
 
             let mut scheduler = Scheduler::with_default_draft_k(
                 max_active,
@@ -953,15 +1016,17 @@ pub fn spawn_engine_worker(
             )
         })?;
 
-    let (caps, effective_cfg, effective_draft_k) = init_rx
+    let (caps, effective_cfg, vision_cfg, effective_draft_k) = init_rx
         .recv()
         .map_err(|_| LoomError::new(LoomStatus::ErrIo, "engine worker exited before init"))??;
 
     Ok((
         WorkerHandle {
             tx: cmd_tx,
+            pending_submits: Arc::new(AtomicUsize::new(0)),
             caps,
             effective_cfg,
+            vision_cfg,
             effective_draft_k,
             tokenizer,
             dummy_weights,
@@ -1034,13 +1099,24 @@ fn handle_cmd(
 ) -> bool {
     match cmd {
         EngineCmd::Submit {
-            mut params,
+            params,
             skip_special_tokens,
             preserve_chat_markup,
             compiled_schema,
             allow_thinking_prefix,
             reply,
+            _queue_guard: _,
         } => {
+            let mut params = *params;
+            if scheduler.stats().queued_requests >= MAX_PENDING_SUBMITS {
+                tracing::warn!(
+                    queued = scheduler.stats().queued_requests,
+                    limit = MAX_PENDING_SUBMITS,
+                    "rejected submission: scheduler queue at capacity"
+                );
+                let _ = reply.send(Err(WorkerError::Overloaded));
+                return false;
+            }
             let prompt_tokens = params.prompt_tokens.len();
             let stop_sequences = params.stop_sequences.clone();
             if compiled_schema.is_some() {
@@ -1186,6 +1262,36 @@ fn run_worker_loop(
             match engine.create_seq(admitted.seq_id, &admitted.prefix_hashes) {
                 Ok(matched) => {
                     scheduler.mark_created(admitted.seq_id);
+                    if !admitted.images.is_empty() {
+                        let image_refs: Vec<ImageInputRef<'_>> = admitted
+                            .images
+                            .iter()
+                            .map(|img| ImageInputRef {
+                                rgb_bytes: img.rgb_bytes.as_slice(),
+                                width: img.width,
+                                height: img.height,
+                                token_offset: img.token_offset,
+                                num_tokens: img.num_tokens,
+                            })
+                            .collect();
+                        if let Err(err) = engine.set_seq_images(admitted.seq_id, &image_refs) {
+                            scheduler.fail_seq(admitted.seq_id);
+                            constrained_decoders.remove(&admitted.seq_id);
+                            if postproc_tx
+                                .send(PostProcMsg::Error {
+                                    seq_id: admitted.seq_id,
+                                    message: err.to_string(),
+                                })
+                                .is_err()
+                            {
+                                tracing::error!(
+                                    "post-processor thread exited unexpectedly; stopping engine worker"
+                                );
+                                return;
+                            }
+                            continue;
+                        }
+                    }
                     let applied = scheduler.apply_matched_prefix(admitted.seq_id, matched);
                     if postproc_tx
                         .send(PostProcMsg::Started {

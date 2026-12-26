@@ -1,4 +1,4 @@
-//! Safe Rust C11 ABI v3 bindings & RAII wrapper for `libloom_runner` (`runtime/include/loom.h`).
+//! Safe Rust C11 ABI v4 bindings & RAII wrapper for `libloom_runner` (`runtime/include/loom.h`).
 
 pub mod abi;
 pub mod engine;
@@ -6,17 +6,18 @@ pub mod error;
 
 pub use abi::{
     LoomConfigOverride, LoomDrafterKind, LoomEffectiveConfig, LoomEngineConfig, LoomEngineOpaque,
-    LoomLogprobEntry, LoomModelCapabilities, LoomSamplingParams, LoomStepOutput,
+    LoomImageInput, LoomLogprobEntry, LoomModelCapabilities, LoomSamplingParams, LoomStepOutput,
     LoomTelemetrySnapshot, LoomTokenLogprob, LoomUnifiedBatchDesc, LoomUnifiedSeqDesc,
-    LOOM_ABI_VERSION, LOOM_CFG_ALL_VALID_MASK, LOOM_CFG_HAS_AUTO_WARMUP, LOOM_CFG_HAS_CPU_CORES,
-    LOOM_CFG_HAS_DENSE_QUANT, LOOM_CFG_HAS_DEVICE_ID, LOOM_CFG_HAS_DRAFT_DIR,
-    LOOM_CFG_HAS_MAX_LAYERS, LOOM_CFG_HAS_PINNED_BUD, LOOM_CFG_HAS_RAM_BUDGET,
-    LOOM_CFG_HAS_VRAM_BUDGET, LOOM_CFG_NONE, LOOM_EFFECTIVE_CONFIG_V1_SIZE, LOOM_MAX_TOP_LOGPROBS,
-    LOOM_PREFIX_BLOCK_TOKENS,
+    LoomVisionConfig, LOOM_ABI_VERSION, LOOM_CFG_ALL_VALID_MASK, LOOM_CFG_HAS_AUTO_WARMUP,
+    LOOM_CFG_HAS_CPU_CORES, LOOM_CFG_HAS_DENSE_QUANT, LOOM_CFG_HAS_DEVICE_ID,
+    LOOM_CFG_HAS_DRAFT_DIR, LOOM_CFG_HAS_MAX_LAYERS, LOOM_CFG_HAS_PINNED_BUD,
+    LOOM_CFG_HAS_RAM_BUDGET, LOOM_CFG_HAS_VRAM_BUDGET, LOOM_CFG_NONE,
+    LOOM_EFFECTIVE_CONFIG_V1_SIZE, LOOM_MAX_TOP_LOGPROBS, LOOM_PREFIX_BLOCK_TOKENS,
+    LOOM_VISION_CONFIG_V1_SIZE,
 };
 pub use engine::{
-    abi_version, last_error, EngineInitConfig, LoomEngine, PrefixRetention, UnifiedBatchError,
-    UnifiedSeqInput, UnifiedSeqOutput,
+    abi_version, last_error, EngineInitConfig, ImageInputRef, LoomEngine, PrefixRetention,
+    UnifiedBatchError, UnifiedSeqInput, UnifiedSeqOutput,
 };
 pub use error::{LoomError, LoomStatus};
 pub use loom_common::SamplingParams;
@@ -66,6 +67,10 @@ mod tests {
         assert!(header.contains(&format!(
             "#define LOOM_EFFECTIVE_CONFIG_V1_SIZE {}u",
             LOOM_EFFECTIVE_CONFIG_V1_SIZE
+        )));
+        assert!(header.contains(&format!(
+            "#define LOOM_VISION_CONFIG_V1_SIZE {}u",
+            LOOM_VISION_CONFIG_V1_SIZE
         )));
         assert!(header.contains(&format!(
             "#define LOOM_CFG_ALL_VALID_MASK 0x{:X}u",
@@ -215,6 +220,27 @@ mod tests {
         assert_eq!(offset_of!(LoomEffectiveConfig, vram_budget_gib), 32);
         assert_eq!(offset_of!(LoomEffectiveConfig, ram_budget_gib), 40);
         assert_eq!(offset_of!(LoomEffectiveConfig, dense_quant), 48);
+
+        assert_eq!(size_of::<LoomVisionConfig>(), 40);
+        assert_eq!(align_of::<LoomVisionConfig>(), 4);
+        assert_eq!(offset_of!(LoomVisionConfig, struct_size), 0);
+        assert_eq!(offset_of!(LoomVisionConfig, enabled), 4);
+        assert_eq!(offset_of!(LoomVisionConfig, patch_size), 8);
+        assert_eq!(offset_of!(LoomVisionConfig, merge_size), 12);
+        assert_eq!(offset_of!(LoomVisionConfig, min_pixels), 16);
+        assert_eq!(offset_of!(LoomVisionConfig, max_pixels), 20);
+        assert_eq!(offset_of!(LoomVisionConfig, use_image_newline), 24);
+        assert_eq!(offset_of!(LoomVisionConfig, image_start_token_id), 28);
+        assert_eq!(offset_of!(LoomVisionConfig, image_end_token_id), 32);
+        assert_eq!(offset_of!(LoomVisionConfig, image_token_id), 36);
+
+        assert_eq!(size_of::<LoomImageInput>(), 24);
+        assert_eq!(align_of::<LoomImageInput>(), 8);
+        assert_eq!(offset_of!(LoomImageInput, rgb_bytes), 0);
+        assert_eq!(offset_of!(LoomImageInput, width), 8);
+        assert_eq!(offset_of!(LoomImageInput, height), 12);
+        assert_eq!(offset_of!(LoomImageInput, token_offset), 16);
+        assert_eq!(offset_of!(LoomImageInput, num_tokens), 20);
 
         assert_eq!(size_of::<LoomTelemetrySnapshot>(), 168);
         assert_eq!(align_of::<LoomTelemetrySnapshot>(), 8);
@@ -537,5 +563,51 @@ mod tests {
         engine
             .release_seq(50, PrefixRetention::Drop)
             .expect("release 50");
+    }
+
+    #[test]
+    fn live_ffi_vision_config_and_set_images_on_dummy_engine() {
+        let _guard = TEST_ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut engine = LoomEngine::init(EngineInitConfig::dummy(2)).expect("dummy engine init");
+        let vcfg = engine.vision_config().expect("vision_config");
+        assert_eq!(vcfg.struct_size, LOOM_VISION_CONFIG_V1_SIZE);
+        assert!(!vcfg.is_enabled());
+
+        assert_eq!(engine.create_seq(77, &[]).expect("create_seq 77"), 0);
+        // Clearing images on a text-only engine is a safe no-op.
+        engine.set_seq_images(77, &[]).expect("clear images no-op");
+        // Attaching non-empty images on a non-vision model returns ErrUnsupportedModel or ErrInvalidArg.
+        let rgb = vec![0u8; 32 * 32 * 3];
+        let err = engine
+            .set_seq_images(
+                77,
+                &[ImageInputRef {
+                    rgb_bytes: &rgb,
+                    width: 32,
+                    height: 32,
+                    token_offset: 1,
+                    num_tokens: 4,
+                }],
+            )
+            .expect_err("non-vision engine must reject image attachments");
+        assert!(err.is(LoomStatus::ErrUnsupportedModel) || err.is(LoomStatus::ErrInvalidArg));
+        // Bad RGB buffer size is rejected safely before crossing FFI.
+        let bad_err = engine
+            .set_seq_images(
+                77,
+                &[ImageInputRef {
+                    rgb_bytes: &[0u8; 5],
+                    width: 32,
+                    height: 32,
+                    token_offset: 1,
+                    num_tokens: 4,
+                }],
+            )
+            .expect_err("mismatched rgb_bytes len must fail");
+        assert!(bad_err.is(LoomStatus::ErrInvalidArg));
+
+        engine
+            .release_seq(77, PrefixRetention::Drop)
+            .expect("release 77");
     }
 }

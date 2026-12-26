@@ -185,6 +185,17 @@ __device__ __forceinline__ void rope_sincos_f64_nospill(
   *out_c = static_cast<float>(cd);
 }
 
+/* Interleaved 3D MRoPE axis selector matching Hy4 / Hy4.1-Flash (`mrope_section = [S0, S1, S2]`,
+ * `mrope_interleaved = true`): pair % 3 == 1 && pair < 3*S1 -> p1; pair % 3 == 2 && pair < 3*S2 -> p2; else p0. */
+__device__ __forceinline__ int32_t mrope_select_pos(
+    int32_t p0, int32_t p1, int32_t p2, int32_t pair, int32_t s1, int32_t s2) {
+  const int32_t rem = pair % 3;
+  const int64_t pair64 = static_cast<int64_t>(pair);
+  if (rem == 1 && pair64 < static_cast<int64_t>(s1) * 3LL) return p1;
+  if (rem == 2 && pair64 < static_cast<int64_t>(s2) * 3LL) return p2;
+  return p0;
+}
+
 /* Internal global scratch release hooks invoked by loom_cuda_release_scratch() on engine shutdown. */
 void release_bf16_gemm_scratch();
 void release_fp8_prefill_cublaslt_scratch();

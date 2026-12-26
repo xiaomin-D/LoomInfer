@@ -480,6 +480,7 @@ bool parse_tuning_strict(EnvLookupFn&& resolve_env,
   /* 5. Hy4-Flash (Stable + Debug) */
   if (!req_bool("LOOM_HY4_DFLY2", tc.hy4_dfly2)) return false;
   if (!req_bool("LOOM_HY4_LOWBIT_KV", tc.hy4_lowbit_kv)) return false;
+  if (!req_bool("LOOM_HY4_VISION", tc.hy4_vision)) return false;
   if (!req_bool("LOOM_HY4_STEP_PROFILING", tc.hy4_profile)) return false;
 
   /* 6. Qwen4-MoE (Stable + Debug) */
@@ -666,6 +667,8 @@ constexpr TuningVarMeta kTuningRegistry[] = {
      "Enable Hy4-Flash DFly2 speculative drafter (0 disables)."},
     {"LOOM_HY4_LOWBIT_KV", TuningCategory::kStable, "1", "hy4.lowbit_kv", "hy4",
      "Enable OCP MXFP8 KV cache compression for Hy4-Flash."},
+    {"LOOM_HY4_VISION", TuningCategory::kStable, "1", "hy4.vision", "hy4",
+     "Enable native Hy4 / Hy4.1-Flash vision encoder for multimodal image inputs (0 disables)."},
     {"LOOM_L2_EXPERT_GIB", TuningCategory::kStable, "auto", "", "shuttle",
      "Explicit L2 pinned host RAM budget in GiB for MoE experts."},
     {"LOOM_L3_CACHE_DIR", TuningCategory::kStable, "", "shuttle.l3_cache_dir", "shuttle",

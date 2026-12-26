@@ -129,6 +129,7 @@ add_library(loom_core STATIC
   runtime/sampling/sampler.cpp
   runtime/speculative/dfly2_drafter.cpp
   runtime/speculative/spec_controller.cpp
+  runtime/vision/hy4_vision_encoder.cpp
 )
 target_include_directories(loom_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/runtime/include>
@@ -283,6 +284,12 @@ if(LOOM_BUILD_TESTS)
   add_test(NAME hy41_int4_loader COMMAND test_hy41_int4_loader)
   set_tests_properties(hy41_int4_loader PROPERTIES LABELS "unit")
 
+  add_executable(test_hy4_vision tests/test_hy4_vision.cpp)
+  loom_apply_warnings(test_hy4_vision)
+  target_link_libraries(test_hy4_vision PRIVATE loom_runner loom_core)
+  add_test(NAME hy4_vision COMMAND test_hy4_vision)
+  set_tests_properties(hy4_vision PROPERTIES LABELS "unit")
+
   add_executable(test_cpu_nvfp4_ops tests/test_cpu_nvfp4_ops.cpp)
   loom_apply_warnings(test_cpu_nvfp4_ops)
   target_link_libraries(test_cpu_nvfp4_ops PRIVATE loom_core)
@@ -312,6 +319,11 @@ if(LOOM_BUILD_TESTS)
       target_link_libraries(test_cuda_int4_fp8block PRIVATE loom_core)
       add_test(NAME cuda_int4_fp8block COMMAND test_cuda_int4_fp8block)
       set_tests_properties(cuda_int4_fp8block PROPERTIES LABELS "gpu")
+
+      add_executable(test_cuda_hy4_vision tests/test_cuda_hy4_vision.cu)
+      target_link_libraries(test_cuda_hy4_vision PRIVATE loom_core)
+      add_test(NAME cuda_hy4_vision COMMAND test_cuda_hy4_vision)
+      set_tests_properties(cuda_hy4_vision PROPERTIES LABELS "gpu" SKIP_RETURN_CODE 77)
     else()
       message(STATUS "[Loom] Skipping test_cuda_nvfp4_gemm.cu and test_cuda_int4_fp8block.cu (no nvcc, C++ CUDA runtime tests remain enabled)")
     endif()

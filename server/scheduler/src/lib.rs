@@ -13,6 +13,8 @@ pub use stop::{StopCheck, StopSequenceMatcher};
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 /// Typed submission error returned by [`Scheduler::submit`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +75,65 @@ pub enum RequestState {
     Cancelled,
 }
 
+/// RAII byte-budget lease backed by a process-wide atomic byte counter.
+///
+/// Dropping the final owner automatically releases `bytes` back to the shared admission pool
+/// whether the image finishes encoding, is cancelled while queued, or errors before submission.
+#[derive(Debug)]
+pub struct ByteLease {
+    counter: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl ByteLease {
+    /// Wrap `bytes` that have already been added to `counter`.
+    pub fn new(counter: Arc<AtomicUsize>, bytes: usize) -> Self {
+        Self { counter, bytes }
+    }
+
+    /// Reserved byte count owned by this lease.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl Drop for ByteLease {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.counter.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Decoded RGB8 image span scheduled with a multimodal request.
+#[derive(Debug, Clone)]
+pub struct ScheduledImage {
+    /// Packed RGB8 bytes (`width * height * 3`).
+    pub rgb_bytes: Vec<u8>,
+    /// Source image width in pixels.
+    pub width: u32,
+    /// Source image height in pixels.
+    pub height: u32,
+    /// Starting token index of the `<image_pad>` span inside `prompt_tokens`.
+    pub token_offset: u32,
+    /// Number of visual tokens expected for this image.
+    pub num_tokens: u32,
+    /// Optional process-wide RGB memory-budget lease released automatically on drop.
+    pub rgb_lease: Option<Arc<ByteLease>>,
+}
+
+impl PartialEq for ScheduledImage {
+    fn eq(&self, other: &Self) -> bool {
+        self.rgb_bytes == other.rgb_bytes
+            && self.width == other.width
+            && self.height == other.height
+            && self.token_offset == other.token_offset
+            && self.num_tokens == other.num_tokens
+    }
+}
+
+impl Eq for ScheduledImage {}
+
 /// Input specification for scheduling a generation request.
 #[derive(Debug, Clone)]
 pub struct RequestParams {
@@ -80,6 +141,8 @@ pub struct RequestParams {
     pub prompt_tokens: Vec<i32>,
     /// Precomputed Radix prefix block hashes for KV cache reuse.
     pub prefix_hashes: Vec<u64>,
+    /// Optional decoded RGB8 images bound to this sequence before prefill.
+    pub images: Vec<ScheduledImage>,
     /// Maximum number of output tokens to generate.
     pub max_tokens: usize,
     /// Sampling and logprob controls.
@@ -99,6 +162,7 @@ impl RequestParams {
         Self {
             prompt_tokens,
             prefix_hashes: Vec::new(),
+            images: Vec::new(),
             max_tokens,
             sampling: SamplingParams::greedy(),
             eos_token_ids: Vec::new(),
@@ -113,6 +177,7 @@ impl RequestParams {
 pub struct AdmittedSeq {
     pub seq_id: u64,
     pub prefix_hashes: Vec<u64>,
+    pub images: Vec<ScheduledImage>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -243,9 +308,15 @@ impl Scheduler {
     /// Submit a new request into the `Queued` state and return its unique `seq_id`.
     ///
     /// Rejects empty `prompt_tokens` upfront so no unadmitted entry can ever leak.
-    pub fn submit(&mut self, params: RequestParams) -> Result<u64, SchedulerError> {
+    pub fn submit(&mut self, mut params: RequestParams) -> Result<u64, SchedulerError> {
         if params.prompt_tokens.is_empty() {
             return Err(SchedulerError::EmptyPrompt);
+        }
+        // Vision sequences embed unique pixel features and 3D MRoPE coordinates; never reuse or
+        // publish token-ID-keyed prefix KV blocks for them.
+        if !params.images.is_empty() {
+            params.prefix_hashes.clear();
+            params.keep_as_prefix = false;
         }
         let seq_id = self.next_seq_id;
         self.next_seq_id += 1;
@@ -330,9 +401,11 @@ impl Scheduler {
             }
             let total = entry.params.prompt_tokens.len();
             entry.state = RequestState::Prefilling { offset: 0, total };
+            let images = std::mem::take(&mut entry.params.images);
             admitted.push(AdmittedSeq {
                 seq_id,
                 prefix_hashes: entry.params.prefix_hashes.clone(),
+                images,
             });
         }
         admitted

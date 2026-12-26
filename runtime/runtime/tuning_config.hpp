@@ -140,6 +140,7 @@ struct TuningConfig {
   std::string layer_major_prefill;
   bool hy4_dfly2 = true;
   bool hy4_lowbit_kv = true;
+  bool hy4_vision = true;
   bool hy4_profile = false;
   std::optional<int32_t> hy4_dualbus_pct;
   bool cpu_emulate_w4a4 = true;

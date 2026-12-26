@@ -47,7 +47,7 @@ LoomStatus Hy4FlashModel::step_unified(const LoomUnifiedBatchDesc& batch,
        * Always restore suppress_prefill_publish_ via RAII guard on every return/exception path. */
       memory::ScopedSuppressFlag sup_guard(suppress_prefill_publish_,
                                            (!use_lowbit_kv_) && (!sd.emit_next_token));
-      LoomStatus st = prefill_chunk_ex(pdesc, sd.sampling, &first_tok, first_lp);
+      LoomStatus st = prefill_chunk_ex(pdesc, sd.sampling, &first_tok, first_lp, sd.emit_next_token);
       if (st != LOOM_OK) return st;
       if (sd.emit_next_token) {
         out_tokens->accepted_counts[0] = 1;
@@ -135,9 +135,19 @@ LoomStatus Hy4FlashModel::step_unified(const LoomUnifiedBatchDesc& batch,
           static_cast<uint64_t>(caps_.max_context_len)) {
         return LOOM_ERR_INVALID_ARG;
       }
+      if (validate_vision_chunk(it->second, batch.token_ids + sd.token_offset,
+                                static_cast<int32_t>(sd.pos_offset), static_cast<int32_t>(sd.num_tokens),
+                                /*is_prefill=*/true, sd.emit_next_token) != LOOM_OK) {
+        return LOOM_ERR_INVALID_ARG;
+      }
     } else {
       if (sd.num_tokens < 1u) return LOOM_ERR_INVALID_ARG;
       if (static_cast<uint64_t>(sd.pos_offset) + 1u > static_cast<uint64_t>(caps_.max_context_len)) {
+        return LOOM_ERR_INVALID_ARG;
+      }
+      if (validate_vision_chunk(it->second, batch.token_ids + sd.token_offset,
+                                static_cast<int32_t>(sd.pos_offset), 1,
+                                /*is_prefill=*/false, /*emit_next=*/true) != LOOM_OK) {
         return LOOM_ERR_INVALID_ARG;
       }
     }
@@ -213,7 +223,8 @@ LoomStatus Hy4FlashModel::step_unified(const LoomUnifiedBatchDesc& batch,
             lm_head_bf16_.ptr,
             lm_head_fp8_.is_fp8() ? lm_head_fp8_.fp8.ptr : nullptr,
             lm_head_fp8_.is_fp8() ? static_cast<const float*>(lm_head_fp8_.fp8_scales.ptr) : nullptr,
-            dprobs.data());
+            dprobs.data(),
+            seq.mrope_position_delta);
         if (dst != LOOM_OK) return dst;
         total_draft_ms += static_cast<double>(pal::monotonic_ns() - t_d0) / 1e6;
         /* Per-sequence confidence trim in pure-decode multi-seq batches (B=2..4): skip low-confidence
@@ -400,6 +411,7 @@ LoomStatus Hy4FlashModel::step_unified(const LoomUnifiedBatchDesc& batch,
       auto& w = work[i];
       SeqState& seq = *w.seq;
       seq.kv_len = staged_commit_len[i];
+      seq.release_consumed_vision_embeddings();
       if (staged_hist_count[i] > 0u) {
         seq.token_history.insert(seq.token_history.end(),
                                  flat_tokens.data() + w.tok_off,
@@ -519,20 +531,59 @@ LoomStatus Hy4FlashModel::forward_batch_unified(std::vector<UnifiedForwardSlice>
 
   const int32_t D = cfg_.hidden_size;
   const int32_t HC = cfg_.hc_mult;
+  const bool has_vision_scratch = (s.d_rope_positions.ptr != nullptr);
+  auto* h_rope_pos = has_vision_scratch ? s.h_step_rope_positions.as<int32_t>() : nullptr;
+  auto* h_mrope_pos = has_vision_scratch ? s.h_step_mrope_positions.as<int32_t>() : nullptr;
+  bool batch_use_mrope = false;
+  if (has_vision_scratch) {
+    for (const auto& sl : slices) {
+      for (int32_t t = 0; t < sl.num_toks; ++t) {
+        const int32_t gidx = sl.tok_off + t;
+        const int32_t lpos = flat_positions[gidx];
+        if (sl.seq->has_vision()) {
+          int32_t p3[3];
+          sl.seq->mrope_pos_for(lpos, p3);
+          h_rope_pos[gidx] = p3[0];
+          h_mrope_pos[static_cast<size_t>(gidx) * 3ULL + 0] = p3[0];
+          h_mrope_pos[static_cast<size_t>(gidx) * 3ULL + 1] = p3[1];
+          h_mrope_pos[static_cast<size_t>(gidx) * 3ULL + 2] = p3[2];
+          if (p3[0] != p3[1] || p3[0] != p3[2]) batch_use_mrope = true;
+        } else {
+          h_rope_pos[gidx] = lpos;
+          h_mrope_pos[static_cast<size_t>(gidx) * 3ULL + 0] = lpos;
+          h_mrope_pos[static_cast<size_t>(gidx) * 3ULL + 1] = lpos;
+          h_mrope_pos[static_cast<size_t>(gidx) * 3ULL + 2] = lpos;
+        }
+      }
+    }
+  }
   std::memcpy(s.h_step_tokens.as<int32_t>(), flat_tokens, static_cast<size_t>(T_total) * sizeof(int32_t));
   std::memcpy(s.h_step_positions.as<int32_t>(), flat_positions, static_cast<size_t>(T_total) * sizeof(int32_t));
   if (loom_cuda_memcpy_h2d(compute_stream_, s.d_token_ids.ptr, s.h_step_tokens.as<void>(),
                            static_cast<size_t>(T_total) * 4) != 0 ||
       loom_cuda_memcpy_h2d(compute_stream_, s.d_positions.ptr, s.h_step_positions.as<void>(),
-                           static_cast<size_t>(T_total) * 4) != 0) {
+                           static_cast<size_t>(T_total) * 4) != 0 ||
+      (has_vision_scratch && loom_cuda_memcpy_h2d(compute_stream_, s.d_rope_positions.ptr, h_rope_pos,
+                                                  static_cast<size_t>(T_total) * 4) != 0) ||
+      (batch_use_mrope && loom_cuda_memcpy_h2d(compute_stream_, s.d_mrope_positions.ptr, h_mrope_pos,
+                                               static_cast<size_t>(T_total) * 3ULL * 4ULL) != 0)) {
     return LOOM_ERR_CUDA;
   }
+  const int32_t* d_rope_pos_all =
+      has_vision_scratch ? static_cast<const int32_t*>(s.d_rope_positions.ptr)
+                         : static_cast<const int32_t*>(s.d_positions.ptr);
+  const int32_t* d_mrope_pos3_all = batch_use_mrope ? static_cast<const int32_t*>(s.d_mrope_positions.ptr) : nullptr;
 
-  /* 1. Batched Token Embedding -> 4-stream iHC residual [T_total, 4, 3072] */
+  /* 1. Batched Token Embedding -> 4-stream iHC residual [T_total, 4, 3072], then splice vision spans. */
   if (loom_cuda_embed_lookup_ihc(compute_stream_, embed_tokens_dev(),
                                  static_cast<const int32_t*>(s.d_token_ids.ptr),
                                  T_total, cfg_.vocab_size, D, HC, s.d_residual.ptr) != 0) {
     return LOOM_ERR_CUDA;
+  }
+  for (const auto& sl : slices) {
+    if ((st = inject_vision_embeddings(compute_stream_, *sl.seq, sl.pos0, sl.num_toks, sl.tok_off)) != LOOM_OK) {
+      return st;
+    }
   }
   if (out_mutated) *out_mutated = true;
 
@@ -558,7 +609,8 @@ LoomStatus Hy4FlashModel::forward_batch_unified(std::vector<UnifiedForwardSlice>
 
     /* 2a. Batched Pre-Attention Projections across ALL T_total tokens! */
     const bool allow_unified_mxfp8 = (!is_mixed_or_prefill && T_total >= 1 && T_total <= 32);
-    if ((st = run_mla_pre_proj(compute_stream_, lg, T_total, /*use_dual_qkv=*/allow_unified_mxfp8)) != LOOM_OK) {
+    if ((st = run_mla_pre_proj(compute_stream_, lg, T_total, /*use_dual_qkv=*/allow_unified_mxfp8,
+                               d_rope_pos_all, d_mrope_pos3_all)) != LOOM_OK) {
       return st;
     }
 
@@ -572,14 +624,16 @@ LoomStatus Hy4FlashModel::forward_batch_unified(std::vector<UnifiedForwardSlice>
         const int32_t new_kv = sl.pos0 + Ti;
         const void* kva_i = static_cast<const uint8_t*>(s.d_kv_a.ptr) + static_cast<size_t>(sl.tok_off) * kva_row;
         const int32_t* pos_i = static_cast<const int32_t*>(s.d_positions.ptr) + sl.tok_off;
+        const int32_t* rpos_i = d_rope_pos_all + sl.tok_off;
+        const int32_t* mrpos_i = d_mrope_pos3_all ? (d_mrope_pos3_all + static_cast<size_t>(sl.tok_off) * 3ULL) : nullptr;
         const void* qa_i = static_cast<const uint8_t*>(s.d_q_abs.ptr) + static_cast<size_t>(sl.tok_off) * H * KV_RANK * 2ULL;
         const void* qp_i = static_cast<const uint8_t*>(s.d_q.ptr) + (static_cast<size_t>(sl.tok_off) * H * QK + NOPE) * 2ULL;
         void* out_i = static_cast<uint8_t*>(s.d_out_lat.ptr) + static_cast<size_t>(sl.tok_off) * H * KV_RANK * 2ULL;
         void* dst_mx = use_lowbit_kv_ ? sl.seq->swa_kv_mxfp8[l].ptr : nullptr;
         void* dst_kvc = use_lowbit_kv_ ? nullptr : (static_cast<uint8_t*>(sl.seq->swa_kv_c[l].ptr) + static_cast<size_t>(sl.pos0) * kvc_row);
         void* dst_kpe = use_lowbit_kv_ ? nullptr : (static_cast<uint8_t*>(sl.seq->swa_k_pe[l].ptr) + static_cast<size_t>(sl.pos0) * kpe_row);
-        if ((st = run_kv_norm_rope_write(compute_stream_, lg, kva_i, pos_i, use_lowbit_kv_ ? pos_i : nullptr,
-                                         Ti, sl.seq->swa_ring_cap, dst_mx, dst_kvc, dst_kpe)) != LOOM_OK ||
+        if ((st = run_kv_norm_rope_write(compute_stream_, lg, kva_i, rpos_i, use_lowbit_kv_ ? pos_i : nullptr,
+                                         Ti, sl.seq->swa_ring_cap, dst_mx, dst_kvc, dst_kpe, mrpos_i)) != LOOM_OK ||
             (st = run_mla_dense_attn(compute_stream_, lg, qa_i, qp_i, pos_i, Ti, nullptr, new_kv,
                                      sl.seq->swa_ring_cap, cfg_.sliding_window, nullptr, dst_mx,
                                      use_lowbit_kv_ ? nullptr : sl.seq->swa_kv_c[l].ptr,
@@ -589,9 +643,9 @@ LoomStatus Hy4FlashModel::forward_batch_unified(std::vector<UnifiedForwardSlice>
       }
     } else {
       if ((st = run_kv_norm_rope_write(compute_stream_, lg, s.d_kv_a.ptr,
-                                       static_cast<const int32_t*>(s.d_positions.ptr), nullptr, T_total,
+                                       d_rope_pos_all, nullptr, T_total,
                                        /*ring_cap=*/0, s.d_new_kv_mxfp8.ptr, s.d_new_kv_c.ptr,
-                                       s.d_new_k_pe.ptr)) != LOOM_OK) {
+                                       s.d_new_k_pe.ptr, d_mrope_pos3_all)) != LOOM_OK) {
         return st;
       }
       const auto iv = lg.indexer.present ? lg.indexer.view() : blocks::CompressedIndexerWeightsView{};
@@ -618,15 +672,22 @@ LoomStatus Hy4FlashModel::forward_batch_unified(std::vector<UnifiedForwardSlice>
         if (lg.indexer.present) {
           const void* tk_i = static_cast<const uint8_t*>(s.d_idx_tok_k_norm.ptr) +
                              static_cast<size_t>(sl.tok_off) * 128ULL * 2ULL;
+          std::vector<int32_t> sl_grp_mrope;
+          const bool has_sl_grp_mrope = build_indexer_group_mrope(
+              *sl.seq, sl.pos0, Ti, cfg_.compressed_indexer_compress_ratio, sl_grp_mrope);
           if (!hpool.update_indexer_groups(compute_stream_, sl.pos0, Ti, tk_i, iv,
                                            cfg_.rms_norm_eps, lg.rope_theta,
-                                           s.d_idx_raw_groups.ptr, s.d_idx_grp_pos.ptr)) {
+                                           s.d_idx_raw_groups.ptr, s.d_idx_grp_pos.ptr,
+                                           has_sl_grp_mrope ? sl_grp_mrope.data() : nullptr,
+                                           cfg_.mrope_section[1], cfg_.mrope_section[2])) {
             return LOOM_ERR_CUDA;
           }
         }
         const void* qa_i = static_cast<const uint8_t*>(s.d_q_abs.ptr) + static_cast<size_t>(sl.tok_off) * H * KV_RANK * 2ULL;
         const void* qp_i = static_cast<const uint8_t*>(s.d_q.ptr) + (static_cast<size_t>(sl.tok_off) * H * QK + NOPE) * 2ULL;
         const int32_t* pos_i = static_cast<const int32_t*>(s.d_positions.ptr) + sl.tok_off;
+        const int32_t* rpos_i = d_rope_pos_all + sl.tok_off;
+        const int32_t* mrpos_i = d_mrope_pos3_all ? (d_mrope_pos3_all + static_cast<size_t>(sl.tok_off) * 3ULL) : nullptr;
         void* out_i = static_cast<uint8_t*>(s.d_out_lat.ptr) + static_cast<size_t>(sl.tok_off) * H * KV_RANK * 2ULL;
         if (!(lg.indexer.present && hpool.should_use_sparse(new_kv) && hpool.num_complete_groups() > 0)) {
           if ((st = run_mla_dense_attn(compute_stream_, lg, qa_i, qp_i, pos_i, Ti, nullptr, new_kv,
@@ -643,7 +704,8 @@ LoomStatus Hy4FlashModel::forward_batch_unified(std::vector<UnifiedForwardSlice>
                                           /*allow_gpu_fastpath=*/false, /*warm_seed_last=*/false,
                                           /*dfly_src_row0=*/sl.emit_tok_off - sl.tok_off,
                                           /*dfly_cnt=*/sl.emit_cnt, /*dfly_dst_row=*/sl.head_off,
-                                          /*dfly_alloc_rows=*/0, &dfly_cap)) != LOOM_OK) {
+                                          /*dfly_alloc_rows=*/0, &dfly_cap,
+                                          rpos_i, mrpos_i)) != LOOM_OK) {
             return st;
           }
           if (dfly_cap) ++sl.dfly_topk_captured_layers;

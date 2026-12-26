@@ -7,6 +7,7 @@ use crate::protocol::wire::{
     ReasoningControlsWire, ResponseFormatWire, SamplingWire, StopWire, ToolArgumentsWire,
     ToolChoice, ToolChoiceWire, ToolNamespaceWire,
 };
+use crate::vision::{strip_image_sentinels, RawImageInput};
 use loom_common::SamplingParams;
 use loom_scheduler::FinishReason;
 use loom_tokenizer::{
@@ -19,12 +20,16 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, RwLock};
 
 const MAX_STORED_RESPONSES: usize = 256;
+/// Global raw-image byte budget across all stored Responses entries (32 MiB).
+pub const MAX_STORED_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum raw-image bytes retained for any single stored Response turn (16 MiB).
+pub const MAX_SINGLE_RESPONSE_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_METADATA_PAIRS: usize = 16;
 const MAX_METADATA_KEY_CHARS: usize = 64;
 const MAX_METADATA_VALUE_CHARS: usize = 512;
 
 /// Stored Responses API turn enabling `GET /v1/responses/{id}`, `DELETE /v1/responses/{id}`,
-/// and `previous_response_id` multi-turn chaining.
+/// and `previous_response_id` multi-turn chaining (including bounded multimodal image retention).
 #[derive(Debug, Clone)]
 pub struct StoredResponse {
     /// Response identifier (`resp_<32hex>`).
@@ -36,6 +41,15 @@ pub struct StoredResponse {
     /// Whether `messages[0]` was synthesized from `request.instructions` (and therefore must not
     /// be inherited by a subsequent turn via `previous_response_id`).
     pub has_instructions_system: bool,
+    /// Raw multimodal images retained for subsequent `previous_response_id` replay.
+    pub(crate) images: Vec<RawImageInput>,
+    /// Sentinel prefix matching image placeholders inside `messages` (empty if no retained images).
+    pub(crate) image_sentinel_prefix: String,
+    /// `true` when this turn had images that could not be retained within store memory caps
+    /// (chaining `previous_response_id` from such a turn returns HTTP 400 rather than silently dropping images).
+    pub(crate) images_omitted: bool,
+    /// Approximate heap bytes occupied by `images`.
+    pub(crate) image_bytes: usize,
 }
 
 /// Bounded in-memory Responses API store enabling `previous_response_id` multi-turn chaining,
@@ -64,12 +78,37 @@ impl ResponseStore {
         }
     }
 
-    /// Insert or replace a stored response entry, evicting the oldest entry if full.
-    pub fn insert(&self, entry: StoredResponse) {
+    /// Insert or replace a stored response entry, enforcing both entry-count and global
+    /// raw-image byte ceilings by evicting oldest entries first.
+    pub fn insert(&self, mut entry: StoredResponse) {
+        let computed_bytes: usize = entry.images.iter().fold(0usize, |acc, img| {
+            acc.saturating_add(img.approx_wire_bytes())
+        });
+        if computed_bytes > MAX_SINGLE_RESPONSE_IMAGE_BYTES {
+            strip_image_sentinels(&mut entry.messages, &entry.image_sentinel_prefix);
+            entry.images.clear();
+            entry.image_sentinel_prefix.clear();
+            entry.images_omitted = true;
+            entry.image_bytes = 0;
+        } else {
+            entry.image_bytes = computed_bytes;
+        }
+
         let mut q = self.recover_write();
         q.retain(|r| r.id != entry.id);
-        if q.len() >= MAX_STORED_RESPONSES {
-            q.pop_front();
+        let mut total_img_bytes: usize = q
+            .iter()
+            .fold(0usize, |acc, r| acc.saturating_add(r.image_bytes));
+        while q.len() >= MAX_STORED_RESPONSES
+            || (entry.image_bytes > 0
+                && !q.is_empty()
+                && total_img_bytes.saturating_add(entry.image_bytes) > MAX_STORED_IMAGE_BYTES)
+        {
+            if let Some(evicted) = q.pop_front() {
+                total_img_bytes = total_img_bytes.saturating_sub(evicted.image_bytes);
+            } else {
+                break;
+            }
         }
         q.push_back(entry);
     }
@@ -219,6 +258,8 @@ pub(crate) struct ResponsesRequest {
     pub previous_response_id: Option<String>,
     pub store: bool,
     pub messages: Vec<ChatMessage>,
+    pub images: Vec<RawImageInput>,
+    pub image_sentinel_prefix: String,
     pub tools: Vec<ToolDefinition>,
     pub tools_echo: Vec<ResponsesToolWire>,
     pub tool_choice: ToolChoice,
@@ -484,6 +525,8 @@ fn append_to_or_push_assistant(
 
 fn push_message_item(
     messages: &mut Vec<ChatMessage>,
+    images: &mut Vec<RawImageInput>,
+    sentinel_prefix: &mut String,
     role_str: &str,
     content: Option<MessageContentWire>,
 ) -> Result<(), ProtocolError> {
@@ -494,6 +537,9 @@ fn push_message_item(
         ObjectContentPolicy::Reject
     };
     let text = match content {
+        Some(c) if chat_role == ChatRole::User => {
+            c.into_text_and_images(policy, "", images, sentinel_prefix)?
+        }
         Some(c) => c.into_text(policy, "")?,
         None => String::new(),
     };
@@ -542,6 +588,8 @@ pub(crate) fn parse_responses_request(
     validate_metadata(&metadata)?;
 
     let mut messages: Vec<ChatMessage> = Vec::new();
+    let mut images: Vec<RawImageInput> = Vec::new();
+    let mut image_sentinel_prefix = String::new();
     let mut has_instructions_system = false;
     if let Some(ref sys) = instructions {
         if !sys.is_empty() {
@@ -568,11 +616,23 @@ pub(crate) fn parse_responses_request(
                         if msg.forbidden_type.is_some() {
                             return Err(ProtocolError::invalid("unsupported input item 'type'"));
                         }
-                        push_message_item(&mut messages, &msg.role, msg.content)?;
+                        push_message_item(
+                            &mut messages,
+                            &mut images,
+                            &mut image_sentinel_prefix,
+                            &msg.role,
+                            msg.content,
+                        )?;
                     }
                     ResponsesInputItemWire::Tagged(tagged) => match *tagged {
                         ResponsesTaggedItemWire::Message { role, content } => {
-                            push_message_item(&mut messages, &role, content)?;
+                            push_message_item(
+                                &mut messages,
+                                &mut images,
+                                &mut image_sentinel_prefix,
+                                &role,
+                                content,
+                            )?;
                         }
                         ResponsesTaggedItemWire::Reasoning {
                             content,
@@ -750,6 +810,8 @@ pub(crate) fn parse_responses_request(
         previous_response_id,
         store,
         messages,
+        images,
+        image_sentinel_prefix,
         tools,
         tools_echo,
         tool_choice,

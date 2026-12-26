@@ -359,7 +359,8 @@ LoomStatus DFly2Drafter::run_draft_pipeline(void* stream,
                                             std::vector<HiSparseKvPool>& target_hisparse,
                                             const std::vector<const int32_t*>& sparse_hist_topk_dev,
                                             int32_t K,
-                                            bool tree_mode) {
+                                            bool tree_mode,
+                                            int32_t rope_pos_delta) {
   const int32_t max_q = max_query_width();
   const int32_t Q = query_width_for_k(K);
 
@@ -369,10 +370,10 @@ LoomStatus DFly2Drafter::run_draft_pipeline(void* stream,
   int32_t* h_pos = h_ctrl + max_q;
   int32_t* h_hlen = h_ctrl + 2 * max_q;
   h_toks[0] = anchor_token;
-  h_pos[0] = anchor_pos;
+  h_pos[0] = anchor_pos + rope_pos_delta;
   for (int32_t i = 1; i < Q; ++i) {
     h_toks[i] = cfg_.mask_token_id;
-    h_pos[i] = anchor_pos + i;
+    h_pos[i] = anchor_pos + rope_pos_delta + i;
   }
   for (int32_t i = Q; i < max_q; ++i) {
     h_toks[i] = 0;
@@ -579,7 +580,8 @@ LoomStatus DFly2Drafter::draft_tokens(void* stream,
                                       const void* d_lm_head_bf16,
                                       const void* lm_head_fp8_u8,
                                       const float* lm_head_fp8_scales,
-                                      float* out_draft_probs) {
+                                      float* out_draft_probs,
+                                      int32_t rope_pos_delta) {
   const bool has_lm_fp8 = (lm_head_fp8_u8 != nullptr && lm_head_fp8_scales != nullptr);
   if (!loaded_ || !d_target_hidden_bf16 || !d_embed_tokens_bf16 ||
       (!d_lm_head_f32 && !d_lm_head_bf16 && !has_lm_fp8 && !has_own_lm_head()) || !out_draft_tokens) {
@@ -589,7 +591,7 @@ LoomStatus DFly2Drafter::draft_tokens(void* stream,
   const LoomStatus st = run_draft_pipeline(
       stream, anchor_pos, anchor_token, d_target_hidden_bf16, d_embed_tokens_bf16,
       d_lm_head_f32, d_lm_head_bf16, lm_head_fp8_u8, lm_head_fp8_scales,
-      target_hisparse, sparse_hist_topk_dev, K, /*tree_mode=*/false);
+      target_hisparse, sparse_hist_topk_dev, K, /*tree_mode=*/false, rope_pos_delta);
   if (st != LOOM_OK) return st;
 
   std::memcpy(out_draft_tokens, h_draft_tokens_.as<int32_t>(), static_cast<size_t>(K) * sizeof(int32_t));
@@ -613,7 +615,8 @@ LoomStatus DFly2Drafter::draft_tree(void* stream,
                                     DFly2TreeCandidates& out_tree,
                                     const void* d_lm_head_bf16,
                                     const void* lm_head_fp8_u8,
-                                    const float* lm_head_fp8_scales) {
+                                    const float* lm_head_fp8_scales,
+                                    int32_t rope_pos_delta) {
   if (uses_logit_correction()) return LOOM_ERR_UNSUPPORTED_MODEL;
   const bool has_lm_fp8 = (lm_head_fp8_u8 != nullptr && lm_head_fp8_scales != nullptr);
   if (!loaded_ || !d_target_hidden_bf16 || !d_embed_tokens_bf16 ||
@@ -624,7 +627,7 @@ LoomStatus DFly2Drafter::draft_tree(void* stream,
   const LoomStatus st = run_draft_pipeline(
       stream, anchor_pos, anchor_token, d_target_hidden_bf16, d_embed_tokens_bf16,
       d_lm_head_f32, d_lm_head_bf16, lm_head_fp8_u8, lm_head_fp8_scales,
-      target_hisparse, sparse_hist_topk_dev, K, /*tree_mode=*/true);
+      target_hisparse, sparse_hist_topk_dev, K, /*tree_mode=*/true, rope_pos_delta);
   if (st != LOOM_OK) return st;
 
   fill_tree_topology(K, out_tree);
