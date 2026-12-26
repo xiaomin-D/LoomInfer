@@ -1013,7 +1013,7 @@ LoomStatus Hy4FlashModel::parse_config_json(const std::string& model_dir) {
       if (!pparser.parse(proot) || !proot.is_obj()) continue;
       const JsonVal* ip = proot.get("image_processor");
       const JsonVal& pj = (ip && ip->is_obj()) ? *ip : proot;
-      bool found_img_proc = (ip && ip->is_obj());
+      bool found_img_proc = false;
       if (const auto* sz = pj.get("size"); sz && sz->is_obj()) {
         if (sz->get("shortest_edge")) { sz->read_i32("shortest_edge", vcfg.min_pixels); found_img_proc = true; }
         if (sz->get("longest_edge")) { sz->read_i32("longest_edge", vcfg.max_pixels); found_img_proc = true; }

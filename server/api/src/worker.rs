@@ -1108,6 +1108,15 @@ fn handle_cmd(
             _queue_guard: _,
         } => {
             let mut params = *params;
+            if scheduler.stats().queued_requests >= MAX_PENDING_SUBMITS {
+                tracing::warn!(
+                    queued = scheduler.stats().queued_requests,
+                    limit = MAX_PENDING_SUBMITS,
+                    "rejected submission: scheduler queue at capacity"
+                );
+                let _ = reply.send(Err(WorkerError::Overloaded));
+                return false;
+            }
             let prompt_tokens = params.prompt_tokens.len();
             let stop_sequences = params.stop_sequences.clone();
             if compiled_schema.is_some() {

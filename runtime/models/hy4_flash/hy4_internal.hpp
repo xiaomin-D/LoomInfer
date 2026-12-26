@@ -665,6 +665,10 @@ class Hy4FlashModel final : public ILoomModel {
 
   void release_sequence(uint64_t seq_id, bool keep_as_prefix = false) override;
   bool has_sequence(uint64_t seq_id) const override { return seqs_.find(seq_id) != seqs_.end(); }
+  bool sequence_is_at_start(uint64_t seq_id) const override {
+    auto it = seqs_.find(seq_id);
+    return it != seqs_.end() && it->second.kv_len == 0;
+  }
 
   LoomStatus prefill_chunk(const LoomPrefillBatchDesc& batch,
                            const LoomSamplingParams& sampling,
@@ -746,6 +750,7 @@ class Hy4FlashModel final : public ILoomModel {
   LoomStatus ensure_moe_gpu_scratch(int32_t rows, size_t need_sf_bytes);
   LoomStatus ensure_head_scratch(int32_t M_head);
   LoomStatus ensure_scratch(int32_t T);
+  LoomStatus ensure_vision_scratch();
   void invalidate_all_seq_graphs() {
     for (auto& kv : seqs_) kv.second.clear_graphs();
     for (int t = 0; t < 9; ++t) {
@@ -1219,6 +1224,7 @@ class Hy4FlashModel final : public ILoomModel {
   int32_t recycled_swa_ring_cap_ = 0;
   std::vector<LayerGraphEntry> recycled_swa_graphs_[9];
   ForwardScratch scratch_{};
+  bool vision_scratch_activated_ = false;
 
   /* Reusable host arrays for Path A / Path B / Path C MoE (pre-reserved to E at init) */
   execution::GroupedNvfp4HostScratch moe_grouped_scratch_;

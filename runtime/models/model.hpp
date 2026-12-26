@@ -54,7 +54,7 @@ class ILoomModel {
     cfg.enabled = 0u;
     return cfg;
   }
-  virtual bool sequence_is_at_start(uint64_t seq_id) const { return has_sequence(seq_id); }
+  virtual bool sequence_is_at_start(uint64_t seq_id) const = 0;
   virtual LoomStatus set_sequence_images(uint64_t seq_id,
                                          const LoomImageInput* images,
                                          uint32_t num_images) {

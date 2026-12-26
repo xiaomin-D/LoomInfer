@@ -187,6 +187,11 @@ bool MuseGlimmerModel::has_sequence(uint64_t seq_id) const {
   return seqs_.find(seq_id) != seqs_.end();
 }
 
+bool MuseGlimmerModel::sequence_is_at_start(uint64_t seq_id) const {
+  auto it = seqs_.find(seq_id);
+  return it != seqs_.end() && it->second.seq_len == 0;
+}
+
 LoomStatus MuseGlimmerModel::prefill_chunk(const LoomPrefillBatchDesc& batch,
                                            const LoomSamplingParams& sampling,
                                            int32_t* out_first_tokens) {

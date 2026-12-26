@@ -478,7 +478,7 @@ LoomStatus Hy4FlashModel::ensure_scratch(int32_t T) {
   const size_t max_sf = std::max(loom_cuda_nvfp4_sf_bytes(cap, D), loom_cuda_nvfp4_sf_bytes(cap, max_inter));
   const int32_t idx_h = cfg_.compressed_indexer_num_attention_heads;
   const int32_t idx_topk_w = (hisparse_group_budget_ + 1) * std::max(1, cfg_.compressed_indexer_compress_ratio);
-  const bool alloc_vision_scratch = vision_encoder_.loaded();
+  const bool alloc_vision_scratch = vision_scratch_activated_;
 
   auto& s = scratch_;
   /* Invalidate cap_t BEFORE destructive reallocation so a mid-growth OOM can never leave a stale capacity! */
@@ -589,6 +589,30 @@ LoomStatus Hy4FlashModel::ensure_scratch(int32_t T) {
   s.h_kv_pred_topk.ensure(8ULL * static_cast<size_t>(kv_pred_w) * sizeof(int32_t));
   s.cap_t = cap;
   return ensure_head_scratch(std::max<int32_t>(8, static_cast<int32_t>(caps_.max_draft_k) + 1));
+}
+
+LoomStatus Hy4FlashModel::ensure_vision_scratch() {
+  if (vision_scratch_activated_) return LOOM_OK;
+  if (scratch_.cap_t > 0) {
+    if (compute_stream_) (void)loom_cuda_stream_sync(compute_stream_);
+    if (aux_stream_) (void)loom_cuda_stream_sync(aux_stream_);
+    invalidate_all_seq_graphs();
+    auto& s = scratch_;
+    const int32_t cap = s.cap_t;
+    auto ok = [&](DevBuf& b, size_t n) { return b.alloc(n, &vram_used_bytes_); };
+    if (!ok(s.d_rope_positions, static_cast<size_t>(cap) * 4ULL) ||
+        !ok(s.d_mrope_positions, static_cast<size_t>(cap) * 3ULL * 4ULL) ||
+        !ok(s.d_idx_grp_pos, static_cast<size_t>(cap + 4) * 3ULL * 4ULL)) {
+      s.d_rope_positions.reset();
+      s.d_mrope_positions.reset();
+      s.cap_t = 0;
+      return LOOM_ERR_OOM_VRAM;
+    }
+    s.h_step_rope_positions.ensure(static_cast<size_t>(cap) * sizeof(int32_t));
+    s.h_step_mrope_positions.ensure(static_cast<size_t>(cap) * 3ULL * sizeof(int32_t));
+  }
+  vision_scratch_activated_ = true;
+  return LOOM_OK;
 }
 
 LoomStatus Hy4FlashModel::save_seq_dfly_state(SeqState& seq, int32_t source_head_row, int32_t source_topk_row) {
@@ -843,6 +867,10 @@ LoomStatus Hy4FlashModel::set_sequence_images(uint64_t seq_id,
     sp.grid_cols = geom.token_cols;
     delta += std::max(sp.grid_rows, sp.grid_cols) - sp.num_tokens;
     new_spans.push_back(std::move(sp));
+  }
+
+  if (LoomStatus vs = ensure_vision_scratch(); vs != LOOM_OK) {
+    return vs;
   }
 
   seq.vision_spans = std::move(new_spans);

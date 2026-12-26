@@ -644,7 +644,14 @@ fn decode_raw_image_bounded(
         .into());
     }
 
-    // 2. Acquire process-wide byte-weighted RGB memory lease BEFORE decoding full pixels.
+    // 2. Acquire process-wide byte-weighted leases BEFORE decoding full pixels:
+    //    - `rgb_lease` stays attached to the returned `DecodedImage` / `ScheduledImage` until consumed.
+    //    - `transient_decode_lease` covers peak decoder + intermediate `DynamicImage` allocations
+    //      capped by `decode_limits.max_alloc` and is released immediately after `into_rgb8()`.
+    let decode_limit_u64 = (rgb_bytes_needed as u64)
+        .saturating_mul(2)
+        .clamp(64 * 1024, MAX_DECODER_ALLOC_BYTES);
+    let transient_decode_bytes = decode_limit_u64 as usize;
     let rgb_lease = match pool {
         Some(p) => Some(p.try_reserve_bytes(rgb_bytes_needed).ok_or_else(|| {
             VisionError::Overloaded(
@@ -653,22 +660,29 @@ fn decode_raw_image_bounded(
         })?),
         None => None,
     };
+    let transient_decode_lease = match pool {
+        Some(p) => Some(p.try_reserve_bytes(transient_decode_bytes).ok_or_else(|| {
+            VisionError::Overloaded(
+                "server image decode memory budget temporarily exhausted; retry shortly"
+                    .to_string(),
+            )
+        })?),
+        None => None,
+    };
 
-    // 3. Full pixel decode tightly capped to the validated allocation ceiling, reusing RGB8 buffer.
+    // 3. Full pixel decode tightly capped to the leased allocation ceiling, reusing RGB8 buffer.
     let mut reader = ImageReader::with_format(Cursor::new(&encoded_bytes), resolved_fmt);
     let mut decode_limits = Limits::default();
     decode_limits.max_image_width = Some(hdr_w);
     decode_limits.max_image_height = Some(hdr_h);
-    let max_alloc_u64 = (rgb_bytes_needed as u64)
-        .saturating_mul(2)
-        .clamp(1024 * 1024, MAX_DECODER_ALLOC_BYTES);
-    decode_limits.max_alloc = Some(max_alloc_u64);
+    decode_limits.max_alloc = Some(decode_limit_u64);
     reader.limits(decode_limits);
 
     let dyn_img = reader
         .decode()
         .map_err(|e| ProtocolError::invalid(format!("failed to decode image: {e}")))?;
     let rgb = dyn_img.into_rgb8();
+    drop(transient_decode_lease);
     let (width, height) = rgb.dimensions();
     if width != hdr_w || height != hdr_h {
         return Err(ProtocolError::invalid(format!(
@@ -884,15 +898,16 @@ mod tests {
     #[test]
     fn admission_pool_leases_release_on_drop_and_enforce_global_and_predecode_caps() {
         let cfg = hy4_vision_cfg();
-        let url = make_test_png_data_url(64, 64, "image/png"); // 64*64*3 = 12,288 B
-        let pool = VisionAdmissionPool::new(2, 20_000);
+        let url = make_test_png_data_url(64, 64, "image/png"); // 64*64*3 = 12,288 B (+ 64 KiB transient decode cap)
+        let pool = VisionAdmissionPool::new(2, 84_000);
         assert_eq!(pool.active_rgb_bytes(), 0);
 
         let raw1 = vec![RawImageInput::DataUrl(url.clone())];
         let imgs1 = decode_all_images_with_pool(&raw1, &cfg, Some(&pool)).unwrap();
+        // Transient decode lease released immediately after into_rgb8(); only retained RGB8 stays leased.
         assert_eq!(pool.active_rgb_bytes(), 12_288);
 
-        // Second concurrent image (12,288 B) exceeds 20,000 B global cap -> Overloaded
+        // Second concurrent image needs 12,288 + 65,536 transient = 77,824 B on top of 12,288 B -> Overloaded
         let err = decode_all_images_with_pool(&raw1, &cfg, Some(&pool)).unwrap_err();
         assert!(matches!(err, VisionError::Overloaded(_)));
 
