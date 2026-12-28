@@ -1,5 +1,6 @@
 #include "loom.h"
 #include "memory/expert_promotion.hpp"
+#include "memory/pal.hpp"
 #include "memory/radix_cache.hpp"
 #include "models/model.hpp"
 #include "runtime/env_util.hpp"
@@ -16,6 +17,7 @@
 #include <fstream>
 #include <limits>
 #include <new>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -1851,6 +1853,149 @@ void test_p1_abi_firewall_versioning_and_single_engine() {
   std::printf("[PASS] test_p1_abi_firewall_versioning_and_single_engine\n");
 }
 
+void test_driver_thread_affinity_restore_and_repin() {
+  struct ScopedEnvVar {
+    std::string key;
+    std::optional<std::string> prev;
+    explicit ScopedEnvVar(const char* k, const char* val) : key(k) {
+      if (const char* cur = std::getenv(k)) {
+        prev = cur;
+      }
+      if (val) {
+        ::setenv(k, val, 1);
+      } else {
+        ::unsetenv(k);
+      }
+    }
+    ~ScopedEnvVar() {
+      if (prev.has_value()) {
+        ::setenv(key.c_str(), prev->c_str(), 1);
+      } else {
+        ::unsetenv(key.c_str());
+      }
+    }
+  };
+
+  struct ScopedEngine {
+    LoomEngineHandle handle = nullptr;
+    ~ScopedEngine() {
+      if (handle) {
+        loom_engine_shutdown(handle);
+      }
+    }
+  };
+
+  /* Empty and out-of-range masks must always be rejected on every platform. */
+  CHECK(!loom::pal::set_current_thread_affinity({}),
+        "empty affinity mask must be rejected");
+  CHECK(!loom::pal::set_current_thread_affinity({std::numeric_limits<uint32_t>::max()}),
+        "out-of-range affinity core ID must be rejected");
+  CHECK(!loom::pal::pin_current_thread_to_core(std::numeric_limits<uint32_t>::max()),
+        "out-of-range pin core ID must be rejected");
+
+  LoomEngineConfig cfg{};
+  cfg.struct_size = static_cast<uint32_t>(sizeof(LoomEngineConfig));
+  cfg.set_flags = LOOM_CFG_HAS_MAX_LAYERS | LOOM_CFG_HAS_CPU_CORES;
+  cfg.dummy_weights = true;
+  cfg.max_layers_override = 2;
+  cfg.cpu_compute_cores = 1;
+
+#if defined(__linux__)
+  std::vector<uint32_t> initial_affinity;
+  CHECK(loom::pal::get_current_thread_affinity(initial_affinity) && !initial_affinity.empty(),
+        "Linux must report non-empty current thread affinity");
+
+  struct RestoreAffinityGuard {
+    std::vector<uint32_t> saved;
+    ~RestoreAffinityGuard() {
+      if (!saved.empty()) {
+        (void)loom::pal::set_current_thread_affinity(saved);
+      }
+    }
+  } affinity_guard{initial_affinity};
+
+  const std::vector<uint32_t> phys_cores = loom::pal::detect_physical_core_ids();
+  const uint32_t driver_core = phys_cores.empty() ? 0u : phys_cores[0];
+  const bool driver_core_allowed =
+      std::find(initial_affinity.begin(), initial_affinity.end(), driver_core) != initial_affinity.end();
+  const bool expect_pin = (phys_cores.size() > 1u) && driver_core_allowed;
+
+  /* 1. Default (LOOM_PIN_DRIVER_THREAD unset): driver thread affinity must never be modified. */
+  {
+    ScopedEnvVar env_off("LOOM_PIN_DRIVER_THREAD", nullptr);
+    ScopedEngine eng;
+    LoomModelCapabilities caps{};
+    CHECK(loom_engine_init(&cfg, &eng.handle, &caps) == LOOM_OK, "dummy init without pin must succeed");
+    uint32_t matched = 0;
+    CHECK(loom_seq_create(eng.handle, 8101ULL, nullptr, 0, &matched) == LOOM_OK, "seq create without pin");
+    std::vector<uint32_t> during;
+    CHECK(loom::pal::get_current_thread_affinity(during) && during == initial_affinity,
+          "default engine must not change caller thread affinity");
+    CHECK(loom_seq_release(eng.handle, 8101ULL, false) == LOOM_OK, "seq release without pin");
+    loom_engine_shutdown(eng.handle);
+    eng.handle = nullptr;
+  }
+
+  /* 2. LOOM_PIN_DRIVER_THREAD=1: pin on first work, restore on unload, re-pin on reload, restore again. */
+  {
+    ScopedEnvVar env_on("LOOM_PIN_DRIVER_THREAD", "1");
+    for (int cycle = 0; cycle < 2; ++cycle) {
+      ScopedEngine eng;
+      LoomModelCapabilities caps{};
+      CHECK(loom_engine_init(&cfg, &eng.handle, &caps) == LOOM_OK,
+            "dummy init with LOOM_PIN_DRIVER_THREAD=1 must succeed");
+      uint32_t matched = 0;
+      const uint64_t sid = 8200ULL + static_cast<uint64_t>(cycle);
+      CHECK(loom_seq_create(eng.handle, sid, nullptr, 0, &matched) == LOOM_OK,
+            "seq create with LOOM_PIN_DRIVER_THREAD=1 must succeed");
+      std::vector<uint32_t> during;
+      CHECK(loom::pal::get_current_thread_affinity(during),
+            "query affinity while pinned engine is live");
+      if (expect_pin) {
+        CHECK(during.size() == 1u && during[0] == driver_core,
+              "LOOM_PIN_DRIVER_THREAD=1 must pin driver thread to driver_core on load and reload");
+      } else if (phys_cores.size() > 1u) {
+        CHECK((during.size() == 1u && during[0] == driver_core) || during == initial_affinity,
+              "driver thread affinity must either pin to driver_core or remain at initial_affinity");
+      } else {
+        CHECK(during == initial_affinity,
+              "single-core host must leave affinity unchanged");
+      }
+      CHECK(loom_seq_release(eng.handle, sid, false) == LOOM_OK, "seq release before unload");
+      loom_engine_shutdown(eng.handle);
+      eng.handle = nullptr;
+
+      std::vector<uint32_t> after_unload;
+      CHECK(loom::pal::get_current_thread_affinity(after_unload) && after_unload == initial_affinity,
+            "~LoomEngine() must restore pre-pin affinity mask on unload");
+    }
+  }
+  std::printf("[PASS] test_driver_thread_affinity_restore_and_repin (linux, expect_pin=%d)\n",
+              expect_pin ? 1 : 0);
+#else
+  std::vector<uint32_t> affinity = {0u};
+  CHECK(!loom::pal::get_current_thread_affinity(affinity) && affinity.empty(),
+        "non-Linux get_current_thread_affinity must return false and clear output");
+  CHECK(!loom::pal::set_current_thread_affinity({0u}),
+        "non-Linux set_current_thread_affinity must return false");
+  CHECK(!loom::pal::pin_current_thread_to_core(0u),
+        "non-Linux pin_current_thread_to_core must return false");
+
+  ScopedEnvVar env_on("LOOM_PIN_DRIVER_THREAD", "1");
+  ScopedEngine eng;
+  LoomModelCapabilities caps{};
+  CHECK(loom_engine_init(&cfg, &eng.handle, &caps) == LOOM_OK,
+        "non-Linux dummy init with LOOM_PIN_DRIVER_THREAD=1 must succeed");
+  uint32_t matched = 0;
+  CHECK(loom_seq_create(eng.handle, 8201ULL, nullptr, 0, &matched) == LOOM_OK,
+        "non-Linux seq create with LOOM_PIN_DRIVER_THREAD=1 must succeed");
+  CHECK(loom_seq_release(eng.handle, 8201ULL, false) == LOOM_OK, "non-Linux seq release");
+  loom_engine_shutdown(eng.handle);
+  eng.handle = nullptr;
+  std::printf("[PASS] test_driver_thread_affinity_restore_and_repin (non-linux)\n");
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -1862,6 +2007,7 @@ int main() {
   test_capi_validation_config_and_reload();
   test_r32_transactional_and_input_bounds();
   test_p1_abi_firewall_versioning_and_single_engine();
+  test_driver_thread_affinity_restore_and_repin();
   if (g_failures != 0) {
     std::fprintf(stderr, "[SUMMARY] FAILED (%d failures)\n", g_failures);
     return 1;

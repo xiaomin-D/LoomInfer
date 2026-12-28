@@ -140,7 +140,62 @@ fn cancel(postproc: &SyncSender<PostProcMsg>, seq_id: u64) -> bool {
     true
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum DrafterCompat {
+    Unchanged,
+    Upgraded,
+    Incompatible,
+}
+
+fn classify_drafter_change(
+    startup: LoomModelCapabilities,
+    reloaded: LoomModelCapabilities,
+) -> DrafterCompat {
+    let kind_ok = startup.drafter_kind == 0 || reloaded.drafter_kind == startup.drafter_kind;
+    if !kind_ok || reloaded.max_draft_k < startup.max_draft_k {
+        DrafterCompat::Incompatible
+    } else if (reloaded.drafter_kind, reloaded.max_draft_k)
+        != (startup.drafter_kind, startup.max_draft_k)
+    {
+        DrafterCompat::Upgraded
+    } else {
+        DrafterCompat::Unchanged
+    }
+}
+
 impl ModelSlot {
+    fn validate_reload(
+        &self,
+        caps: LoomModelCapabilities,
+        effective: LoomEffectiveConfig,
+    ) -> Result<DrafterCompat, WorkerError> {
+        if core_capabilities(caps) != core_capabilities(self.caps) || effective != self.effective {
+            tracing::error!(
+                error = %WorkerError::RestartRequired,
+                expected_caps = ?self.caps,
+                actual_caps = ?caps,
+                expected_effective = ?self.effective,
+                actual_effective = ?effective,
+                "core model capabilities or effective settings changed during reload"
+            );
+            Err(WorkerError::RestartRequired)
+        } else {
+            match classify_drafter_change(self.caps, caps) {
+                DrafterCompat::Incompatible => {
+                    tracing::error!(
+                        expected_kind = self.caps.drafter_kind,
+                        actual_kind = caps.drafter_kind,
+                        expected_max_draft_k = self.caps.max_draft_k,
+                        actual_max_draft_k = caps.max_draft_k,
+                        "drafter capabilities degraded or changed incompatibly during reload; a later inference request may retry"
+                    );
+                    Err(WorkerError::ReloadFailed)
+                }
+                compat => Ok(compat),
+            }
+        }
+    }
+
     fn reload(
         &mut self,
         init: &mut impl FnMut(EngineInitConfig) -> Result<LoomEngine, LoomError>,
@@ -156,52 +211,30 @@ impl ModelSlot {
             };
             Ok::<_, LoomError>((engine, effective))
         };
-        match check_contract() {
-            Ok((engine, effective)) => {
-                let caps = engine.capabilities();
-                if core_capabilities(caps) != core_capabilities(self.caps)
-                    || effective != self.effective
-                {
-                    tracing::error!(
-                        error = %WorkerError::RestartRequired,
-                        expected_caps = ?self.caps,
-                        actual_caps = ?caps,
-                        expected_effective = ?self.effective,
-                        actual_effective = ?effective,
-                        "core model capabilities or effective settings changed during reload"
-                    );
-                    engine.shutdown();
-                    Err(WorkerError::RestartRequired)
-                } else if (caps.drafter_kind, caps.max_draft_k)
-                    < (self.caps.drafter_kind, self.caps.max_draft_k)
-                {
-                    tracing::error!(
-                        expected_kind = self.caps.drafter_kind,
-                        actual_kind = caps.drafter_kind,
-                        expected_max_draft_k = self.caps.max_draft_k,
-                        actual_max_draft_k = caps.max_draft_k,
-                        "drafter capabilities degraded during reload; a later inference request may retry"
-                    );
-                    engine.shutdown();
-                    Err(WorkerError::ReloadFailed)
-                } else {
-                    if (caps.drafter_kind, caps.max_draft_k)
-                        > (self.caps.drafter_kind, self.caps.max_draft_k)
-                    {
-                        tracing::info!(
-                            startup_kind = self.caps.drafter_kind,
-                            reloaded_kind = caps.drafter_kind,
-                            startup_max_draft_k = self.caps.max_draft_k,
-                            reloaded_max_draft_k = caps.max_draft_k,
-                            "drafter capabilities recovered or upgraded during reload; keeping startup draft_k cap"
-                        );
-                    }
-                    Ok(engine)
-                }
-            }
+        let (engine, effective) = match check_contract() {
+            Ok(pair) => pair,
             Err(err) => {
                 tracing::error!(error = %err, "model reload failed");
-                Err(WorkerError::ReloadFailed)
+                return Err(WorkerError::ReloadFailed);
+            }
+        };
+        let caps = engine.capabilities();
+        match self.validate_reload(caps, effective) {
+            Ok(compat) => {
+                if compat == DrafterCompat::Upgraded {
+                    tracing::info!(
+                        startup_kind = self.caps.drafter_kind,
+                        reloaded_kind = caps.drafter_kind,
+                        startup_max_draft_k = self.caps.max_draft_k,
+                        reloaded_max_draft_k = caps.max_draft_k,
+                        "drafter capabilities recovered or upgraded during reload; keeping startup draft_k and metadata until restart"
+                    );
+                }
+                Ok(engine)
+            }
+            Err(err) => {
+                engine.shutdown();
+                Err(err)
             }
         }
     }
@@ -298,10 +331,6 @@ impl ModelSlot {
                 EngineCmd::Submit { ref reply, .. } if reply.is_closed() => continue,
                 EngineCmd::Submit { .. } if self.live.is_some() => return Some(cmd),
                 EngineCmd::Submit { .. } => {
-                    if !self.drain_commands(commands, postproc, None) {
-                        reject(cmd, WorkerError::ShutDown);
-                        return None;
-                    }
                     if cache
                         .read()
                         .unwrap_or_else(|e| e.into_inner())
@@ -315,6 +344,10 @@ impl ModelSlot {
                             return None;
                         }
                         continue;
+                    }
+                    if !self.drain_commands(commands, postproc, None) {
+                        reject(cmd, WorkerError::ShutDown);
+                        return None;
                     }
                     cache
                         .write()
@@ -425,10 +458,6 @@ mod tests {
         fn new(tx: &'a mpsc::Sender<EngineCmd>) -> Self {
             Self(Some(tx))
         }
-
-        fn disarm(&mut self) {
-            self.0 = None;
-        }
     }
 
     impl Drop for ShutdownOnDrop<'_> {
@@ -492,14 +521,16 @@ mod tests {
         let _guard = test_engine_mutex()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        for mismatch_kind in [true, false] {
+        // Dummy engine reloads with (LOOM_DRAFTER_DFLY2 = 2, max_draft_k = 5).
+        // Verify kind mismatch (including 1 -> 2 with smaller or equal max_draft_k) and K drop
+        // all fail retryably with ReloadFailed, and a subsequent matching reload succeeds.
+        for (startup_kind, startup_k) in [(1, 6), (1, 5), (3, 5), (2, 6)] {
             let mut slot = unloaded_slot();
             let original_caps = slot.caps;
-            if mismatch_kind {
-                slot.caps.drafter_kind += 1;
-            } else {
-                slot.caps.max_draft_k += 1;
-            }
+            assert_eq!(original_caps.drafter_kind, 2);
+            assert_eq!(original_caps.max_draft_k, 5);
+            slot.caps.drafter_kind = startup_kind;
+            slot.caps.max_draft_k = startup_k;
             let cache = RwLock::new(WorkerSnapshot::default());
             let (tx, commands) = mpsc::channel();
             let (postproc, _output) = mpsc::sync_channel(8);
@@ -519,6 +550,7 @@ mod tests {
             slot.caps = original_caps;
             let (cmd, reply) = submit();
             tx.send(cmd).unwrap();
+            drop(tx);
             let admitted = slot.wait_for_submit(&commands, &postproc, &cache).unwrap();
             reject(admitted, WorkerError::ShutDown);
             assert_error(reply, WorkerError::ShutDown);
@@ -531,23 +563,65 @@ mod tests {
     }
 
     #[test]
+    fn drafter_reload_contract_rejects_degradation_and_kind_switch() {
+        let _guard = test_engine_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut slot = unloaded_slot();
+        let base_caps = slot.caps;
+        let effective = slot.effective;
+        let make_caps = |kind, max_draft_k| LoomModelCapabilities {
+            drafter_kind: kind,
+            max_draft_k,
+            ..base_caps
+        };
+        let mut check = |startup: (u32, u32), reloaded: (u32, u32)| {
+            slot.caps = make_caps(startup.0, startup.1);
+            slot.validate_reload(make_caps(reloaded.0, reloaded.1), effective)
+        };
+
+        // (1, 5) -> (2, 3) is lexicographically larger as a tuple, yet degrades max_draft_k
+        // and changes active drafter kind: must be rejected as ReloadFailed.
+        assert_eq!(check((1, 5), (2, 3)), Err(WorkerError::ReloadFailed));
+        // Switching between distinct non-zero drafter kinds is rejected even at equal max_draft_k.
+        assert_eq!(check((1, 5), (2, 5)), Err(WorkerError::ReloadFailed));
+        assert_eq!(check((2, 5), (1, 5)), Err(WorkerError::ReloadFailed));
+        // Same drafter kind with lower max_draft_k or losing drafter entirely is rejected.
+        assert_eq!(check((1, 5), (1, 3)), Err(WorkerError::ReloadFailed));
+        assert_eq!(check((1, 5), (0, 0)), Err(WorkerError::ReloadFailed));
+        assert_eq!(check((0, 5), (2, 3)), Err(WorkerError::ReloadFailed));
+        // Recovery from no drafter (0, 0) -> (2, 5) and same-kind K expansion (1, 5) -> (1, 7) are allowed.
+        assert_eq!(check((0, 0), (2, 5)), Ok(DrafterCompat::Upgraded));
+        assert_eq!(check((1, 5), (1, 7)), Ok(DrafterCompat::Upgraded));
+        // Unchanged drafter capabilities are allowed.
+        assert_eq!(check((1, 5), (1, 5)), Ok(DrafterCompat::Unchanged));
+        assert_eq!(check((0, 0), (0, 0)), Ok(DrafterCompat::Unchanged));
+    }
+
+    #[test]
     fn drafter_recovery_and_upgrade_succeed_on_reload() {
         let _guard = test_engine_mutex()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         // Dummy engine reports (LOOM_DRAFTER_DFLY2 = 2, max_draft_k = 5).
-        // Verify recovery from startup soft-fail (0, 0), kind upgrade (1, 5), and K increase (2, 4).
-        for (startup_kind, startup_k) in [(0, 0), (1, 5), (2, 4)] {
+        // Verify recovery from startup soft-fail (0, 0) and same-kind K increase (2, 4).
+        for (startup_kind, startup_k) in [(0, 0), (2, 4)] {
             let mut slot = unloaded_slot();
-            assert!(slot.caps.drafter_kind >= 2 && slot.caps.max_draft_k >= 5);
+            assert_eq!(slot.caps.drafter_kind, 2);
+            assert_eq!(slot.caps.max_draft_k, 5);
             slot.caps.drafter_kind = startup_kind;
             slot.caps.max_draft_k = startup_k;
             let cache = RwLock::new(WorkerSnapshot::default());
             let (tx, commands) = mpsc::channel();
             let (postproc, _output) = mpsc::sync_channel(8);
             let (cmd, reply) = submit();
-            tx.send(cmd).unwrap();
-            let admitted = slot.wait_for_submit(&commands, &postproc, &cache).unwrap();
+            let admitted = std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    tx.send(cmd).unwrap();
+                });
+                slot.wait_for_submit(&commands, &postproc, &cache)
+            })
+            .unwrap();
             reject(admitted, WorkerError::ShutDown);
             assert_error(reply, WorkerError::ShutDown);
             assert_eq!(slot.caps.drafter_kind, startup_kind);
@@ -636,12 +710,11 @@ mod tests {
         let admitted = std::thread::scope(|scope| {
             let retry_tx = tx.clone();
             scope.spawn(move || {
-                let mut shutdown = ShutdownOnDrop::new(&retry_tx);
+                let _shutdown = ShutdownOnDrop::new(&retry_tx);
                 assert_error(first_reply, WorkerError::ReloadFailed);
                 assert_error(queued_reply, WorkerError::ReloadFailed);
                 let (retry, reply) = submit();
                 retry_tx.send(retry).unwrap();
-                shutdown.disarm();
                 assert_error(reply, WorkerError::ShutDown);
             });
             let cmd = slot.wait_for_submit_with_init(&commands, &postproc, &cache, &mut |cfg| {
