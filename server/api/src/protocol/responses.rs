@@ -78,8 +78,9 @@ impl ResponseStore {
         }
     }
 
-    /// Insert or replace a stored response entry, enforcing both entry-count and global
-    /// raw-image byte ceilings by evicting oldest entries first.
+    /// Insert or replace a stored response entry, enforcing the `MAX_STORED_RESPONSES` count cap
+    /// via FIFO eviction and the `MAX_STORED_IMAGE_BYTES` ceiling by stripping retained images only
+    /// from the oldest image-bearing entries (never evicting unrelated plain-text responses).
     pub fn insert(&self, mut entry: StoredResponse) {
         let computed_bytes: usize = entry.images.iter().fold(0usize, |acc, img| {
             acc.saturating_add(img.approx_wire_bytes())

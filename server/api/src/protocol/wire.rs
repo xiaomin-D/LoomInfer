@@ -999,9 +999,9 @@ pub(crate) enum ObjectContentPolicy {
 fn validate_image_detail(detail: Option<&str>) -> Result<(), ProtocolError> {
     if let Some(d) = detail {
         let norm = d.trim().to_ascii_lowercase();
-        if !matches!(norm.as_str(), "auto" | "low" | "high") {
+        if !matches!(norm.as_str(), "auto" | "low" | "high" | "original") {
             return Err(ProtocolError::invalid(format!(
-                "unsupported image 'detail' value '{d}' (expected 'auto', 'low', or 'high')"
+                "unsupported image 'detail' value '{d}' (expected 'auto', 'low', 'high', or 'original')"
             )));
         }
     }

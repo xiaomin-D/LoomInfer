@@ -397,6 +397,32 @@ pub fn clamp_max_tokens_to_context(
     requested.min(remaining)
 }
 
+/// Run a blocking image job while holding its concurrency permit, optional unified queue lease,
+/// and current tracing span inside the blocking closure so dropping the HTTP future never
+/// releases capacity before the blocking thread exits.
+async fn run_blocking_with_leases<F, T>(
+    concurrency_permit: tokio::sync::OwnedSemaphorePermit,
+    queue_permit: Option<Arc<ByteLease>>,
+    work: F,
+) -> Result<T, VisionError>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let span = tracing::Span::current();
+    tokio::task::spawn_blocking(move || {
+        let _entered = span.enter();
+        let _concurrency_permit = concurrency_permit;
+        let _queue_permit = queue_permit;
+        work()
+    })
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "image blocking worker failed");
+        VisionError::Internal("image worker failed unexpectedly".to_string())
+    })
+}
+
 async fn encode_multimodal_chat_prompt(
     ctx: &ServerContext,
     messages: &[ChatMessage],
@@ -417,24 +443,13 @@ async fn encode_multimodal_chat_prompt(
                 ProtocolError::invalid("active model does not support image inputs").into(),
             );
         }
-        // Move `decode_permit`, a clone of `queue_permit`, and the current tracing span into
-        // `spawn_blocking` so cancelling the HTTP future never releases either concurrency or
-        // unified queue capacity before the blocking decode finishes.
         let decode_permit = ctx.vision_pool.acquire_decode_permit().await?;
         let pool = ctx.vision_pool.clone();
-        let queue_permit_guard = Arc::clone(queue_permit);
-        let span = tracing::Span::current();
-        let decoded = tokio::task::spawn_blocking(move || {
-            let _entered = span.enter();
-            let _decode_permit = decode_permit;
-            let _queue_permit = queue_permit_guard;
-            decode_all_images_with_pool(&raw_images, &vision_cfg, Some(&pool))
-        })
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "image decoding blocking worker failed");
-            VisionError::Internal("image decoding worker failed unexpectedly".to_string())
-        })??;
+        let decoded =
+            run_blocking_with_leases(decode_permit, Some(Arc::clone(queue_permit)), move || {
+                decode_all_images_with_pool(&raw_images, &vision_cfg, Some(&pool))
+            })
+            .await??;
         splice_vision_prompt_tokens(&formatted, tok, decoded, &vision_cfg, sentinel_prefix)?
     };
     validate_prompt_tokens(&tokens, &ctx.worker.capabilities())?;
@@ -458,21 +473,11 @@ async fn count_chat_prompt_tokens_header_only(
     if !vision_cfg.is_enabled() {
         return Err(ProtocolError::invalid("active model does not support image inputs").into());
     }
-    // Bound concurrent header inspections via a dedicated semaphore (isolated from full-decode
-    // permits and RGB8 leases) and hold the permit inside `spawn_blocking` so canceled requests
-    // cannot pile up detached blocking tasks holding large base64 payloads.
     let inspect_permit = ctx.vision_pool.acquire_header_inspect_permit().await?;
-    let span = tracing::Span::current();
-    let token_counts = tokio::task::spawn_blocking(move || {
-        let _entered = span.enter();
-        let _inspect_permit = inspect_permit;
+    let token_counts = run_blocking_with_leases(inspect_permit, None, move || {
         inspect_all_image_token_counts(&raw_images, &vision_cfg)
     })
-    .await
-    .map_err(|e| {
-        tracing::error!(error = %e, "image header inspection blocking worker failed");
-        VisionError::Internal("image header inspection failed unexpectedly".to_string())
-    })??;
+    .await??;
     let (tokens, _) =
         splice_vision_token_counts(&formatted, tok, &token_counts, &vision_cfg, sentinel_prefix)?;
     Ok(tokens.len())
@@ -2990,25 +2995,87 @@ mod tests {
             .unwrap();
         assert_eq!(r_count_ok.status(), StatusCode::OK);
 
-        // Exhausting/closing the dedicated header-inspection semaphore bounds /v1/messages/count_tokens
-        // with HTTP 503 Service Unavailable (so canceled inspection floods cannot pile up unboundedly).
-        let mut ctx_no_inspect = ctx.clone();
-        let closed_pool = crate::vision::VisionAdmissionPool::default();
-        closed_pool.close_header_inspect_for_test();
-        ctx_no_inspect.vision_pool = closed_pool;
-        let app_no_inspect = build_router(ctx_no_inspect);
-        let r_count_503 = app_no_inspect
-            .oneshot(json_post(
-                "/v1/messages/count_tokens",
-                &format!(
-                    r#"{{"model":"loom-test","messages":[{{"role":"user","content":[{{"type":"text","text":"hi"}},{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{b64}"}}}}]}}]}}"#
-                ),
-            ))
+        // Real concurrency saturation on the dedicated header-inspection semaphore: holding all
+        // `MAX_CONCURRENT_HEADER_INSPECTIONS` permits causes /v1/messages/count_tokens to time out
+        // with HTTP 503, and releasing one permit allows the next inspection to succeed with 200.
+        let mut ctx_sat = ctx.clone();
+        let sat_pool = crate::vision::VisionAdmissionPool::default()
+            .with_wait_timeout(Duration::from_millis(25));
+        let mut held_inspect_permits = Vec::new();
+        for _ in 0..crate::vision::MAX_CONCURRENT_HEADER_INSPECTIONS {
+            held_inspect_permits.push(sat_pool.acquire_header_inspect_permit().await.unwrap());
+        }
+        ctx_sat.vision_pool = sat_pool;
+        let app_sat = build_router(ctx_sat);
+        let count_body = format!(
+            r#"{{"model":"loom-test","messages":[{{"role":"user","content":[{{"type":"text","text":"hi"}},{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{b64}"}}}}]}}]}}"#
+        );
+        let r_count_503 = app_sat
+            .clone()
+            .oneshot(json_post("/v1/messages/count_tokens", &count_body))
             .await
             .unwrap();
         assert_eq!(r_count_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+        held_inspect_permits.pop();
+        let r_count_recovered = app_sat
+            .oneshot(json_post("/v1/messages/count_tokens", &count_body))
+            .await
+            .unwrap();
+        assert_eq!(r_count_recovered.status(), StatusCode::OK);
+        drop(held_inspect_permits);
 
-        // Wire validation: reject invalid `detail` values and non-standard `InputImage.url` alias.
+        // Dropping an HTTP future mid-decode MUST keep both `decode_permit` and `queue_permit`
+        // held until the blocking closure exits (preventing abandoned decodes from bypassing caps).
+        {
+            let (worker_cancel, _rx_cancel) =
+                WorkerHandle::mock_for_test_with_limits(vision_cfg, 1);
+            let pool_cancel = crate::vision::VisionAdmissionPool::new(1, 1024 * 1024);
+            let q_lease = worker_cancel.try_acquire_queue_slot().unwrap();
+            let d_permit = pool_cancel.acquire_decode_permit().await.unwrap();
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+
+            let task = tokio::spawn(run_blocking_with_leases(
+                d_permit,
+                Some(Arc::clone(&q_lease)),
+                move || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    let _ = done_tx.send(());
+                },
+            ));
+            // Drop handler's copy of `q_lease` and abort the awaiting future once blocking work runs.
+            drop(q_lease);
+            tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+                .await
+                .unwrap();
+            task.abort();
+            let _ = task.await;
+
+            // Both leases MUST still be held while the detached blocking closure is running!
+            assert_eq!(worker_cancel.pending_queue_len(), 1);
+            assert_eq!(pool_cancel.available_decode_permits(), 0);
+
+            // Releasing the blocking closure frees both leases cleanly.
+            release_tx.send(()).unwrap();
+            tokio::task::spawn_blocking(move || done_rx.recv().unwrap())
+                .await
+                .unwrap();
+            // Wait briefly for the closure frame's drop glue after `done_tx.send(())`.
+            for _ in 0..50 {
+                if worker_cancel.pending_queue_len() == 0
+                    && pool_cancel.available_decode_permits() == 1
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(worker_cancel.pending_queue_len(), 0);
+            assert_eq!(pool_cancel.available_decode_permits(), 1);
+        }
+
+        // Wire validation: accept `"original"`, reject invalid `detail` values and non-standard `InputImage.url` alias.
         let r_bad_detail = app
             .clone()
             .oneshot(json_post(

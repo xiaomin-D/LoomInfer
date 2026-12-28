@@ -347,7 +347,7 @@ pub(crate) fn parse_anthropic_messages_request(
                                     is_error,
                                     content,
                                 } => {
-                                    if !content_buf.is_empty() || prev_was_text {
+                                    if !content_buf.is_empty() {
                                         messages.push(ChatMessage {
                                             role: role.clone(),
                                             content: std::mem::take(&mut content_buf),
@@ -355,8 +355,8 @@ pub(crate) fn parse_anthropic_messages_request(
                                             tool_calls: Vec::new(),
                                             tool_call_id: None,
                                         });
-                                        prev_was_text = false;
                                     }
+                                    prev_was_text = false;
                                     let raw_content = match content {
                                         Some(c) => {
                                             c.into_text(ObjectContentPolicy::Stringify, "\n")?
@@ -391,7 +391,7 @@ pub(crate) fn parse_anthropic_messages_request(
                             },
                         }
                     }
-                    if !content_buf.is_empty() || prev_was_text || !emitted_any {
+                    if !content_buf.is_empty() || !emitted_any {
                         messages.push(ChatMessage {
                             role,
                             content: content_buf,
@@ -1135,8 +1135,8 @@ mod tests {
             "newlines must only separate adjacent text blocks, never surround image sentinels"
         );
 
-        // Empty text block before tool_result flushes cleanly and resets prev_was_text so
-        // subsequent text never gains a spurious leading newline.
+        // Empty text block before tool_result does NOT inject an empty User turn, and still
+        // resets prev_was_text so subsequent text never gains a spurious leading newline.
         let req2 = parse_anthropic_messages_request(
             r#"{
                 "max_tokens": 32,
@@ -1153,11 +1153,29 @@ mod tests {
             MaxTokensRequirement::Required,
         )
         .unwrap();
-        assert_eq!(req2.messages.len(), 3);
-        assert_eq!(req2.messages[0].role, ChatRole::User);
-        assert_eq!(req2.messages[0].content, "");
-        assert_eq!(req2.messages[1].role, ChatRole::Tool);
-        assert_eq!(req2.messages[2].role, ChatRole::User);
-        assert_eq!(req2.messages[2].content, "after");
+        assert_eq!(req2.messages.len(), 2);
+        assert_eq!(req2.messages[0].role, ChatRole::Tool);
+        assert_eq!(req2.messages[0].content, "ok");
+        assert_eq!(req2.messages[1].role, ChatRole::User);
+        assert_eq!(req2.messages[1].content, "after");
+
+        // Trailing empty text block after tool_result also does not inject an empty User turn.
+        let req3 = parse_anthropic_messages_request(
+            r#"{
+                "max_tokens": 32,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "t1", "content": "ok"},
+                        {"type": "text", "text": ""}
+                    ]
+                }]
+            }"#,
+            "m",
+            MaxTokensRequirement::Required,
+        )
+        .unwrap();
+        assert_eq!(req3.messages.len(), 1);
+        assert_eq!(req3.messages[0].role, ChatRole::Tool);
     }
 }

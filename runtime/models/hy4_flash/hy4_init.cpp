@@ -993,28 +993,18 @@ LoomStatus Hy4FlashModel::parse_config_json(const std::string& model_dir) {
     }
     if (vcfg.out_hidden_size <= 0) vcfg.out_hidden_size = cfg_.hidden_size;
 
-    auto read_valid_i32 = [](const JsonVal& obj, const char* key, int32_t& dst) {
-      const auto* v = obj.get(key);
-      if (!v || !v->is_num()) return;
-      const double d = v->num();
-      if (!std::isfinite(d) || std::floor(d) != d) return;
-      if (d < static_cast<double>(std::numeric_limits<int32_t>::min()) ||
-          d > static_cast<double>(std::numeric_limits<int32_t>::max())) return;
-      dst = static_cast<int32_t>(d);
-    };
-
     if (root.get("image_start_token_id")) {
-      read_valid_i32(root, "image_start_token_id", vcfg.image_start_token_id);
+      root.read_i32("image_start_token_id", vcfg.image_start_token_id);
     } else {
-      read_valid_i32(root, "vision_start_token_id", vcfg.image_start_token_id);
+      root.read_i32("vision_start_token_id", vcfg.image_start_token_id);
     }
     if (root.get("image_end_token_id")) {
-      read_valid_i32(root, "image_end_token_id", vcfg.image_end_token_id);
+      root.read_i32("image_end_token_id", vcfg.image_end_token_id);
     } else {
-      read_valid_i32(root, "vision_end_token_id", vcfg.image_end_token_id);
+      root.read_i32("vision_end_token_id", vcfg.image_end_token_id);
     }
-    read_valid_i32(root, "image_token_id", vcfg.image_token_id);
-    read_valid_i32(root, "video_token_id", vcfg.video_token_id);
+    root.read_i32("image_token_id", vcfg.image_token_id);
+    root.read_i32("video_token_id", vcfg.video_token_id);
 
     /* Load preprocessor_config.json defaults first, then override per valid field from processor_config.json. */
     for (const char* proc_fn : {"preprocessor_config.json", "processor_config.json"}) {
@@ -1030,11 +1020,11 @@ LoomStatus Hy4FlashModel::parse_config_json(const std::string& model_dir) {
       const JsonVal* ip = proot.get("image_processor");
       const JsonVal& pj = (ip && ip->is_obj()) ? *ip : proot;
       if (const auto* sz = pj.get("size"); sz && sz->is_obj()) {
-        read_valid_i32(*sz, "shortest_edge", vcfg.min_pixels);
-        read_valid_i32(*sz, "longest_edge", vcfg.max_pixels);
+        sz->read_i32("shortest_edge", vcfg.min_pixels);
+        sz->read_i32("longest_edge", vcfg.max_pixels);
       }
-      read_valid_i32(pj, "min_pixels", vcfg.min_pixels);
-      read_valid_i32(pj, "max_pixels", vcfg.max_pixels);
+      pj.read_i32("min_pixels", vcfg.min_pixels);
+      pj.read_i32("max_pixels", vcfg.max_pixels);
       if (const auto* arr = pj.get("image_mean"); arr && arr->is_arr() && arr->arr().size() == 3) {
         if (arr->arr()[0].is_num() && arr->arr()[1].is_num() && arr->arr()[2].is_num()) {
           for (size_t i = 0; i < 3; ++i) vcfg.image_mean[i] = static_cast<float>(arr->arr()[i].num());

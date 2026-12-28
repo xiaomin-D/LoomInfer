@@ -75,10 +75,11 @@ pub enum RequestState {
     Cancelled,
 }
 
-/// RAII byte-budget lease backed by a process-wide atomic byte counter.
+/// RAII resource lease backed by a process-wide atomic counter (reused for retained image RGB8
+/// byte budgets and unified pending+queued request slots).
 ///
-/// Dropping the final owner automatically releases `bytes` back to the shared admission pool
-/// whether the image finishes encoding, is cancelled while queued, or errors before submission.
+/// Dropping the final owner automatically subtracts `bytes` from `counter`, guaranteeing release
+/// on normal completion, admission, cancellation, or early error.
 #[derive(Debug)]
 pub struct ByteLease {
     counter: Arc<AtomicUsize>,
@@ -389,6 +390,8 @@ impl Scheduler {
     /// Admit a single queued request into `Prefilling` if `active_count() < max_active_seqs`.
     ///
     /// Releases `queue_permit` upon admission so unified queue bounds track pending + queued entries only.
+    /// Callers MUST invoke [`Self::mark_created`] once `loom_seq_create` succeeds so failed
+    /// creations never schedule a spurious `loom_seq_release`.
     pub fn admit_next_pending(&mut self) -> Option<AdmittedSeq> {
         if self.active_count() >= self.max_active_seqs {
             return None;
@@ -411,18 +414,6 @@ impl Scheduler {
             });
         }
         None
-    }
-
-    /// Admit queued requests into `Prefilling` up to `max_active_seqs`.
-    ///
-    /// Callers MUST invoke [`Self::mark_created`] once `loom_seq_create` succeeds so failed
-    /// creations never schedule a spurious `loom_seq_release`.
-    pub fn admit_pending(&mut self) -> Vec<AdmittedSeq> {
-        let mut admitted = Vec::new();
-        while let Some(seq) = self.admit_next_pending() {
-            admitted.push(seq);
-        }
-        admitted
     }
 
     /// Record that `loom_seq_create` succeeded for `seq_id` so subsequent terminal transitions
@@ -890,9 +881,10 @@ mod tests {
     use super::*;
 
     fn admit_and_mark(sched: &mut Scheduler) -> Vec<AdmittedSeq> {
-        let admitted = sched.admit_pending();
-        for a in &admitted {
+        let mut admitted = Vec::new();
+        while let Some(a) = sched.admit_next_pending() {
             sched.mark_created(a.seq_id);
+            admitted.push(a);
         }
         admitted
     }
@@ -982,8 +974,8 @@ mod tests {
     fn fail_before_mark_created_does_not_schedule_release_and_counts_failed() {
         let mut sched = Scheduler::new(2, 16, 0);
         let id = sched.submit(RequestParams::new(vec![1, 2], 4)).unwrap();
-        let admitted = sched.admit_pending();
-        assert_eq!(admitted.len(), 1);
+        let admitted = sched.admit_next_pending();
+        assert!(admitted.is_some());
         // Simulate create_seq failure before mark_created.
         sched.fail_seq(id);
         assert!(sched.drain_releases().is_empty());
