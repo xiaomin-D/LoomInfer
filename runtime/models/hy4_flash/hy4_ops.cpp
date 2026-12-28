@@ -733,23 +733,12 @@ LoomStatus Hy4FlashModel::run_mlp_gpu(void* stream,
                                       const DenseLinearWeight& down_lin,
                                       float swiglu_limit,
                                       void* out_bf16) {
-  const bool nvfp4 = gate_nv.weight.ptr != nullptr;
-  if ((up_nv.weight.ptr != nullptr) != nvfp4 || (down_nv.weight.ptr != nullptr) != nvfp4) {
-    return LOOM_ERR_INVALID_ARG;
-  }
-  if (nvfp4) {
-    if (gate_nv.in_k <= 0 || gate_nv.out_n <= 0 ||
-        up_nv.in_k != gate_nv.in_k || up_nv.out_n != gate_nv.out_n ||
-        down_nv.in_k != gate_nv.out_n || down_nv.out_n != gate_nv.in_k) return LOOM_ERR_INVALID_ARG;
+  if (gate_nv.weight.ptr != nullptr) {
     return run_nvfp4_mlp_gpu(stream, x_bf16, m, gate_nv, up_nv, down_nv, swiglu_limit, out_bf16);
   }
   auto& s = scratch_;
   const int32_t D = gate_lin.in_k;
   const int32_t I = gate_lin.out_n;
-  if (D <= 0 || I <= 0 || up_lin.in_k != D || up_lin.out_n != I ||
-      down_lin.in_k != I || down_lin.out_n != D) {
-    return LOOM_ERR_INVALID_ARG;
-  }
   LoomStatus sst = run_dense_linear(stream, x_bf16, gate_lin, nullptr, m, I, D, 1.0f, 0.0f, s.d_mlp_g.ptr);
   if (sst != LOOM_OK) return sst;
   sst = run_dense_linear(stream, x_bf16, up_lin, nullptr, m, I, D, 1.0f, 0.0f, s.d_mlp_u.ptr);

@@ -319,7 +319,9 @@ class DFly2Drafter {
                                   const std::string& name,
                                   LinearWeight& dst,
                                   StagingGuard& staging,
-                                  bool use_fp8);
+                                  bool use_fp8,
+                                  int32_t expected_n,
+                                  int32_t expected_k);
   LoomStatus upload_kv_b_proj(const SafetensorsLoader& loader,
                               const std::string& name,
                               int32_t num_heads,

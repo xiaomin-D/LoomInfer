@@ -6,6 +6,7 @@
 #include "loom_device_ops.h"
 #include "loom_ext_hy4.h"
 #include "runtime/gpu_types.hpp"
+#include "runtime/tuning_config.hpp"
 #include "memory/pal.hpp"
 
 #include <algorithm>
@@ -655,29 +656,30 @@ void test_dfly2_drafter_end_to_end() {
   namespace fs = std::filesystem;
   const std::string dir = "/tmp/loom_m4a_dfly_synth_" + std::to_string(static_cast<uint64_t>(loom::pal::monotonic_ns()));
   fs::create_directories(dir);
-  std::string hdr = "{";
-  uint64_t off = 0;
-  for (size_t i = 0; i < recs.size(); ++i) {
-    if (i > 0) hdr += ",";
-    const uint64_t nbytes = recs[i].data.size() * 2;
-    hdr += "\"" + recs[i].name + "\":{\"dtype\":\"BF16\",\"shape\":[";
-    for (size_t s = 0; s < recs[i].shape.size(); ++s) {
-      if (s > 0) hdr += ",";
-      hdr += std::to_string(recs[i].shape[s]);
+  auto write_recs = [&](const std::string& out_dir, const auto& items) {
+    std::string hdr = "{";
+    uint64_t off = 0;
+    for (size_t i = 0; i < items.size(); ++i) {
+      if (i > 0) hdr += ",";
+      const uint64_t nbytes = items[i].data.size() * 2;
+      hdr += "\"" + items[i].name + "\":{\"dtype\":\"BF16\",\"shape\":[";
+      for (size_t s = 0; s < items[i].shape.size(); ++s) {
+        if (s > 0) hdr += ",";
+        hdr += std::to_string(items[i].shape[s]);
+      }
+      hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + nbytes) + "]}";
+      off += nbytes;
     }
-    hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + nbytes) + "]}";
-    off += nbytes;
-  }
-  hdr += "}";
-  const uint64_t hlen = hdr.size();
-  {
-    std::ofstream ofs(dir + "/model.safetensors", std::ios::binary);
+    hdr += "}";
+    const uint64_t hlen = hdr.size();
+    std::ofstream ofs(out_dir + "/model.safetensors", std::ios::binary);
     ofs.write(reinterpret_cast<const char*>(&hlen), 8);
     ofs.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
-    for (const auto& r : recs) {
+    for (const auto& r : items) {
       ofs.write(reinterpret_cast<const char*>(r.data.data()), static_cast<std::streamsize>(r.data.size() * 2));
     }
-  }
+  };
+  write_recs(dir, recs);
 
   loom::blocks::SafetensorsLoader loader;
   loom::blocks::LoaderOptions lopts{};
@@ -847,6 +849,34 @@ void test_dfly2_drafter_end_to_end() {
 
   drafter.reset();
   EXPECT_EQ(vram, 0ULL);
+
+  /* Load-time 2D shape checks: transposed BF16 linear (dfly2_fp8=0) & transposed kv_b_proj (same byte count). */
+  auto check_bad_shape = [&](const std::string& target_name, std::vector<int64_t> bad_shape, bool fp8_mode) {
+    auto bad_recs = recs;
+    bool found = false;
+    for (auto& r : bad_recs) {
+      if (r.name == target_name) {
+        r.shape = bad_shape;
+        found = true;
+        break;
+      }
+    }
+    EXPECT_TRUE(found);
+    write_recs(dir, bad_recs);
+    loom::blocks::SafetensorsLoader bad_loader;
+    EXPECT_EQ(bad_loader.load_directory(dir, lopts), LOOM_OK);
+    auto tc = loom::runtime::current_tuning_config();
+    tc.dfly2_fp8 = fp8_mode;
+    loom::runtime::ScopedTuningConfig scoped_tc(tc);
+    uint64_t bad_vram = 0;
+    loom::blocks::DFly2Drafter bad_drafter;
+    EXPECT_EQ(bad_drafter.load(bad_loader, dcfg, &bad_vram), LOOM_ERR_IO);
+    EXPECT_EQ(bad_vram, 0ULL);
+  };
+  check_bad_shape("model.dfly_layers.mtp_fusion.eh_proj.weight", {2 * D, D}, false);
+  check_bad_shape("model.dfly_layers.0.self_attn.kv_b_proj.weight", {KV_RANK, H * (NOPE + VDIM)}, false);
+  check_bad_shape("model.dfly_layers.0.self_attn.kv_b_proj.weight", {KV_RANK, H * (NOPE + VDIM)}, true);
+
   loom_cuda_stream_destroy(stream);
   fs::remove_all(dir);
   std::printf("  OK: 5/5 draft tokens + 21-cand tree spine match FP64 CPU ref (%d,%d,%d,%d,%d) + graph replay bit-exact + 0 VRAM leak\n",
