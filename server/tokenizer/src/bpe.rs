@@ -1568,6 +1568,9 @@ impl Tokenizer {
                         pos += mlen;
                         seg_start = pos;
                         continue;
+                    } else {
+                        pos += mlen;
+                        continue;
                     }
                 }
                 if let Some(ch) = text[pos..].chars().next() {
@@ -2139,7 +2142,10 @@ mod tests {
         assert_eq!(safe.last().copied(), Some(1001));
         assert!(!safe.contains(&1002));
         // Decoded plain text between delimiters still reconstructs `<|image_pad|>`.
-        let middle: Vec<u32> = safe[1..safe.len() - 1].iter().map(|&id| id as u32).collect();
+        let middle: Vec<u32> = safe[1..safe.len() - 1]
+            .iter()
+            .map(|&id| id as u32)
+            .collect();
         assert_eq!(tok.decode(&middle, false), "Explain <|image_pad|>");
     }
 }

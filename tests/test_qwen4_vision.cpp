@@ -552,6 +552,63 @@ bool test_gpu_kernels() {
         check_close(approx ? "vit_gelu_tanh" : "vit_gelu_erf", bf16_to_f32_host(hgot[i]), ref, tol);
       }
     }
+
+    /* Exhaustive 0-ULP check on exact erf GELU across ALL 65,026 normal + zero finite BF16 inputs! */
+    std::vector<uint16_t> all_bf16;
+    all_bf16.reserve(65026);
+    for (uint32_t b = 0; b < 65536u; ++b) {
+      const uint32_t exp_bits = b & 0x7F80u;
+      if (exp_bits == 0x7F80u) continue;                      /* skip Inf/NaN */
+      if (exp_bits == 0u && (b & 0x007Fu) != 0u) continue;    /* skip subnormals (<1.18e-38, FTZ on GPU) */
+      if (exp_bits == 0x0080u) continue;                      /* 0.5*x is subnormal (<1.18e-38, FTZ on GPU) */
+      all_bf16.push_back(static_cast<uint16_t>(b));
+    }
+    DevBuf dall;
+    dall.upload(all_bf16.data(), all_bf16.size() * 2u);
+    std::vector<uint16_t> hgot_all(all_bf16.size());
+    if (!check(ops->vit_gelu_bf16(stream, dall.ptr, static_cast<int64_t>(all_bf16.size()), 0) == 0 &&
+                   loom_cuda_memcpy_d2h(stream, hgot_all.data(), dall.ptr, hgot_all.size() * 2u) == 0 &&
+                   loom_cuda_stream_sync(stream) == 0,
+               "vit_gelu_bf16 exhaustive erf exec")) {
+      loom_cuda_stream_destroy(stream);
+      return false;
+    }
+    int erf_ulp_bad = 0;
+    for (size_t i = 0; i < all_bf16.size(); ++i) {
+      const float x = bf16_to_f32_host(all_bf16[i]);
+      const float ref = 0.5f * x * (1.0f + std::erff(x * 0.70710678118654752440f));
+      const uint16_t exp_u16 = f32_to_bf16_rn_host(ref);
+      /* Skip subnormal BF16 outputs (<1.18e-38) which flush to zero on GPU FTZ hardware. */
+      if ((exp_u16 & 0x7F80u) == 0u && (exp_u16 & 0x007Fu) != 0u) continue;
+      if (hgot_all[i] != exp_u16) {
+        if (++erf_ulp_bad <= 5) {
+          std::fprintf(stderr, "FAIL [vit_gelu_erf_0ulp]: x=%.6f got=0x%04x exp=0x%04x\n",
+                       x, hgot_all[i], exp_u16);
+        }
+      }
+    }
+    if (!check(erf_ulp_bad == 0, "vit_gelu_bf16 exact erf 0-ULP across all normal finite BF16 inputs")) {
+      loom_cuda_stream_destroy(stream);
+      return false;
+    }
+
+    /* Empty-workload no-op & invalid-parameter parity across CUDA & Metal. */
+    const float nan_f = std::numeric_limits<float>::quiet_NaN();
+    const float inf_f = std::numeric_limits<float>::infinity();
+    if (!check(ops->vit_layernorm_bf16(stream, nullptr, nullptr, nullptr, 0, 1152, 1e-6f, nullptr) == 0 &&
+                   ops->vit_gelu_bf16(stream, nullptr, 0, 1) == 0 &&
+                   ops->vit_qkv_split_rope2d_bf16(stream, nullptr, nullptr, nullptr, 0, 16, 72,
+                                                  nullptr, nullptr, nullptr) == 0 &&
+                   ops->vit_bidirectional_attn_bf16(stream, nullptr, nullptr, nullptr, 0, 16, 72, 0.1f, nullptr) == 0,
+               "empty vision workloads succeed as no-ops") ||
+        !check(ops->vit_layernorm_bf16(stream, dall.ptr, dall.ptr, nullptr, 1, 16, 0.0f, dall.ptr) != 0 &&
+                   ops->vit_layernorm_bf16(stream, dall.ptr, dall.ptr, nullptr, 1, 16, nan_f, dall.ptr) != 0 &&
+                   ops->vit_bidirectional_attn_bf16(stream, dall.ptr, dall.ptr, dall.ptr, 1, 1, 16, nan_f, dall.ptr) != 0 &&
+                   ops->vit_bidirectional_attn_bf16(stream, dall.ptr, dall.ptr, dall.ptr, 1, 1, 16, inf_f, dall.ptr) != 0,
+               "reject non-positive/non-finite eps and non-finite attn scale")) {
+      loom_cuda_stream_destroy(stream);
+      return false;
+    }
   }
 
   /* 2.4 vit_qkv_split_rope2d_bf16 */

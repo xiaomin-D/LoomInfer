@@ -907,11 +907,7 @@ pub(crate) fn splice_vision_token_counts(
         ));
     }
     if !rest.is_empty() {
-        prompt_tokens.extend(tok.encode_i32_excluding_special(
-            rest,
-            false,
-            cfg.image_token_id,
-        ));
+        prompt_tokens.extend(tok.encode_i32_excluding_special(rest, false, cfg.image_token_id));
     }
 
     Ok((prompt_tokens, token_offsets))

@@ -89,7 +89,7 @@ inline bool capture_graph_guarded(void* stream, RecordFn&& record_fn, GraphExec&
  *
  * Absorbs FlashInfer's plan()/run() split, SGLang's global CudaGraphRunner, and
  * vLLM V1's FULL_AND_PIECEWISE capture model with 100% original pure-C11 FFI:
- *   - Fixed GPU StepMeta (~1.5 KiB) updated in ONE async H2D copy per step.
+ *   - Fixed GPU StepMeta (~1.8 KiB) updated in ONE async H2D copy per step.
  *   - Model-level graph cache keyed by (bucket_T, mode_flags, piece_id) — ZERO
  *     per-sequence graphs, ZERO recaptures across requests or context lengths!
  *   - Unconditional end_capture() guarantee on every capture path.

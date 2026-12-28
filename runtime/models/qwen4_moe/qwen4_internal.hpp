@@ -499,9 +499,10 @@ struct Qwen4SeqState {
     out_pos3[1] = p;
     out_pos3[2] = p;
   }
-  void release_consumed_vision_embeddings() {
+  void release_consumed_vision_embeddings(int32_t consumed_up_to = -1) {
+    const int32_t limit = (consumed_up_to >= 0) ? consumed_up_to : seq_len;
     for (auto& sp : vision_spans) {
-      if (!sp.embeddings_bf16.empty() && seq_len >= sp.token_offset + sp.num_tokens) {
+      if (!sp.embeddings_bf16.empty() && limit >= sp.token_offset + sp.num_tokens) {
         sp.embeddings_bf16.clear();
         sp.embeddings_bf16.shrink_to_fit();
       }

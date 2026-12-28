@@ -21,10 +21,10 @@ kernels/
     ├── attention/              # SWA/MLA BF16 + SM120 FP8-TC low-bit KV (MXFP8/NVFP4/MXFP4)
     ├── gemm/                   # CUTLASS 4.0 SM120 NVFP4 + Row-wise FP8 W8A16 + MXFP8 Decode
     ├── moe/                    # Native SM120 Decode NVFP4 fused MoE + Router TopK + Scale Swizzle
-    ├── qwen4/                  # Native SM120 Qwen4 GDN + QSA + 1M Radix + NVFP4/FP8 MoE
+    ├── qwen4/                  # Native SM120 Qwen4 GDN + QSA + 1M Radix + NVFP4/FP8 MoE + Vision/MRoPE
     ├── dsv41/                  # Native SM120 DeepSeek-V4.1 MXFP4/MXFP8 Strict-TC + CSA2 + Engram
     ├── elementwise/            # RMSNorm, RoPE, iHC, Engram, SwiGLU, ArgmaxProb, CUDA Graph/Mem
-    ├── metal/                  # Apple Silicon Metal 4 UMA runtime + 5 standalone .metal shaders
+    ├── metal/                  # Apple Silicon Metal 4 UMA runtime + 7 standalone .metal shaders
     └── cpu/                    # Portable / Zen 5 AVX-512 NVFP4/MXFP4 MoE + SpinPool + CUDA Stub
 ```
 

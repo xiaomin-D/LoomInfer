@@ -780,8 +780,31 @@ LoomStatus Qwen4FlashModel::run_mtp_step(Qwen4SeqState& seq,
 
   auto run_mtp_body = [&](bool graph_mode) -> LoomStatus {
     /* 1. Fuse normalized token embedding + normalized 4-stream previous hidden state. */
-    if (embed_lookup_tokens(host_tokens, T, /*hc_mult=*/1, scratch_.mtp_emb_tmp.ptr) != LOOM_OK ||
-        qwen4_ops_->rmsnorm_plus1_bf16(stream_, scratch_.mtp_emb_tmp.ptr, mtp_.pre_fc_norm_embedding.ptr, T, D, 1, cfg_.rms_norm_eps, scratch_.mtp_emb_tmp.ptr) != 0 ||
+    if (embed_lookup_tokens(host_tokens, T, /*hc_mult=*/1, scratch_.mtp_emb_tmp.ptr) != LOOM_OK) {
+      return LOOM_ERR_CUDA;
+    }
+    /* When prefill/sync spans visual placeholder tokens (`host_tokens[i]` is prompt position `start_pos + 1 + i`),
+     * overlay the exact encoded visual embeddings so MTP QSA state stays aligned with the target backbone. */
+    if (seq.has_vision()) {
+      const int32_t tok_pos0 = start_pos + 1;
+      const int32_t tok_end = tok_pos0 + T;
+      for (const auto& sp : seq.vision_spans) {
+        if (sp.embeddings_bf16.empty()) continue;
+        const int32_t ov_beg = std::max(tok_pos0, sp.token_offset);
+        const int32_t ov_end = std::min(tok_end, sp.token_offset + sp.num_tokens);
+        if (ov_beg >= ov_end) continue;
+        const int32_t ov_n = ov_end - ov_beg;
+        const uint16_t* src_ptr =
+            sp.embeddings_bf16.data() + static_cast<size_t>(ov_beg - sp.token_offset) * static_cast<size_t>(D);
+        uint8_t* dst_ptr = static_cast<uint8_t*>(scratch_.mtp_emb_tmp.ptr) +
+                           static_cast<size_t>(ov_beg - tok_pos0) * static_cast<size_t>(D) * sizeof(uint16_t);
+        if (loom_cuda_memcpy_h2d(stream_, dst_ptr, src_ptr,
+                                 static_cast<size_t>(ov_n) * static_cast<size_t>(D) * sizeof(uint16_t)) != 0) {
+          return LOOM_ERR_CUDA;
+        }
+      }
+    }
+    if (qwen4_ops_->rmsnorm_plus1_bf16(stream_, scratch_.mtp_emb_tmp.ptr, mtp_.pre_fc_norm_embedding.ptr, T, D, 1, cfg_.rms_norm_eps, scratch_.mtp_emb_tmp.ptr) != 0 ||
         loom_cuda_gemm_bf16(stream_, scratch_.mtp_emb_tmp.ptr, mtp_.fc_embedding.ptr, nullptr,
                             T, D, D, 1.0f, 0.0f, scratch_.mtp_emb_proj.ptr) != 0 ||
         qwen4_ops_->rmsnorm_plus1_bf16(stream_, d_prev_h_4stream, mtp_.pre_fc_norm_hidden.ptr, T * HC, D, HC, cfg_.rms_norm_eps, scratch_.mtp_h_norm.ptr) != 0 ||

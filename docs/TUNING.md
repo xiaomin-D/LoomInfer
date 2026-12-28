@@ -48,7 +48,7 @@ corresponding CLI flags are omitted:
 | `LOOM_CORS_ALLOW_ORIGIN` | `--cors-allow-origin` | *(unset / off)* | Comma-separated CORS origin allowlist. |
 | `LOOM_ALLOWED_HOSTS` | `--allowed-hosts` | *(localhost only)* | Comma-separated extra allowed `Host` header values. |
 
-## Tier 1: Stable (TOML + Supported Runtime Env) (39)
+## Tier 1: Stable (TOML + Supported Runtime Env) (40)
 
 User-facing runtime configuration backed by `loom.toml` and/or supported environment overrides.
 

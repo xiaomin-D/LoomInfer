@@ -230,7 +230,11 @@ LoomStatus Qwen4FlashModel::forward_tokens(Qwen4SeqState& seq,
     }
     seq.seq_len = new_seq_len;
     seq.token_history.insert(seq.token_history.end(), host_token_ids, host_token_ids + T);
-    seq.release_consumed_vision_embeddings();
+    const int32_t vision_consumed =
+        (mtp_.enabled && !seq.mtp_disabled_for_long_ctx)
+            ? std::min<int32_t>(seq.seq_len, seq.mtp_seq_len + 1)
+            : seq.seq_len;
+    seq.release_consumed_vision_embeddings(vision_consumed);
     if (emit_next_token && out_next_token) *out_next_token = sampled_tok;
     mutated = false;
     return LOOM_OK;

@@ -75,7 +75,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 | **`Hy4-Flash-NVFP4`** *(220B)* | ~145 GB | RTX 5090（32 GB；8–16 GB 模拟）+ 32–128 GB 内存 | 社区 ModelOpt 量化（`atakans`，Tencent Hy 1.0） | [HF](https://huggingface.co/atakans/Hy4-flash-NVFP4) |
 | **`DeepSeek-V4.1-Flash`** *(748B)* | ~510 GB | RTX 5090（32 GB；14.5 GB 模拟）+ 48–128 GB 内存 + NVMe | 官方（`deepseek-ai`，MIT） | [HF](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) · [ModelScope](https://modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214) |
 
-\* Qwen4 权重包含未裁剪的 BF16 视觉编码器权重（约 0.83 GiB，常驻主机内存、`0 B` 永久显存，已在 CUDA 与 Apple Metal 4 双端原生支持多模态图像输入；设置 `LOOM_QWEN4_VISION=0` 可关闭），另包含 BF16 稠密层与 FP8 逐层嵌入（PLE，约 19.5 GiB）。Muse Glimmer 1.5 权重中的视觉编码器当前纯文本模式下自动跳过。各权重文件单独分发并适用各自开源协议。
+\* Qwen4 权重包含未裁剪的 BF16 视觉编码器权重（约 0.83 GiB，常驻主机内存、`0 B` 永久显存，已在 CUDA 与 Apple Metal 4 双端原生支持多模态图像输入；设置 `LOOM_QWEN4_VISION=0` 可关闭），另包含 BF16 稠密层与 FP8 逐层嵌入（PLE，约 19.5 GiB）。Muse Glimmer 1.5 权重中的视觉编码器当前始终跳过，暂不支持多模态图像输入。各权重文件单独分发并适用各自开源协议。
 
 表中 `8–16 GB` 显卡与 `10 GiB 限额（≈ 16 GB Mac）` 数据均是在 **RTX 5090（32 GB）/ M5 Pro（48 GB）上通过预算上限模拟测得**，并非低带宽实体卡/16 GB 实机结果。macOS 端在 **macOS 26+** 运行时自动启用 **Metal 4**，在 **macOS 14 / 15** 自动回退 **MSL 3.1** 兼容路径（未单独测速；支持 Qwen4 NVFP4 与 Muse Glimmer 1.5 NVFP4 + 可选 DFlash2）。Hy4 与 DeepSeek 需 Linux / WSL2 + CUDA 12.8+；其 CPU 协同专家计算的快速路径需要 **AVX-512-BF16**（AMD Zen 4/5、Intel Xeon Sapphire Rapids+），不含该指令集的 CPU（如 Intel 桌面级 Raptor Lake / Arrow Lake）会回退标量路径，超显存模型实测速度会明显更低。
 
