@@ -270,6 +270,80 @@ bool SafetensorsLoader::parse_layer_index(std::string_view name, uint32_t& out_l
   return strip_layer_prefix(name, UINT32_MAX, out_layer, rest);
 }
 
+LoomStatus SafetensorsLoader::directory_has_tensor_prefix(
+    const std::string& model_dir,
+    std::string_view prefix,
+    bool& out_found) {
+  out_found = false;
+  if (model_dir.empty() || prefix.empty()) return LOOM_ERR_INVALID_ARG;
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path dir(model_dir);
+  if (!fs::exists(dir, ec) || ec || !fs::is_directory(dir, ec) || ec) return LOOM_ERR_IO;
+
+  const fs::path index_path = dir / "model.safetensors.index.json";
+  const fs::path single_path = dir / "model.safetensors";
+
+  if (fs::exists(index_path, ec) && !ec) {
+    loom::pal::MmapRegion region{};
+    if (!loom::pal::mmap_readonly(index_path.string(), /*random_access=*/false, region)) {
+      return LOOM_ERR_IO;
+    }
+    struct MmapGuard {
+      loom::pal::MmapRegion& r;
+      ~MmapGuard() { loom::pal::munmap_readonly(r); }
+    } mg{region};
+    JsonCursor cur(std::string_view(static_cast<const char*>(region.ptr), region.size));
+    bool found_weight_map = false;
+    std::string key, tensor_name, shard_name;
+    const bool ok = cur.parse_delimited('{', '}', [&]() {
+      if (!cur.parse_string(key) || !cur.consume(':')) return false;
+      if (key != "weight_map") return cur.skip_value();
+      found_weight_map = true;
+      return cur.parse_delimited('{', '}', [&]() {
+        if (!cur.parse_string(tensor_name) || !cur.consume(':') || !cur.parse_string(shard_name)) {
+          return false;
+        }
+        if (!out_found && tensor_name.starts_with(prefix)) out_found = true;
+        return true;
+      });
+    });
+    if (!ok) return LOOM_ERR_IO;
+    cur.skip_ws();
+    return (cur.eof() && found_weight_map) ? LOOM_OK : LOOM_ERR_IO;
+  }
+
+  ec.clear();
+  if (fs::exists(single_path, ec) && !ec) {
+    loom::pal::MmapRegion region{};
+    if (!loom::pal::mmap_readonly(single_path.string(), /*random_access=*/false, region)) {
+      return LOOM_ERR_IO;
+    }
+    struct MmapGuard {
+      loom::pal::MmapRegion& r;
+      ~MmapGuard() { loom::pal::munmap_readonly(r); }
+    } mg{region};
+    if (!region.ptr || region.size < 8) return LOOM_ERR_IO;
+    const auto* base = static_cast<const uint8_t*>(region.ptr);
+    const uint64_t hdr_len = read_le_u64(base);
+    if (hdr_len == 0 || hdr_len > kMaxSafetensorsHeaderBytes || hdr_len > region.size - 8ULL) {
+      return LOOM_ERR_IO;
+    }
+    JsonCursor cur(std::string_view(reinterpret_cast<const char*>(base + 8), static_cast<size_t>(hdr_len)));
+    std::string tname;
+    const bool ok = cur.parse_delimited('{', '}', [&]() {
+      if (!cur.parse_string(tname) || !cur.consume(':')) return false;
+      if (tname != "__metadata__" && !out_found && tname.starts_with(prefix)) out_found = true;
+      return cur.skip_value();
+    });
+    if (!ok) return LOOM_ERR_IO;
+    cur.skip_ws();
+    return cur.eof() ? LOOM_OK : LOOM_ERR_IO;
+  }
+
+  return LOOM_ERR_IO;
+}
+
 SafetensorsLoader::~SafetensorsLoader() { reset(); }
 
 SafetensorsLoader::SafetensorsLoader(SafetensorsLoader&& other) noexcept { *this = std::move(other); }

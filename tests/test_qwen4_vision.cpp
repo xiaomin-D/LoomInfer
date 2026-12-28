@@ -1,3 +1,4 @@
+#include "loader/safetensors_loader.hpp"
 #include "loom_device_ops.h"
 #include "loom_ext_qwen4.h"
 #include "models/qwen4_moe/qwen4_internal.hpp"
@@ -5,12 +6,16 @@
 #include "vision/qwen4_vision_encoder.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <string>
 #include <vector>
 
 namespace {
@@ -1389,6 +1394,90 @@ int test_gpu_kernels() {
   return (g_fail == 0) ? 0 : 1;
 }
 
+bool test_directory_has_tensor_prefix() {
+  namespace fs = std::filesystem;
+  const auto uniq = static_cast<uint64_t>(
+      std::chrono::steady_clock::now().time_since_epoch().count());
+  const fs::path base =
+      fs::temp_directory_path() / ("loom_qwen4_vis_prefix_test_" + std::to_string(uniq));
+  struct DirCleanup {
+    fs::path p;
+    ~DirCleanup() {
+      std::error_code ec;
+      fs::remove_all(p, ec);
+    }
+  } cleanup{base};
+
+  auto write_text = [](const fs::path& p, const std::string& content) {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f.write(content.data(), static_cast<std::streamsize>(content.size()));
+    return f.good();
+  };
+  auto write_single_st = [](const fs::path& p, const std::string& header_json) {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    uint64_t len = static_cast<uint64_t>(header_json.size());
+    uint8_t le[8];
+    for (int i = 0; i < 8; ++i) le[i] = static_cast<uint8_t>((len >> (8 * i)) & 0xFFu);
+    f.write(reinterpret_cast<const char*>(le), 8);
+    f.write(header_json.data(), static_cast<std::streamsize>(header_json.size()));
+    uint16_t dummy[2] = {0, 0};
+    f.write(reinterpret_cast<const char*>(dummy), sizeof(dummy));
+    return f.good();
+  };
+
+  std::error_code ec;
+  fs::create_directories(base / "idx_vis", ec);
+  fs::create_directories(base / "idx_text", ec);
+  fs::create_directories(base / "st_vis", ec);
+  fs::create_directories(base / "st_text", ec);
+
+  const bool w_ok =
+      write_text(base / "idx_vis" / "model.safetensors.index.json",
+                 R"({"weight_map":{"model.language_model.embed_tokens.weight":"a.safetensors","model.visual.patch_embed.proj.weight":"b.safetensors"}})") &&
+      write_text(base / "idx_text" / "model.safetensors.index.json",
+                 R"({"weight_map":{"model.language_model.embed_tokens.weight":"a.safetensors"}})") &&
+      write_single_st(base / "st_vis" / "model.safetensors",
+                      R"({"__metadata__":{"format":"pt"},"model.visual.patch_embed.proj.weight":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}})") &&
+      write_single_st(base / "st_text" / "model.safetensors",
+                      R"({"__metadata__":{"format":"pt"},"model.language_model.embed_tokens.weight":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}})");
+  if (!check(w_ok, "write temp safetensors probe fixtures")) return false;
+
+  bool found = false;
+  if (!check(loom::blocks::SafetensorsLoader::directory_has_tensor_prefix(
+                 (base / "idx_vis").string(), "model.visual.", found) == LOOM_OK &&
+                 found,
+             "index.json detects model.visual.* present")) {
+    return false;
+  }
+  found = true;
+  if (!check(loom::blocks::SafetensorsLoader::directory_has_tensor_prefix(
+                 (base / "idx_text").string(), "model.visual.", found) == LOOM_OK &&
+                 !found,
+             "index.json detects stripped text-only checkpoint")) {
+    return false;
+  }
+  found = false;
+  if (!check(loom::blocks::SafetensorsLoader::directory_has_tensor_prefix(
+                 (base / "st_vis").string(), "model.visual.", found) == LOOM_OK &&
+                 found,
+             "single model.safetensors detects model.visual.* present")) {
+    return false;
+  }
+  found = true;
+  if (!check(loom::blocks::SafetensorsLoader::directory_has_tensor_prefix(
+                 (base / "st_text").string(), "model.visual.", found) == LOOM_OK &&
+                 !found,
+             "single model.safetensors detects stripped text-only checkpoint")) {
+    return false;
+  }
+  if (!check(loom::blocks::SafetensorsLoader::directory_has_tensor_prefix(
+                 (base / "missing_dir").string(), "model.visual.", found) != LOOM_OK,
+             "missing checkpoint directory returns error")) {
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1409,6 +1498,7 @@ int main(int argc, char** argv) {
     if (!test_build_rot_pos_emb()) return 1;
     if (!test_validate_config()) return 1;
     if (!test_mrope_geometry_and_aligned_end()) return 1;
+    if (!test_directory_has_tensor_prefix()) return 1;
   }
   if (run_gpu) {
     const int gpu_rc = test_gpu_kernels();

@@ -692,11 +692,11 @@ LoomStatus Qwen4FlashModel::parse_config(const std::string& model_dir) {
     cfg_.has_vision = true;
     auto& vcfg = cfg_.vision_cfg;
     auto read_i32_opt = [](const runtime::JsonVal& obj, const char* k, int32_t& dst) -> bool {
-      if (const auto* v = obj.get(k); v && v->is_num()) {
-        obj.read_i32(k, dst);
-        return true;
-      }
-      return false;
+      const auto* v = obj.get(k);
+      int32_t val = 0;
+      if (!v || !v->as_i32(val)) return false;
+      dst = val;
+      return true;
     };
     vc->read_i32("hidden_size", vcfg.hidden_size);
     vc->read_i32("intermediate_size", vcfg.intermediate_size);
@@ -749,18 +749,24 @@ LoomStatus Qwen4FlashModel::parse_config(const std::string& model_dir) {
           proc_cfg_err = std::string(key) + " contains non-numeric or non-finite element";
           return false;
         }
-        dst[i] = static_cast<float>(arr->arr()[i].num());
+        const float f = static_cast<float>(arr->arr()[i].num());
+        if (!std::isfinite(f)) {
+          proc_cfg_err = std::string(key) + " element overflows float32";
+          return false;
+        }
+        dst[i] = f;
       }
       return true;
     };
     auto parse_opt_i32 = [&](const runtime::JsonVal& obj, const char* key, int32_t& dst) -> bool {
       const auto* v = obj.get(key);
       if (!v) return true;
-      if (!v->is_num() || !std::isfinite(v->num())) {
-        proc_cfg_err = std::string(key) + " must be a finite number";
+      int32_t val = 0;
+      if (!v->as_i32(val)) {
+        proc_cfg_err = std::string(key) + " must be a finite integer in int32 range";
         return false;
       }
-      obj.read_i32(key, dst);
+      dst = val;
       return true;
     };
     for (const char* proc_fn : {"preprocessor_config.json", "processor_config.json"}) {
@@ -792,7 +798,11 @@ LoomStatus Qwen4FlashModel::parse_config(const std::string& model_dir) {
             !parse_opt_i32(*sz, "shortest_edge", vcfg.min_pixels) ||
             !parse_opt_i32(*sz, "longest_edge", vcfg.max_pixels)) {
           proc_cfg_valid = false;
-          if (proc_cfg_err.empty()) proc_cfg_err = std::string("size must be an object in ") + proc_fn;
+          if (proc_cfg_err.empty()) {
+            proc_cfg_err = std::string("size must be an object in ") + proc_fn;
+          } else {
+            proc_cfg_err += std::string(" in ") + proc_fn;
+          }
           break;
         }
       }
@@ -2678,12 +2688,23 @@ LoomStatus Qwen4FlashModel::load(const LoomEngineConfig& cfg) {
       (qwen4_ops_->qsa_qkv_prep_mrope_bf16 != nullptr) &&
       (qwen4_ops_->qsa_compress_groups_mrope_bf16 != nullptr) &&
       (qwen4_ops_->qsa_compress_groups_paged_mrope_bf16 != nullptr);
-  const bool want_vision = tc.qwen4_vision && cfg_.has_vision && qwen4_vision_ops_ready;
+  bool want_vision = tc.qwen4_vision && cfg_.has_vision && qwen4_vision_ops_ready;
   if (tc.qwen4_vision && cfg_.has_vision && !qwen4_vision_ops_ready) {
     std::fprintf(stderr,
                  "[Loom][Qwen4] Native vision requested (LOOM_QWEN4_VISION=1) but active device backend "
                  "does not provide Qwen4 vision callbacks; continuing in text-only mode "
                  "(set LOOM_QWEN4_VISION=0 to silence)\n");
+  }
+  if (want_vision) {
+    bool has_vision_tensors = false;
+    if (blocks::SafetensorsLoader::directory_has_tensor_prefix(
+            cfg.hf_model_dir, "model.visual.", has_vision_tensors) == LOOM_OK &&
+        !has_vision_tensors) {
+      std::fprintf(stderr,
+                   "[Loom][Qwen4] Checkpoint retains vision_config but omits model.visual.* weights; "
+                   "continuing in text-only mode (set LOOM_QWEN4_VISION=0 to silence)\n");
+      want_vision = false;
+    }
   }
   const uint64_t est_vision_host_bytes =
       want_vision ? vision::Qwen4VisionEncoder::estimate_host_weight_bytes(cfg_.vision_cfg) : 0ULL;
@@ -2740,31 +2761,24 @@ LoomStatus Qwen4FlashModel::load(const LoomEngineConfig& cfg) {
   }
 
   /* Load native ViT weights into Host RAM BEFORE release_all_mmaps_keep_fds() (0 B permanent VRAM!).
-   * Gracefully fall back to text-only if a stripped text-only checkpoint retains `vision_config`
-   * without any `model.visual.*` weights; still fail hard on partial/corrupted vision tensors. */
+   * Stripped text-only checkpoints without any `model.visual.*` tensors already downgraded `want_vision`
+   * before expert RAM budgeting above; partial/corrupted vision towers still fail hard here. */
   if (want_vision) {
-    if (!loader_.find_tensor("model.visual.patch_embed.proj.weight")) {
+    const LoomStatus vst = vision_encoder_.load(loader_, cfg_.vision_cfg);
+    if (vst != LOOM_OK) {
       std::fprintf(stderr,
-                   "[Loom][Qwen4] Checkpoint retains vision_config but omits model.visual.* weights; "
-                   "continuing in text-only mode (set LOOM_QWEN4_VISION=0 to silence)\n");
+                   "[Loom][Qwen4] ERROR: Vision tower load failed (%d) with LOOM_QWEN4_VISION=1 "
+                   "(pass LOOM_QWEN4_VISION=0 / [qwen4] vision = false to start in text-only mode)\n",
+                   static_cast<int>(vst));
       vision_encoder_.reset();
-    } else {
-      const LoomStatus vst = vision_encoder_.load(loader_, cfg_.vision_cfg);
-      if (vst != LOOM_OK) {
-        std::fprintf(stderr,
-                     "[Loom][Qwen4] ERROR: Vision tower load failed (%d) with LOOM_QWEN4_VISION=1 "
-                     "(pass LOOM_QWEN4_VISION=0 / [qwen4] vision = false to start in text-only mode)\n",
-                     static_cast<int>(vst));
-        vision_encoder_.reset();
-        return vst;
-      }
-      std::fprintf(stderr,
-                   "[Loom][Qwen4][Vision] Loaded native %d-layer ViT + 2D RoPE + Merger "
-                   "(+%.2f GiB Host RAM, 0 B permanent VRAM, max_pixels=%d)\n",
-                   cfg_.vision_cfg.depth,
-                   static_cast<double>(vision_encoder_.host_weight_bytes()) / (1024.0 * 1024.0 * 1024.0),
-                   cfg_.vision_cfg.max_pixels);
+      return vst;
     }
+    std::fprintf(stderr,
+                 "[Loom][Qwen4][Vision] Loaded native %d-layer ViT + 2D RoPE + Merger "
+                 "(+%.2f GiB Host RAM, 0 B permanent VRAM, max_pixels=%d)\n",
+                 cfg_.vision_cfg.depth,
+                 static_cast<double>(vision_encoder_.host_weight_bytes()) / (1024.0 * 1024.0 * 1024.0),
+                 cfg_.vision_cfg.max_pixels);
   }
 
   /* Upload global dense tensors (or bind on-demand F_NOCACHE embed_tokens in 16GB/24GB L3-tiered mode). */

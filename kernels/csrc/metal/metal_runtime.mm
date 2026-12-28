@@ -709,12 +709,14 @@ bool MetalRuntime::copy_h2d_staged(MetalStream* s, void* dst, const void* src, s
   }
   if (!s->cmd_buf && async_busy) {
     s->ensure_cmd_buf();
+    if (!s->cmd_buf) return false;
   }
   /* If src is ALSO a registered Metal buffer, blit directly without CPU stall! */
   BufferBinding src_b{};
   if (resolve_ptr(src, src_b)) {
     s->end_compute_encoder();
     id<MTLBlitCommandEncoder> blit = [s->cmd_buf blitCommandEncoder];
+    if (!blit) return false;
     [blit copyFromBuffer:src_b.buffer
             sourceOffset:src_b.offset
                 toBuffer:dst_b.buffer
@@ -739,10 +741,11 @@ bool MetalRuntime::copy_h2d_staged(MetalStream* s, void* dst, const void* src, s
         return true;
       }
       const size_t off = s->stage_off;
-      s->stage_off += al_bytes;
-      std::memcpy(static_cast<uint8_t*>([s->stage_buf contents]) + off, src, bytes);
       s->end_compute_encoder();
       id<MTLBlitCommandEncoder> blit = [s->cmd_buf blitCommandEncoder];
+      if (!blit) return false;
+      std::memcpy(static_cast<uint8_t*>([s->stage_buf contents]) + off, src, bytes);
+      s->stage_off = off + al_bytes;
       [blit copyFromBuffer:s->stage_buf
               sourceOffset:off
                   toBuffer:dst_b.buffer
