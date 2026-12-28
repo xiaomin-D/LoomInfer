@@ -216,6 +216,12 @@ typedef struct LoomExtHy4Ops {
   int32_t (*gemm_fp8_block128_bf16)(void* stream, const void* a_bf16, const void* b_fp8_u8, const void* b_block_scales_bf16, const void* bias_bf16_opt, int32_t m, int32_t n, int32_t k, float alpha, float beta, void* d_bf16, void* dequant_scratch_bf16_opt);
   int32_t (*gemm_fp8_block128_f32out)(void* stream, const void* a_bf16, const void* b_fp8_u8, const void* b_block_scales_bf16, int32_t m, int32_t n, int32_t k, float alpha, float beta, float* d_f32, void* dequant_scratch_bf16_opt);
   int32_t (*dequant_int4_g128_to_bf16)(void* stream, const void* src_i32_packed, const void* group_scales_bf16, int32_t n, int32_t k, void* out_bf16);
+  /* With emulate_w4a8 = true, m <= 8 uses a fixed 256 KiB per-(device, stream)
+   * activation scratch (when align64(2*m*k) + align64(4*m) <= 256 KiB), kept
+   * separate from m > 8 growable scratch so m > 8 calls do not invalidate
+   * captured graphs. Before CUDA Graph capture on `stream`, pre-warm that slot
+   * outside capture with m == 0, emulate_w4a8 = true, and positive n, k
+   * (tensor pointers may be NULL). */
   int32_t (*int4_g128_gemm_bf16)(void* stream, const void* a_bf16, const void* b_i32_packed, const void* b_group_scales_bf16, int32_t m, int32_t n, int32_t k, bool emulate_w4a8, float alpha, float beta, void* d_bf16, void* dequant_scratch_bf16_opt);
   int32_t (*int4_g128_gemm_f32out)(void* stream, const void* a_bf16, const void* b_i32_packed, const void* b_group_scales_bf16, int32_t m, int32_t n, int32_t k, bool emulate_w4a8, float alpha, float beta, float* d_f32, void* dequant_scratch_bf16_opt);
   int32_t (*int4_g128_decode_moe_f64)(void* stream, const LoomInt4DecodeMoeDesc* desc);

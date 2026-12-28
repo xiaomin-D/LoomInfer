@@ -8,10 +8,20 @@
 
 namespace loom {
 
+bool Hy4FlashModel::can_use_int4_layer_w4a8() const {
+  return is_int4_moe_ && cpu_emulate_w4a4_ && hy4_ops_ != nullptr &&
+         cfg_.routed_expert_hidden_size > 0 && cfg_.moe_intermediate_size > 0 &&
+         (cfg_.routed_expert_hidden_size & 127) == 0 && (cfg_.moe_intermediate_size & 127) == 0 &&
+         hy4_ops_->struct_size >= sizeof(LoomExtHy4Ops) &&
+         hy4_ops_->int4_g128_decode_layer_f64 != nullptr &&
+         hy4_ops_->int4_g128_decode_moe_f64 != nullptr &&
+         hy4_ops_->int4_g128_decode_moe_set_f64 != nullptr;
+}
+
 void Hy4FlashModel::reserve_moe_host_scratch() {
   const size_t max_groups = static_cast<size_t>(
       std::max<int32_t>(1, std::max<int32_t>(cfg_.n_routed_experts, cfg_.num_experts_per_tok)));
-  const size_t k_wave = is_int4_moe_ ? kHy4Int4Wave : kHy4DualBusWave;
+  const size_t k_wave = can_use_int4_layer_w4a8() ? kHy4Int4Wave : kHy4DualBusWave;
   const size_t max_la = static_cast<size_t>(
       std::max<uint32_t>(4u, std::max<uint32_t>(lookahead_k_shallow_, lookahead_k_deep_)));
   const size_t decode_rows = static_cast<size_t>(std::max<int32_t>(1, cfg_.num_experts_per_tok)) * 8u;
@@ -874,14 +884,16 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
     moe_cpu_l2_handles_.clear();
     // Path B and older v2 tables retain independent quantization. Only
     // batch waves when the backend also preserves their FP64 boundaries.
-    const bool layer_w4a8 = is_int4_moe_ && cpu_emulate_w4a4_ && T > 0 && T <= 8 &&
-        (L_DIM & 127) == 0 && (I_DIM & 127) == 0 &&
-        hy4_ops_->struct_size >= sizeof(LoomExtHy4Ops) && hy4_ops_->int4_g128_decode_layer_f64 &&
-        hy4_ops_->int4_g128_decode_moe_f64 && hy4_ops_->int4_g128_decode_moe_set_f64;
+    const bool layer_w4a8 = can_use_int4_layer_w4a8() && T > 0 && T <= 8;
     const int32_t layer_tokens = layer_w4a8 ? T : 0;
-    const bool wide_wave = layer_w4a8 && d_l2_dualbus_buf_.bytes >= 2u * kHy4Int4Wave * expert_cache_.slot_bytes();
+    const bool wide_wave =
+        layer_w4a8 && expert_cache_.slot_bytes() > 0 &&
+        d_l2_dualbus_buf_.bytes >= 2u * static_cast<size_t>(kHy4Int4Wave) * expert_cache_.slot_bytes();
     const size_t k_wave = wide_wave ? kHy4Int4Wave : kHy4DualBusWave;
-    const bool allow_dualbus = has_l2_hits && moe_l2_hit_idxs_.size() >= 2u && d_l2_dualbus_buf_.ptr;
+    const bool allow_dualbus =
+        has_l2_hits && moe_l2_hit_idxs_.size() >= 2u && dualbus_pct_ > 0 &&
+        d_l2_dualbus_buf_.ptr != nullptr && expert_cache_.slot_bytes() > 0 &&
+        d_l2_dualbus_buf_.bytes >= 2u * static_cast<size_t>(kHy4DualBusWave) * expert_cache_.slot_bytes();
     if (allow_dualbus) {
       const size_t n_l2 = moe_l2_hit_idxs_.size();
       auto& order = moe_dualbus_order_;

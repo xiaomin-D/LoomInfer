@@ -25,7 +25,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -215,25 +214,7 @@ struct Hy4Config {
   std::vector<bool> is_swa_layer;
   std::vector<bool> is_dense_mlp_layer;
 
-  LoomStatus validate_routed_experts(const blocks::SafetensorsLoader& loader) const {
-    const auto format = loader.stats().expert_quant_format;
-    if (format != blocks::ExpertQuantFormat::kNvfp4 && format != blocks::ExpertQuantFormat::kInt4G128) {
-      std::fprintf(stderr, "[Loom][Hy4Flash] Routed experts require NVFP4 or INT4-g128 (got format %u)\n",
-                   static_cast<unsigned>(format));
-      return LOOM_ERR_UNSUPPORTED_MODEL;
-    }
-    // Both tiers retain these descriptors. The loader already checked gate/up/down consistency.
-    for (const auto& ex : loader.expert_l3_sources()) {
-      if (ex.gate_proj.in_features != routed_expert_hidden_size || ex.gate_proj.out_features != moe_intermediate_size) {
-        std::fprintf(stderr,
-                     "[Loom][Hy4Flash] Routed expert L%u E%u shape mismatch: got [%d, %d], expected [%d, %d]\n",
-                     ex.layer_id, ex.expert_id, ex.gate_proj.out_features, ex.gate_proj.in_features,
-                     moe_intermediate_size, routed_expert_hidden_size);
-        return LOOM_ERR_IO;
-      }
-    }
-    return LOOM_OK;
-  }
+  LoomStatus validate_routed_experts(const blocks::SafetensorsLoader& loader) const;
 };
 
 struct LayerGraphEntry {
@@ -903,6 +884,7 @@ class Hy4FlashModel final : public ILoomModel {
                                       int32_t T_total);
 
   /* hy4_moe.cpp */
+  bool can_use_int4_layer_w4a8() const;
   void reserve_moe_host_scratch();
   LoomStatus stream_path_b_misses(uint32_t layer_idx,
                                   const void* d_xlat_ptr,
