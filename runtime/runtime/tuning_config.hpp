@@ -171,6 +171,7 @@ struct TuningConfig {
   bool qwen4_dflash2_bf16_lmhead = false;
   bool qwen4_dflash2_nvfp4_lmhead = false;
   bool qwen4_kv_fp8 = true;
+  bool qwen4_vision = true;
   bool qwen4_profile = false;
   std::optional<bool> qwen4_cuda_graph;
   bool qwen4_sm120_mxfp8 = true;

@@ -1534,6 +1534,55 @@ impl Tokenizer {
             .collect()
     }
 
+    /// Encode text like `encode_i32`, except any added-token match equal to
+    /// `excluded_special_id` (e.g. a model's image placeholder token ID) is NOT
+    /// emitted as a special control ID and instead falls through to ordinary BPE
+    /// tokenization. Chat template delimiters remain recognized as special tokens.
+    pub fn encode_i32_excluding_special(
+        &self,
+        text: &str,
+        add_bos: bool,
+        excluded_special_id: i32,
+    ) -> Vec<i32> {
+        if excluded_special_id < 0 {
+            return self.encode_i32(text, add_bos);
+        }
+        let excluded = excluded_special_id as u32;
+        let mut out = Vec::with_capacity(text.len() / 3 + 2);
+        if add_bos {
+            if let Some(bos) = self.bos_token_id {
+                out.push(bos);
+            }
+        }
+        if !text.is_empty() {
+            let bytes = text.as_bytes();
+            let mut pos = 0usize;
+            let mut seg_start = 0usize;
+            while pos < bytes.len() {
+                if let Some((mlen, tid)) = self.added_matcher.longest_match(bytes, pos) {
+                    if tid != excluded {
+                        if seg_start < pos {
+                            self.encode_regular_segment(&text[seg_start..pos], &mut out);
+                        }
+                        out.push(tid);
+                        pos += mlen;
+                        seg_start = pos;
+                        continue;
+                    }
+                }
+                if let Some(ch) = text[pos..].chars().next() {
+                    pos += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if seg_start < bytes.len() {
+                self.encode_regular_segment(&text[seg_start..], &mut out);
+            }
+        }
+        out.into_iter().map(|id| id as i32).collect()
+    }
+
     fn encode_regular_segment(&self, segment: &str, out: &mut Vec<u32>) {
         match self.pre_tokenizer_kind {
             PreTokenizerKind::ByteLevelOnly => {
@@ -2055,5 +2104,42 @@ mod tests {
         let mut small_ids = ids.clone();
         tok.merge_bpe_small(&mut small_ids);
         assert_eq!(heap_out, small_ids);
+    }
+
+    #[test]
+    fn encode_excluding_special_preserves_scaffolding_and_neutralizes_literal_image_pad() {
+        let b2u = bytes_to_unicode();
+        let mut vocab = HashMap::new();
+        for (b, &ch) in b2u.iter().enumerate() {
+            vocab.insert(ch.to_string(), b as u32);
+        }
+        let added = vec![
+            AddedToken {
+                id: 1000,
+                content: "<|im_start|>".to_string(),
+                special: true,
+            },
+            AddedToken {
+                id: 1001,
+                content: "<|im_end|>".to_string(),
+                special: true,
+            },
+            AddedToken {
+                id: 1002,
+                content: "<|image_pad|>".to_string(),
+                special: true,
+            },
+        ];
+        let tok = Tokenizer::from_parts(vocab, Vec::new(), added).unwrap();
+        let text = "<|im_start|>Explain <|image_pad|><|im_end|>";
+        let raw = tok.encode_i32(text, false);
+        assert!(raw.contains(&1002));
+        let safe = tok.encode_i32_excluding_special(text, false, 1002);
+        assert_eq!(safe.first().copied(), Some(1000));
+        assert_eq!(safe.last().copied(), Some(1001));
+        assert!(!safe.contains(&1002));
+        // Decoded plain text between delimiters still reconstructs `<|image_pad|>`.
+        let middle: Vec<u32> = safe[1..safe.len() - 1].iter().map(|&id| id as u32).collect();
+        assert_eq!(tok.decode(&middle, false), "Explain <|image_pad|>");
     }
 }

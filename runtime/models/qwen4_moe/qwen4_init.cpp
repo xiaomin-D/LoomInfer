@@ -8,7 +8,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <thread>
 #include <unordered_map>
@@ -512,6 +514,7 @@ Qwen4FlashModel::~Qwen4FlashModel() {
   }
   seqs_.clear();
   recycled_seqs_.clear();
+  vision_encoder_.reset();
   stop_async_host_reaper();
   kv_pool_.reset();
   rpool_.reset();
@@ -573,11 +576,52 @@ LoomStatus Qwen4FlashModel::parse_config(const std::string& model_dir) {
   cfg_.head_dim = json_u32(tc, "head_dim", 256);
   cfg_.partial_rotary_factor = json_f32(tc, "partial_rotary_factor", 0.25f);
   cfg_.rope_theta = json_f32(tc, "rope_theta", 10000000.0f);
+  bool mrope_supported = true;
+  std::string mrope_err;
   if (const auto* rp = tc->get("rope_parameters"); rp && rp->is_obj()) {
     cfg_.partial_rotary_factor = json_f32(rp, "partial_rotary_factor", cfg_.partial_rotary_factor);
     cfg_.rope_theta = json_f32(rp, "rope_theta", cfg_.rope_theta);
+    if (const auto* ms = rp->get("mrope_section")) {
+      if (!ms->is_arr() || ms->arr().size() != 3) {
+        mrope_supported = false;
+        mrope_err = "mrope_section must be a 3-element integer array";
+      } else {
+        for (size_t i = 0; i < 3; ++i) {
+          const auto& v = ms->arr()[i];
+          const double d = v.is_num() ? v.num() : -1.0;
+          if (!v.is_num() || !std::isfinite(d) || std::floor(d) != d || d < 0.0 ||
+              d > static_cast<double>(std::numeric_limits<int32_t>::max())) {
+            mrope_supported = false;
+            mrope_err = "mrope_section contains non-integral or out-of-range element";
+            break;
+          }
+          cfg_.mrope_section[i] = static_cast<int32_t>(d);
+        }
+      }
+    }
+    if (const auto* mi = rp->get("mrope_interleaved")) {
+      if (!mi->is_bool()) {
+        mrope_supported = false;
+        mrope_err = "mrope_interleaved must be boolean";
+      } else {
+        cfg_.mrope_interleaved = mi->boolean();
+        if (!cfg_.mrope_interleaved) {
+          mrope_supported = false;
+          mrope_err = "non-interleaved MRoPE (mrope_interleaved=false) is not supported";
+        }
+      }
+    }
   }
   cfg_.rotary_dim = static_cast<uint32_t>(std::lround(static_cast<double>(cfg_.head_dim) * cfg_.partial_rotary_factor));
+  {
+    const int64_t mrope_sum = static_cast<int64_t>(cfg_.mrope_section[0]) +
+                              static_cast<int64_t>(cfg_.mrope_section[1]) +
+                              static_cast<int64_t>(cfg_.mrope_section[2]);
+    if (mrope_sum != static_cast<int64_t>(cfg_.rotary_dim / 2u)) {
+      mrope_supported = false;
+      mrope_err = "sum(mrope_section) does not match rotary_dim / 2";
+    }
+  }
 
   cfg_.indexer_n_heads = json_u32(tc, "indexer_n_heads", 4);
   cfg_.indexer_kv_heads = json_u32(tc, "indexer_kv_heads", 1);
@@ -641,6 +685,115 @@ LoomStatus Qwen4FlashModel::parse_config(const std::string& model_dir) {
   } else {
     for (uint32_t i = 0; i < cfg_.num_hidden_layers; ++i) {
       cfg_.layer_is_full_attn[i] = (((i + 1u) % full_interval) == 0u);
+    }
+  }
+
+  /* Parse native multimodal vision_config + special vision token IDs + preprocessor_config.json. */
+  cfg_.has_vision = false;
+  cfg_.vision_cfg = vision::Qwen4VisionConfig{};
+  if (const auto* vc = root.get("vision_config"); vc && vc->is_obj()) {
+    cfg_.has_vision = true;
+    auto& vcfg = cfg_.vision_cfg;
+    auto read_i32_opt = [](const runtime::JsonVal& obj, const char* k, int32_t& dst) -> bool {
+      if (const auto* v = obj.get(k); v && v->is_num()) {
+        obj.read_i32(k, dst);
+        return true;
+      }
+      return false;
+    };
+    vc->read_i32("hidden_size", vcfg.hidden_size);
+    vc->read_i32("intermediate_size", vcfg.intermediate_size);
+    if (!read_i32_opt(*vc, "depth", vcfg.depth)) {
+      vc->read_i32("num_hidden_layers", vcfg.depth);
+    }
+    if (!read_i32_opt(*vc, "num_heads", vcfg.num_heads)) {
+      vc->read_i32("num_attention_heads", vcfg.num_heads);
+    }
+    if (!read_i32_opt(*vc, "in_channels", vcfg.in_channels)) {
+      vc->read_i32("num_channels", vcfg.in_channels);
+    }
+    vc->read_i32("patch_size", vcfg.patch_size);
+    vc->read_i32("temporal_patch_size", vcfg.temporal_patch_size);
+    vc->read_i32("spatial_merge_size", vcfg.spatial_merge_size);
+    vc->read_i32("num_position_embeddings", vcfg.num_position_embeddings);
+    vc->read_i32("out_hidden_size", vcfg.out_hidden_size);
+    vc->read_f32("layer_norm_eps", vcfg.layer_norm_eps);
+    if (const auto* ha = vc->get("hidden_act"); ha && ha->is_str()) {
+      vcfg.hidden_act = ha->str();
+    }
+    if (const auto* ds = vc->get("deepstack_visual_indexes"); ds && ds->is_arr() && !ds->arr().empty()) {
+      vcfg.has_deepstack = true;
+    }
+    if (vcfg.out_hidden_size <= 0) vcfg.out_hidden_size = static_cast<int32_t>(cfg_.hidden_size);
+
+    auto read_tok_id = [&](const char* k1, const char* k2, int32_t& dst) {
+      if (read_i32_opt(root, k1, dst)) return;
+      if (k2 && read_i32_opt(root, k2, dst)) return;
+      if (tc && tc != &root) {
+        if (read_i32_opt(*tc, k1, dst)) return;
+        if (k2) read_i32_opt(*tc, k2, dst);
+      }
+    };
+    read_tok_id("vision_start_token_id", "image_start_token_id", vcfg.vision_start_token_id);
+    read_tok_id("vision_end_token_id", "image_end_token_id", vcfg.vision_end_token_id);
+    read_tok_id("image_token_id", nullptr, vcfg.image_token_id);
+    read_tok_id("video_token_id", nullptr, vcfg.video_token_id);
+
+    for (const char* proc_fn : {"preprocessor_config.json", "processor_config.json"}) {
+      const std::filesystem::path pp = std::filesystem::path(model_dir) / proc_fn;
+      std::string pstr;
+      if (!read_file_to_string(pp.string(), pstr)) continue;
+      runtime::JsonVal proot;
+      runtime::MiniJsonParser pparser(pstr);
+      if (!pparser.parse(proot) || !proot.is_obj()) continue;
+      const runtime::JsonVal* ip = proot.get("image_processor");
+      const runtime::JsonVal& pj = (ip && ip->is_obj()) ? *ip : proot;
+      if (const auto* sz = pj.get("size"); sz && sz->is_obj()) {
+        sz->read_i32("shortest_edge", vcfg.min_pixels);
+        sz->read_i32("longest_edge", vcfg.max_pixels);
+      }
+      pj.read_i32("min_pixels", vcfg.min_pixels);
+      pj.read_i32("max_pixels", vcfg.max_pixels);
+      if (const auto* arr = pj.get("image_mean"); arr && arr->is_arr() && arr->arr().size() == 3) {
+        if (arr->arr()[0].is_num() && arr->arr()[1].is_num() && arr->arr()[2].is_num()) {
+          for (size_t i = 0; i < 3; ++i) vcfg.image_mean[i] = static_cast<float>(arr->arr()[i].num());
+        }
+      }
+      if (const auto* arr = pj.get("image_std"); arr && arr->is_arr() && arr->arr().size() == 3) {
+        if (arr->arr()[0].is_num() && arr->arr()[1].is_num() && arr->arr()[2].is_num()) {
+          for (size_t i = 0; i < 3; ++i) vcfg.image_std[i] = static_cast<float>(arr->arr()[i].num());
+        }
+      }
+    }
+
+    /* Cap effective max_pixels to 4,194,304 (2048x2048 -> <=16,384 patches, <=4,096 visual tokens)
+     * so high-res 4K/12MP inputs smoothly smart_resize inside the ViT work budget instead of 400-rejecting! */
+    constexpr int32_t kSafeMaxPixels = 4194304;
+    if (vcfg.max_pixels > kSafeMaxPixels) {
+      std::fprintf(stderr,
+                   "[Loom][Qwen4] Clamping vision max_pixels %d -> %d (<=2048x2048) to fit ViT work budget\n",
+                   vcfg.max_pixels, kSafeMaxPixels);
+      vcfg.max_pixels = kSafeMaxPixels;
+    }
+
+    std::string verr;
+    const int32_t vocab_i32 = static_cast<int32_t>(cfg_.vocab_size);
+    if (!mrope_supported) {
+      std::fprintf(stderr, "[Loom][Qwen4] Disabling vision: unsupported MRoPE config (%s)\n", mrope_err.c_str());
+      cfg_.has_vision = false;
+    } else if (!vision::Qwen4VisionEncoder::validate_config(vcfg, &verr)) {
+      std::fprintf(stderr, "[Loom][Qwen4] Disabling vision: invalid vision_config (%s)\n", verr.c_str());
+      cfg_.has_vision = false;
+    } else if (vcfg.out_hidden_size != static_cast<int32_t>(cfg_.hidden_size)) {
+      std::fprintf(stderr,
+                   "[Loom][Qwen4] Disabling vision: vision out_hidden_size (%d) != text hidden_size (%u)\n",
+                   vcfg.out_hidden_size, cfg_.hidden_size);
+      cfg_.has_vision = false;
+    } else if (vcfg.vision_start_token_id < 0 || vcfg.vision_start_token_id >= vocab_i32 ||
+               vcfg.vision_end_token_id < 0 || vcfg.vision_end_token_id >= vocab_i32 ||
+               vcfg.image_token_id < 0 || vcfg.image_token_id >= vocab_i32) {
+      std::fprintf(stderr, "[Loom][Qwen4] Disabling vision: special image token IDs out of vocab range\n");
+      cfg_.has_vision = false;
     }
   }
 
@@ -1553,6 +1706,7 @@ LoomStatus Qwen4FlashModel::ensure_scratch(int32_t T) {
       !ok(scratch_.v2_slot_mapping, c * sizeof(int32_t)) ||
       !ok(scratch_.v2_tok_to_seq, c * sizeof(int32_t)) ||
       !ok(scratch_.v2_req_slots, sizeof(int32_t)) ||
+      !ok(scratch_.mtp_rope_pos, c * sizeof(int32_t)) ||
       !ok(scratch_.spec_pipe_state, sizeof(LoomSpecPipeState)) ||
       loom_cuda_memset(stream_, scratch_.v2_tok_to_seq.ptr, 0, c * sizeof(int32_t)) != 0) {
     return LOOM_ERR_OOM_VRAM;
@@ -1566,7 +1720,6 @@ LoomStatus Qwen4FlashModel::ensure_scratch(int32_t T) {
         !ok(scratch_.mtp_h_in, c * HCD * 2) ||
         !ok(scratch_.mtp_zero_inj, z_bytes) ||
         !ok(scratch_.mtp_step_h, HCD * 2) ||
-        !ok(scratch_.mtp_rope_pos, c * sizeof(int32_t)) ||
         !h_mtp_draft_pin_.ensure(64) ||
         loom_cuda_memset(stream_, scratch_.mtp_zero_inj.ptr, 0, z_bytes) != 0 ||
         loom_cuda_stream_sync(stream_) != 0) {
@@ -1669,6 +1822,30 @@ LoomStatus Qwen4FlashModel::ensure_scratch(int32_t T) {
   }
 
   scratch_.max_tokens = cap;
+  return LOOM_OK;
+}
+
+LoomStatus Qwen4FlashModel::ensure_vision_mrope_scratch(int32_t num_tokens, int32_t num_groups) {
+  if (num_tokens > scratch_.mrope_pos_cap || !scratch_.mrope_positions.ptr) {
+    const int32_t ncap = std::max<int32_t>({512, num_tokens, scratch_.max_tokens});
+    if (scratch_.mrope_positions.ptr && stream_) {
+      if (loom_cuda_stream_sync(stream_) != 0) return LOOM_ERR_CUDA;
+    }
+    if (!scratch_.mrope_positions.alloc(static_cast<size_t>(ncap) * 3ULL * sizeof(int32_t), &vram_used_bytes_)) {
+      return LOOM_ERR_OOM_VRAM;
+    }
+    scratch_.mrope_pos_cap = ncap;
+  }
+  if (num_groups > scratch_.idx_grp_mrope_cap || !scratch_.idx_grp_mrope_pos.ptr) {
+    const int32_t gcap = std::max<int32_t>(256, num_groups);
+    if (scratch_.idx_grp_mrope_pos.ptr && stream_) {
+      if (loom_cuda_stream_sync(stream_) != 0) return LOOM_ERR_CUDA;
+    }
+    if (!scratch_.idx_grp_mrope_pos.alloc(static_cast<size_t>(gcap) * 3ULL * sizeof(int32_t), &vram_used_bytes_)) {
+      return LOOM_ERR_OOM_VRAM;
+    }
+    scratch_.idx_grp_mrope_cap = gcap;
+  }
   return LOOM_OK;
 }
 
@@ -2289,7 +2466,7 @@ LoomStatus Qwen4FlashModel::load(const LoomEngineConfig& cfg) {
   }
   qwen4_ops_ = loom_dev_get_ext_qwen4();
   if (!qwen4_ops_ || qwen4_ops_->abi_version != LOOM_KERNEL_ABI_VERSION ||
-      qwen4_ops_->struct_size < sizeof(LoomExtQwen4Ops)) {
+      qwen4_ops_->struct_size < LOOM_EXT_QWEN4_V1_BASE_SIZE) {
     std::fprintf(stderr,
                  "[Loom][Qwen4] Model requires compatible GPU kernel extension ABI v%u (unavailable on active backend)\n",
                  LOOM_KERNEL_ABI_VERSION);
@@ -2446,10 +2623,31 @@ LoomStatus Qwen4FlashModel::load(const LoomEngineConfig& cfg) {
       cfg_.checkpoint_is_fp8
           ? (3ULL * cfg_.hidden_size * cfg_.moe_intermediate_size + 4096ULL)
           : ((3ULL * cfg_.hidden_size * cfg_.moe_intermediate_size * 9ULL) / 16ULL + 2048ULL);
+  const bool qwen4_vision_ops_ready =
+      (qwen4_ops_->struct_size >= LOOM_EXT_QWEN4_V2_VISION_SIZE) &&
+      (qwen4_ops_->vit_add_pos_embed_qwen4_bf16 != nullptr) &&
+      (qwen4_ops_->vit_layernorm_bf16 != nullptr) &&
+      (qwen4_ops_->vit_gelu_bf16 != nullptr) &&
+      (qwen4_ops_->vit_qkv_split_rope2d_bf16 != nullptr) &&
+      (qwen4_ops_->vit_bidirectional_attn_bf16 != nullptr) &&
+      (qwen4_ops_->rope_neox_partial_mrope_bf16 != nullptr) &&
+      (qwen4_ops_->qsa_qkv_prep_mrope_bf16 != nullptr) &&
+      (qwen4_ops_->qsa_compress_groups_mrope_bf16 != nullptr) &&
+      (qwen4_ops_->qsa_compress_groups_paged_mrope_bf16 != nullptr);
+  const bool want_vision = tc.qwen4_vision && cfg_.has_vision && qwen4_vision_ops_ready;
+  if (tc.qwen4_vision && cfg_.has_vision && !qwen4_vision_ops_ready) {
+    std::fprintf(stderr,
+                 "[Loom][Qwen4] Native vision requested (LOOM_QWEN4_VISION=1) but active device backend "
+                 "does not provide Qwen4 vision callbacks; continuing in text-only mode "
+                 "(set LOOM_QWEN4_VISION=0 to silence)\n");
+  }
+  const uint64_t est_vision_host_bytes = want_vision ? (900ULL * 1024 * 1024) : 0ULL;
+
   const uint64_t est_expert_bytes =
       static_cast<uint64_t>(active_num_layers_) * static_cast<uint64_t>(cfg_.num_experts) * per_expert_bytes_est;
   est_expert_bytes_ = est_expert_bytes;
-  shuttle_expert_budget_bytes_ = shuttle_.recommended_loader_expert_ram_budget(est_backbone_bytes, est_expert_bytes);
+  shuttle_expert_budget_bytes_ = shuttle_.recommended_loader_expert_ram_budget(
+      est_backbone_bytes, est_expert_bytes, est_vision_host_bytes);
 
   /* In memory-constrained L3-tiered mode (16GB/24GB Mac) OR small discrete GPUs (<=12 GiB VRAM),
    * stream embed_tokens (~970 MiB) on-demand via F_NOCACHE/O_DIRECT + 8 MiB host cache, reclaiming
@@ -2461,7 +2659,8 @@ LoomStatus Qwen4FlashModel::load(const LoomEngineConfig& cfg) {
     if (shuttle_expert_budget_bytes_ > 0) {
       const uint64_t reclaimed_backbone =
           (est_backbone_bytes > embed_bytes_est) ? (est_backbone_bytes - embed_bytes_est + 8ULL * 1024 * 1024) : est_backbone_bytes;
-      shuttle_expert_budget_bytes_ = shuttle_.recommended_loader_expert_ram_budget(reclaimed_backbone, est_expert_bytes);
+      shuttle_expert_budget_bytes_ = shuttle_.recommended_loader_expert_ram_budget(
+          reclaimed_backbone, est_expert_bytes, est_vision_host_bytes);
     }
   }
 
@@ -2480,7 +2679,7 @@ LoomStatus Qwen4FlashModel::load(const LoomEngineConfig& cfg) {
                    : (std::to_string(static_cast<int>(shuttle_expert_budget_bytes_ / (1024ULL * 1024))) + " MiB (L3-Tiered)").c_str());
 
   blocks::LoaderOptions lopts{};
-  lopts.skip_vision = true;
+  lopts.skip_vision = !want_vision;
   lopts.pack_nvfp4_experts = true;
   lopts.pin_for_cuda = true;
   lopts.allow_partial_pinning = false;
@@ -2493,6 +2692,25 @@ LoomStatus Qwen4FlashModel::load(const LoomEngineConfig& cfg) {
   if (st != LOOM_OK) {
     std::fprintf(stderr, "[Loom][Qwen4] SafetensorsLoader failed: %s\n", loader_.last_error().c_str());
     return st;
+  }
+
+  /* Load native ViT weights into Host RAM BEFORE release_all_mmaps_keep_fds() (0 B permanent VRAM!). */
+  if (want_vision) {
+    const LoomStatus vst = vision_encoder_.load(loader_, cfg_.vision_cfg);
+    if (vst != LOOM_OK) {
+      std::fprintf(stderr,
+                   "[Loom][Qwen4] ERROR: Vision tower load failed (%d) with LOOM_QWEN4_VISION=1 "
+                   "(pass LOOM_QWEN4_VISION=0 / [qwen4] vision = false to start in text-only mode)\n",
+                   static_cast<int>(vst));
+      vision_encoder_.reset();
+      return vst;
+    }
+    std::fprintf(stderr,
+                 "[Loom][Qwen4][Vision] Loaded native %d-layer ViT + 2D RoPE + Merger "
+                 "(+%.2f GiB Host RAM, 0 B permanent VRAM, max_pixels=%d)\n",
+                 cfg_.vision_cfg.depth,
+                 static_cast<double>(vision_encoder_.host_weight_bytes()) / (1024.0 * 1024.0 * 1024.0),
+                 cfg_.vision_cfg.max_pixels);
   }
 
   /* Upload global dense tensors (or bind on-demand F_NOCACHE embed_tokens in 16GB/24GB L3-tiered mode). */
@@ -2640,6 +2858,179 @@ LoomStatus Qwen4FlashModel::load(const LoomEngineConfig& cfg) {
                static_cast<double>(host_pinned_bytes_) / (1024.0 * 1024.0 * 1024.0),
                static_cast<unsigned long long>(prefix_cache_budget_bytes_ / (1024ULL * 1024ULL)),
                std::min<uint32_t>(cfg_.max_position_embeddings, 1048576u));
+  return LOOM_OK;
+}
+
+LoomVisionConfig Qwen4FlashModel::vision_config() const {
+  LoomVisionConfig out{};
+  out.struct_size = LOOM_VISION_CONFIG_V1_SIZE;
+  out.image_start_token_id = -1;
+  out.image_end_token_id = -1;
+  out.image_token_id = -1;
+  if (!vision_encoder_.loaded()) {
+    out.enabled = 0u;
+    return out;
+  }
+  const auto& vc = vision_encoder_.config();
+  out.enabled = 1u;
+  out.patch_size = static_cast<uint32_t>(vc.patch_size);
+  out.merge_size = static_cast<uint32_t>(vc.spatial_merge_size);
+  out.min_pixels = static_cast<uint32_t>(vc.min_pixels);
+  out.max_pixels = static_cast<uint32_t>(vc.max_pixels);
+  out.use_image_newline = 0u;
+  out.image_start_token_id = vc.vision_start_token_id;
+  out.image_end_token_id = vc.vision_end_token_id;
+  out.image_token_id = vc.image_token_id;
+  return out;
+}
+
+LoomStatus Qwen4FlashModel::set_sequence_images(uint64_t seq_id,
+                                                const LoomImageInput* images,
+                                                uint32_t num_images) {
+  auto it = seqs_.find(seq_id);
+  if (it == seqs_.end() || !it->second) return LOOM_ERR_NOT_FOUND;
+  Qwen4SeqState& seq = *it->second;
+  if (seq.corrupt) return LOOM_ERR_SEQ_CORRUPT;
+  if (!sequence_is_at_start(seq_id)) return LOOM_ERR_INVALID_ARG;
+
+  if (num_images == 0u) {
+    seq.vision_spans.clear();
+    seq.mrope_position_delta = 0;
+    return LOOM_OK;
+  }
+  if (!images) return LOOM_ERR_INVALID_ARG;
+  if (!vision_encoder_.loaded()) return LOOM_ERR_UNSUPPORTED_MODEL;
+
+  const uint32_t max_ctx = capabilities().max_context_len;
+  const auto& vcfg = vision_encoder_.config();
+  uint64_t prev_end = 0;
+  uint64_t max_vit_vram = 0;
+  std::vector<vision::Qwen4VisionImageGeometry> geoms(num_images);
+  for (uint32_t i = 0; i < num_images; ++i) {
+    const auto& img = images[i];
+    if (!img.rgb_bytes || img.width == 0u || img.height == 0u || img.num_tokens == 0u) {
+      return LOOM_ERR_INVALID_ARG;
+    }
+    const uint64_t span_begin = img.token_offset;
+    const uint64_t span_end = span_begin + static_cast<uint64_t>(img.num_tokens);
+    if (i > 0u && span_begin < prev_end) {
+      return LOOM_ERR_INVALID_ARG;
+    }
+    if (span_end > static_cast<uint64_t>(max_ctx) || span_end > static_cast<uint64_t>(INT32_MAX)) {
+      return LOOM_ERR_INVALID_ARG;
+    }
+    if (!vision::Qwen4VisionEncoder::compute_image_geometry(img.width, img.height, vcfg, geoms[i]) ||
+        geoms[i].num_tokens != static_cast<int32_t>(img.num_tokens)) {
+      return LOOM_ERR_INVALID_ARG;
+    }
+    max_vit_vram = std::max(max_vit_vram, vision_encoder_.estimate_transient_vram_bytes(geoms[i]));
+    prev_end = span_end;
+  }
+
+  if (LoomStatus wst = wait_async_backbone_barriers(); wst != LOOM_OK) {
+    return wst;
+  }
+  if (!unified_memory_ && max_vit_vram > 0u) {
+    uint64_t free_vram = 0, total_vram = 0;
+    if (loom_cuda_mem_get_info(&free_vram, &total_vram) == 0 && total_vram > 0u && free_vram < max_vit_vram) {
+      set_last_error_detail("insufficient free GPU VRAM for transient Qwen4 vision encoder workspace");
+      return LOOM_ERR_OOM_VRAM;
+    }
+  }
+  if (LoomStatus mst = ensure_vision_mrope_scratch(std::max<int32_t>(512, scratch_.max_tokens), 256); mst != LOOM_OK) {
+    return mst;
+  }
+
+  std::vector<Qwen4SeqState::VisionSpan> new_spans;
+  new_spans.reserve(num_images);
+  int32_t delta = 0;
+  for (uint32_t i = 0; i < num_images; ++i) {
+    const auto& img = images[i];
+    Qwen4SeqState::VisionSpan sp{};
+    sp.token_offset = static_cast<int32_t>(img.token_offset);
+    sp.num_tokens = static_cast<int32_t>(img.num_tokens);
+    vision::Qwen4VisionImageGeometry geom{};
+    const LoomStatus est = vision_encoder_.encode_image(
+        stream_, img.rgb_bytes, img.width, img.height, qwen4_ops_, sp.embeddings_bf16, geom);
+    if (est != LOOM_OK) return est;
+    if (geom.num_tokens != sp.num_tokens ||
+        sp.embeddings_bf16.size() != static_cast<size_t>(sp.num_tokens) * static_cast<size_t>(cfg_.hidden_size)) {
+      return LOOM_ERR_INTERNAL;
+    }
+    sp.grid_rows = geom.merged_h;
+    sp.grid_cols = geom.merged_w;
+    delta += std::max(sp.grid_rows, sp.grid_cols) - sp.num_tokens;
+    new_spans.push_back(std::move(sp));
+  }
+
+  seq.vision_spans = std::move(new_spans);
+  seq.mrope_position_delta = delta;
+  return LOOM_OK;
+}
+
+LoomStatus Qwen4FlashModel::validate_vision_chunk(const Qwen4SeqState& seq,
+                                                  const int32_t* toks,
+                                                  int32_t pos0,
+                                                  int32_t T,
+                                                  bool is_prefill,
+                                                  bool emit_next) const {
+  if (!seq.has_vision()) return LOOM_OK;
+  const int32_t img_tok = cfg_.vision_cfg.image_token_id;
+  const int32_t chunk_end = pos0 + T;
+  if (!is_prefill) {
+    for (const auto& sp : seq.vision_spans) {
+      if (sp.token_offset + sp.num_tokens > pos0) return LOOM_ERR_INVALID_ARG;
+    }
+    return LOOM_OK;
+  }
+  if (T > 0 && !toks) return LOOM_ERR_INVALID_ARG;
+  for (const auto& sp : seq.vision_spans) {
+    if (emit_next && sp.token_offset + sp.num_tokens > chunk_end) return LOOM_ERR_INVALID_ARG;
+  }
+  /* Enforce exact 1-to-1 coverage: tokens inside declared vision spans MUST equal image_token_id,
+   * and tokens outside declared spans MUST NOT equal image_token_id (spans are sorted & disjoint). */
+  size_t si = 0;
+  while (si < seq.vision_spans.size() &&
+         seq.vision_spans[si].token_offset + seq.vision_spans[si].num_tokens <= pos0) {
+    ++si;
+  }
+  for (int32_t i = 0; i < T; ++i) {
+    const int32_t p = pos0 + i;
+    while (si < seq.vision_spans.size() &&
+           seq.vision_spans[si].token_offset + seq.vision_spans[si].num_tokens <= p) {
+      ++si;
+    }
+    const bool in_span = (si < seq.vision_spans.size() && p >= seq.vision_spans[si].token_offset &&
+                          p < seq.vision_spans[si].token_offset + seq.vision_spans[si].num_tokens);
+    const bool is_img_tok = (toks[i] == img_tok);
+    if (in_span != is_img_tok) return LOOM_ERR_INVALID_ARG;
+  }
+  return LOOM_OK;
+}
+
+LoomStatus Qwen4FlashModel::inject_vision_embeddings(const Qwen4SeqState& seq, int32_t pos0, int32_t T) {
+  if (!seq.has_vision() || T <= 0) return LOOM_OK;
+  const int32_t D = static_cast<int32_t>(cfg_.hidden_size);
+  const int32_t HC = static_cast<int32_t>(cfg_.hc_count);
+  const int32_t chunk_end = pos0 + T;
+  for (const auto& sp : seq.vision_spans) {
+    if (sp.embeddings_bf16.empty()) continue;
+    const int32_t sp_end = sp.token_offset + sp.num_tokens;
+    const int32_t ov_beg = std::max(pos0, sp.token_offset);
+    const int32_t ov_end = std::min(chunk_end, sp_end);
+    if (ov_beg >= ov_end) continue;
+    const int32_t ov_n = ov_end - ov_beg;
+    const int32_t src_row = ov_beg - sp.token_offset;
+    const int32_t dst_row = ov_beg - pos0;
+    const size_t copy_bytes = static_cast<size_t>(ov_n) * static_cast<size_t>(D) * sizeof(uint16_t);
+    const uint16_t* src_ptr = sp.embeddings_bf16.data() + static_cast<size_t>(src_row) * static_cast<size_t>(D);
+    uint8_t* dst_h = static_cast<uint8_t*>(scratch_.h.ptr) +
+                     static_cast<size_t>(dst_row) * static_cast<size_t>(HC) * static_cast<size_t>(D) * sizeof(uint16_t);
+    if (loom_cuda_memcpy_h2d(stream_, scratch_.embed_tmp.ptr, src_ptr, copy_bytes) != 0 ||
+        loom_cuda_broadcast_rows_ihc(stream_, scratch_.embed_tmp.ptr, ov_n, D, HC, dst_h) != 0) {
+      return LOOM_ERR_CUDA;
+    }
+  }
   return LOOM_OK;
 }
 

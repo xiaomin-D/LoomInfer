@@ -999,7 +999,7 @@ LoomStatus Qwen4FlashModel::decode_verify_dflash2(Qwen4SeqState& seq,
   const bool fused_verify_lm =
       (can_fuse_lm && !prof && !defer_ple_to_l1 && cuda_graph_enabled_ && !unified_memory_ &&
        (!experts_l1_cached_ || experts_l1_indirect_) && !experts_l3_tiered_ && !embed_l3_ondemand_ &&
-       actual_T >= 1 && actual_T <= 8);
+       !seq.has_vision() && actual_T >= 1 && actual_T <= 8);
   const int32_t fused_lm_mode = fused_verify_lm ? (greedy ? -1 : sample_k) : 0;
 
   if (!fused_verify_lm) {

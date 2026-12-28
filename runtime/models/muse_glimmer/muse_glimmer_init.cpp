@@ -404,7 +404,7 @@ LoomStatus MuseGlimmerModel::load(const LoomEngineConfig& cfg) {
   }
   muse_ops_ = loom_dev_get_ext_muse();
   if (!qwen4_ops_ || qwen4_ops_->abi_version != LOOM_KERNEL_ABI_VERSION ||
-      qwen4_ops_->struct_size < sizeof(LoomExtQwen4Ops) ||
+      qwen4_ops_->struct_size < LOOM_EXT_QWEN4_V1_BASE_SIZE ||
       !muse_ops_ || muse_ops_->abi_version != LOOM_KERNEL_ABI_VERSION ||
       muse_ops_->struct_size < sizeof(LoomExtMuseOps)) {
     std::fprintf(stderr,

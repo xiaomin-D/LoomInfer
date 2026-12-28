@@ -496,6 +496,7 @@ bool parse_tuning_strict(EnvLookupFn&& resolve_env,
   if (!req_opt_i32("LOOM_QWEN4_DFLASH2_MAX_CTX", tc.qwen4_dflash2_max_ctx, 2048, 1048576)) return false;
   if (!req_opt_f64("LOOM_QWEN4_DFLASH2_MIN_PROB", tc.qwen4_dflash2_min_prob, 0.0, false, 1.0)) return false;
   if (!req_bool("LOOM_QWEN4_KV_FP8", tc.qwen4_kv_fp8)) return false;
+  if (!req_bool("LOOM_QWEN4_VISION", tc.qwen4_vision)) return false;
   if (!req_bool("LOOM_QWEN4_STEP_PROFILING", tc.qwen4_profile)) return false;
 
   /* 7. Shared Diagnostics (Debug) */
@@ -701,6 +702,8 @@ constexpr TuningVarMeta kTuningRegistry[] = {
      "Enable FP8 QSA KV cache storage for Qwen4."},
     {"LOOM_QWEN4_MTP", TuningCategory::kStable, "1", "qwen4.mtp", "qwen4",
      "Enable Qwen4 built-in MTP speculative head (0 disables)."},
+    {"LOOM_QWEN4_VISION", TuningCategory::kStable, "1", "qwen4.vision", "qwen4",
+     "Enable native Qwen4 vision encoder for multimodal image inputs (0 disables)."},
     {"LOOM_RAM_BUDGET_GIB", TuningCategory::kStable, "auto", "shuttle.ram_budget_gib", "shuttle",
      "Cap total Shuttle L2 host RAM budget in GiB."},
     {"LOOM_SHUTTLE_HOTSET_PROFILE", TuningCategory::kStable, "", "shuttle.hotset_profile_path", "shuttle",

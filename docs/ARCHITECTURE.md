@@ -28,7 +28,7 @@ LoomInfer/
 │   ├── execution/              #   Shared CPU/GPU-agnostic primitives: workspace.hpp (WorkspaceLedger), moe_executor.hpp
 │   ├── memory/                 #   ShuttlePaging (L1/L2/L3), ShuttleKvPool, HiSparseKv, RadixCache, kv_prefix_cache.hpp, cache_paths.cpp, pal_posix.cpp
 │   ├── engram/                 #   Pure-C++20 Unicode Engram token map generator (CRC32 v2) + O_DIRECT NVMe prefetcher + bounded 4-way LRU cache
-│   ├── vision/                 #   Host-resident streaming vision encoders (Hy4VisionEncoder: smart_resize, Pillow-exact bicubic + layer-by-layer GPU streaming)
+│   ├── vision/                 #   Host-resident streaming vision encoders (Qwen4VisionEncoder, Hy4VisionEncoder: shared Pillow-style antialiased bicubic + layer-by-layer GPU streaming)
 │   ├── models/                 #   Zero-inheritance native model implementations split by responsibility (init, seq, attention, moe, spec, forward):
 │   │   ├── qwen4_moe/          #     qwen4_{init,ple,seq,attention,moe,spec,backbone,forward,mtp,dflash2}.cpp
 │   │   ├── hy4_flash/          #     hy4_{init,weights,ops,moe,forward,prefill_lm,unified,prefix}.cpp
@@ -40,7 +40,7 @@ LoomInfer/
 │   └── runtime/                #   loom_config.{hpp,cpp}, tuning_config.{hpp,cpp}, checksum.hpp, json_cursor.hpp, graph_runner.hpp
 ├── kernels/                    # Layer 3: Standalone portable kernel component -> libloom_{device,cpu}_ops
 │   ├── include/                #   Pure-C11 kernel ABI: loom_runtime.h, loom_ops_core.h, loom_device_ops.h, loom_ext_{hy4,dsv41,qwen4}.h, loom_cpu_ops.h
-│   └── csrc/                   #   CUDA SM120 Blackwell (incl. hy4/ vision & MRoPE kernels), Apple Metal 4 (.metal shaders), portable / AVX-512 CPU MoE, standalone common/kernel_env.h
+│   └── csrc/                   #   CUDA SM120 Blackwell (incl. hy4/ & qwen4/ vision & MRoPE kernels), Apple Metal 4 (.metal shaders incl. Qwen4 vision), portable / AVX-512 CPU MoE, standalone common/kernel_env.h
 ├── tools/                      # Standalone CLI utilities (loom-verify, always built independently of LOOM_BUILD_TESTS)
 ├── docs/                       # Architecture, Benchmarks, Precision, CLI/API, Tuning, Roadmap
 ├── scripts/                    # doctor, serve, bench, smoke_api, perf_lint, install, package_release

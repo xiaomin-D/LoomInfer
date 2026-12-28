@@ -646,6 +646,15 @@ const LoomExtQwen4Ops kCudaQwen4Ops = {
     .swiglu_split_mxfp8 = loom_dev_swiglu_split_mxfp8,
     .split_gdn_conv1d_k4_bf16 = wrap_split_gdn_conv1d_k4_bf16,
     .hc_up_mix_fp8_splitk16_prequant_mxfp8_bf16 = wrap_hc_up_mix_fp8_splitk16_prequant_mxfp8_bf16,
+    .vit_add_pos_embed_qwen4_bf16 = loom_dev_vit_add_pos_embed_qwen4_bf16,
+    .vit_layernorm_bf16 = loom_cuda_vit_layernorm_bf16,
+    .vit_gelu_bf16 = loom_dev_vit_gelu_bf16,
+    .vit_qkv_split_rope2d_bf16 = loom_dev_vit_qkv_split_rope2d_bf16,
+    .vit_bidirectional_attn_bf16 = loom_cuda_vit_bidirectional_attn_bf16,
+    .rope_neox_partial_mrope_bf16 = loom_dev_rope_neox_partial_mrope_bf16,
+    .qsa_qkv_prep_mrope_bf16 = loom_dev_qsa_qkv_prep_mrope_bf16,
+    .qsa_compress_groups_mrope_bf16 = loom_dev_qsa_compress_groups_mrope_bf16,
+    .qsa_compress_groups_paged_mrope_bf16 = loom_dev_qsa_compress_groups_paged_mrope_bf16,
 };
 
 const LoomExtMuseOps kCudaMuseOps = {

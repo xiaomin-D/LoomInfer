@@ -82,6 +82,7 @@ if(LOOM_ENABLE_CUDA AND CMAKE_CUDA_COMPILER)
     csrc/qwen4/qwen4_elementwise.cu
     csrc/qwen4/qwen4_gdn_attn.cu
     csrc/qwen4/qwen4_moe_linear.cu
+    csrc/qwen4/qwen4_vision.cu
     csrc/common/kernel_config.cpp
     csrc/common/op_dispatch.cpp
     csrc/common/cuda_ext_tables.cpp
@@ -118,6 +119,7 @@ elseif(APPLE AND LOOM_ENABLE_METAL)
     "${CMAKE_CURRENT_SOURCE_DIR}/csrc/metal/shaders/04_gemm_router_argmax.metal"
     "${CMAKE_CURRENT_SOURCE_DIR}/csrc/metal/shaders/05_fp8_nvfp4_moe.metal"
     "${CMAKE_CURRENT_SOURCE_DIR}/csrc/metal/shaders/06_muse_ops.metal"
+    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/metal/shaders/07_qwen4_vision.metal"
   )
   set(LOOM_METAL_EMBED_HDR "${CMAKE_CURRENT_BINARY_DIR}/generated/metal_shaders_embed.hpp")
   file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
@@ -128,7 +130,7 @@ elseif(APPLE AND LOOM_ENABLE_METAL)
       "-DSHADER_FILES=${LOOM_METAL_SHADERS}"
       -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_metal_shaders.cmake"
     DEPENDS ${LOOM_METAL_SHADERS} "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_metal_shaders.cmake"
-    COMMENT "[loom/kernels] Embedding 6 standalone .metal shaders -> metal_shaders_embed.hpp"
+    COMMENT "[loom/kernels] Embedding 7 standalone .metal shaders -> metal_shaders_embed.hpp"
     VERBATIM
   )
   add_library(loom_device_ops SHARED

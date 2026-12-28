@@ -882,7 +882,11 @@ pub(crate) fn splice_vision_token_counts(
         };
         let text_before = &rest[..pos];
         if !text_before.is_empty() {
-            prompt_tokens.extend(tok.encode_i32(text_before, false));
+            prompt_tokens.extend(tok.encode_i32_excluding_special(
+                text_before,
+                false,
+                cfg.image_token_id,
+            ));
         }
         prompt_tokens.push(cfg.image_start_token_id);
         let token_offset = u32::try_from(prompt_tokens.len()).map_err(|_| {
@@ -903,7 +907,11 @@ pub(crate) fn splice_vision_token_counts(
         ));
     }
     if !rest.is_empty() {
-        prompt_tokens.extend(tok.encode_i32(rest, false));
+        prompt_tokens.extend(tok.encode_i32_excluding_special(
+            rest,
+            false,
+            cfg.image_token_id,
+        ));
     }
 
     Ok((prompt_tokens, token_offsets))

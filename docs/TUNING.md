@@ -86,6 +86,7 @@ User-facing runtime configuration backed by `loom.toml` and/or supported environ
 | `LOOM_QWEN4_DFLASH2_MIN_PROB` | `qwen4` | `auto` | `qwen4.dflash2_min_prob` | Minimum cumulative draft probability cutoff [0, 1] for Qwen4 DFlash2. |
 | `LOOM_QWEN4_KV_FP8` | `qwen4` | `1` | `qwen4.kv_fp8` | Enable FP8 QSA KV cache storage for Qwen4. |
 | `LOOM_QWEN4_MTP` | `qwen4` | `1` | `qwen4.mtp` | Enable Qwen4 built-in MTP speculative head (`0` disables). |
+| `LOOM_QWEN4_VISION` | `qwen4` | `1` | `qwen4.vision` | Enable native Qwen4 multimodal vision tower (`0` disables vision weight loading). |
 | `LOOM_RAM_BUDGET_GIB` | `shuttle` | `auto` | `shuttle.ram_budget_gib` | Cap total Shuttle L2 host RAM budget in GiB. |
 | `LOOM_SHUTTLE_HOTSET_PROFILE` | `shuttle` | *(empty)* | `shuttle.hotset_profile_path` | Path to a saved Shuttle hot-expert heat profile for prewarm. |
 | `LOOM_SHUTTLE_LAZY_EXCLUSIVE` | `shuttle` | `auto` | `shuttle.lazy_exclusive` | Enable lazy-exclusive L1/L2 eviction policy under ShuttlePaging. |

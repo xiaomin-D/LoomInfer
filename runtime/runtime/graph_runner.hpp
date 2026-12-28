@@ -101,6 +101,7 @@ struct alignas(16) LoomStepMeta {
 
   int32_t token_ids[kMaxTokens]{};
   int32_t positions[kMaxTokens]{};
+  int32_t rope_positions[kMaxTokens]{};
   int32_t slot_mapping[kMaxTokens]{};
   int32_t token_to_seq[kMaxTokens]{};
   int32_t req_slots[kMaxBatch]{};
@@ -110,7 +111,10 @@ struct alignas(16) LoomStepMeta {
 
   void clear_to_sink() {
     std::memset(this, 0, sizeof(*this));
-    for (int32_t i = 0; i < kMaxTokens; ++i) positions[i] = -1;
+    for (int32_t i = 0; i < kMaxTokens; ++i) {
+      positions[i] = -1;
+      rope_positions[i] = -1;
+    }
   }
 };
 
@@ -145,6 +149,9 @@ class LoomGraphRunner {
   }
   const int32_t* d_positions() const {
     return reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(d_meta_.ptr) + offsetof(LoomStepMeta, positions));
+  }
+  const int32_t* d_rope_positions() const {
+    return reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(d_meta_.ptr) + offsetof(LoomStepMeta, rope_positions));
   }
   const int32_t* d_slot_mapping() const {
     return reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(d_meta_.ptr) + offsetof(LoomStepMeta, slot_mapping));

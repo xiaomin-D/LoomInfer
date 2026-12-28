@@ -226,6 +226,13 @@ int32_t loom_cuda_kv_norm_mrope_write_devpos(void* stream, const void* kv_a_bf16
 int32_t loom_cuda_kv_norm_mrope_write_mxfp8_devpos(void* stream, const void* kv_a_bf16, const void* kv_norm_w_bf16, const int32_t* mrope_pos3_dev, const int32_t* d_pos0, int32_t num_tokens, int32_t kv_lora_rank, int32_t qk_rope_dim, int32_t ring_cap, int32_t mrope_s1, int32_t mrope_s2, float eps, float rope_theta, void* dst_mxfp8_rows);
 int32_t loom_cuda_indexer_pool_groups_mrope_bf16(void* stream, const void* raw_token_keys_bf16, const float* key_val_proj_f32, const float* key_gate_proj_f32, const float* intra_group_ape_f32, const void* key_norm_bf16, const int32_t* group_mrope_pos3_dev, int32_t num_groups, int32_t ratio, int32_t mrope_s1, int32_t mrope_s2, float eps, float rope_theta, void* out_group_keys_bf16);
 int32_t loom_cuda_indexer_pool_groups_mrope_mxfp4(void* stream, const void* raw_token_keys_bf16, const float* key_val_proj_f32, const float* key_gate_proj_f32, const float* intra_group_ape_f32, const void* key_norm_bf16, const int32_t* group_mrope_pos3_dev, int32_t num_groups, int32_t ratio, int32_t mrope_s1, int32_t mrope_s2, float eps, float rope_theta, void* out_group_keys_fp4, void* out_group_keys_ue8m0);
+int32_t loom_dev_vit_add_pos_embed_qwen4_bf16(void* stream, void* inout_patches_bf16, const void* pos_embed_table_bf16, int32_t num_grid_per_side, int32_t grid_h, int32_t grid_w, int32_t merge_size, int32_t hidden_dim);
+int32_t loom_dev_vit_gelu_bf16(void* stream, void* inout_bf16, int64_t num_elems, int32_t approx_tanh);
+int32_t loom_dev_vit_qkv_split_rope2d_bf16(void* stream, const void* qkv_bf16, const float* cos_f32, const float* sin_f32, int32_t seq_len, int32_t num_heads, int32_t head_dim, void* q_out_bf16, void* k_out_bf16, void* v_out_bf16);
+int32_t loom_dev_rope_neox_partial_mrope_bf16(void* stream, void* x_bf16, const int32_t* mrope_pos3_dev, int32_t num_tokens, int32_t num_heads, int32_t head_dim, int32_t rotary_dim, int32_t mrope_s1, int32_t mrope_s2, float rope_theta);
+int32_t loom_dev_qsa_qkv_prep_mrope_bf16(void* stream, const LoomQkvPrepMropeDesc* desc);
+int32_t loom_dev_qsa_compress_groups_mrope_bf16(void* stream, const void* idx_k_raw_bf16, const void* k_norm_w_bf16, const int32_t* grp_mrope_pos3_dev, int32_t g0, int32_t num_new_groups, int32_t compress_ratio, int32_t head_dim, int32_t rotary_dim, int32_t mrope_s1, int32_t mrope_s2, float rope_theta, float eps, int32_t raw_ring_cap, void* idx_k_grp_bf16);
+int32_t loom_dev_qsa_compress_groups_paged_mrope_bf16(void* stream, const LoomQsaCompressPagedMropeDesc* desc);
 
 #ifdef __cplusplus
 }

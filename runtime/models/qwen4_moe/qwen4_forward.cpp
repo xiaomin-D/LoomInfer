@@ -94,7 +94,7 @@ LoomStatus Qwen4FlashModel::forward_tokens(Qwen4SeqState& seq,
   const bool fused_k0_lm =
       (T == 1 && emit_next_token && out_next_token && k0_greedy && !profile_stages_ &&
        cuda_graph_enabled_ && !unified_memory_ && (!experts_l1_cached_ || experts_l1_indirect_) &&
-       !experts_l3_tiered_ && !embed_l3_ondemand_ &&
+       !experts_l3_tiered_ && !embed_l3_ondemand_ && !seq.has_vision() &&
        (stage_spec_single || (!capture_dflash2 && !(sync_mtp_cache && mtp_.enabled))));
   return run_post_mutation_guarded(this, mutated, fail_corrupt, [&]() -> LoomStatus {
     st = run_backbone_tokens(seq, host_token_ids, start_pos, T, /*save_verify_inputs=*/false,
@@ -157,6 +157,7 @@ LoomStatus Qwen4FlashModel::forward_tokens(Qwen4SeqState& seq,
       }
       seq.seq_len = new_seq_len;
       seq.token_history.insert(seq.token_history.end(), host_token_ids, host_token_ids + T);
+      seq.release_consumed_vision_embeddings();
       if (emit_next_token && out_next_token) *out_next_token = sampled_tok;
       mutated = false;
       return LOOM_OK;
@@ -229,6 +230,7 @@ LoomStatus Qwen4FlashModel::forward_tokens(Qwen4SeqState& seq,
     }
     seq.seq_len = new_seq_len;
     seq.token_history.insert(seq.token_history.end(), host_token_ids, host_token_ids + T);
+    seq.release_consumed_vision_embeddings();
     if (emit_next_token && out_next_token) *out_next_token = sampled_tok;
     mutated = false;
     return LOOM_OK;
@@ -260,7 +262,7 @@ LoomStatus Qwen4FlashModel::forward_prefill_chunks(Qwen4SeqState& seq,
   const int32_t total_expected = seq.seq_len + static_cast<int32_t>(len);
   const int32_t eff_ckpt_interval =
       (prefix_checkpoint_interval_ > 0 && seq.uses_v2_kv && kv_pool_.ready() && seq.kv_req_slot > 0 &&
-       prefix_cache_budget_bytes_ > 0)
+       prefix_cache_budget_bytes_ > 0 && !seq.has_vision())
           ? ((total_expected > 65536)
                  ? std::max<int32_t>(prefix_checkpoint_interval_, 16384)
                  : ((total_expected > 16384) ? std::max<int32_t>(prefix_checkpoint_interval_, 8192)
@@ -487,7 +489,7 @@ LoomStatus Qwen4FlashModel::prefill_with_prefix_cache(Qwen4SeqState& seq,
   }
 
   /* Snapshot aligned block-16 prefix on the final prefill chunk (handles both single-shot and chunked HTTP prefill). */
-  if (emit_last && prefix_cache_budget_bytes_ > 0) {
+  if (emit_last && prefix_cache_budget_bytes_ > 0 && !seq.has_vision()) {
     const int32_t aligned_total = (total_after > 1) ? (((total_after - 1) / kBlk) * kBlk) : 0;
     const bool v2_radix_zero_copy = (seq.uses_v2_kv && kv_pool_.ready() && seq.kv_req_slot > 0 && aligned_total > 16384);
     const uint64_t qsa_layers_for_est =
@@ -550,6 +552,11 @@ LoomStatus Qwen4FlashModel::prefill_chunk(const LoomPrefillBatchDesc& batch,
         static_cast<uint64_t>(max_ctx)) {
       return LOOM_ERR_INVALID_ARG;
     }
+    if (validate_vision_chunk(*it->second, batch.token_ids + batch.cu_seqlens[s],
+                              static_cast<int32_t>(batch.pos_offsets[s]), static_cast<int32_t>(len),
+                              /*is_prefill=*/true, /*emit_next=*/true) != LOOM_OK) {
+      return LOOM_ERR_INVALID_ARG;
+    }
   }
   for (uint32_t s = 0; s < batch.num_seqs; ++s) {
     auto& seq = *seqs_.at(batch.seq_ids[s]);
@@ -604,6 +611,7 @@ LoomStatus Qwen4FlashModel::run_batched_decode_v2(const std::vector<Qwen4SeqStat
     if (phys_p <= 0) return LOOM_ERR_CUDA;
     meta.token_ids[b] = batch_last_toks[static_cast<size_t>(b)];
     meta.positions[b] = pos;
+    meta.rope_positions[b] = pos + seq.mrope_position_delta;
     meta.slot_mapping[b] = phys_p * ps + (pos % ps);
     meta.token_to_seq[b] = b;
     meta.req_slots[b] = seq.kv_req_slot;
@@ -995,6 +1003,10 @@ LoomStatus Qwen4FlashModel::decode_verify(const LoomDecodeBatchDesc& batch,
     if (static_cast<uint64_t>(it->second->seq_len) + 1u > static_cast<uint64_t>(max_ctx)) {
       return LOOM_ERR_INVALID_ARG;
     }
+    if (validate_vision_chunk(*it->second, &batch.last_token_ids[s], it->second->seq_len, 1,
+                              /*is_prefill=*/false, /*emit_next=*/true) != LOOM_OK) {
+      return LOOM_ERR_INVALID_ARG;
+    }
   }
   out_tokens->num_seqs = batch.num_seqs;
   const uint32_t stride = capabilities().max_draft_k + 1u;
@@ -1008,7 +1020,7 @@ LoomStatus Qwen4FlashModel::decode_verify(const LoomDecodeBatchDesc& batch,
     bool all_dk_zero = true;
     for (uint32_t s = 0; s < batch.num_seqs; ++s) {
       auto& seq = *seqs_.at(batch.seq_ids[s]);
-      if (seq.uses_v2_kv && seq.state_slot > 0) {
+      if (seq.uses_v2_kv && seq.state_slot > 0 && !seq.has_vision()) {
         LoomStatus cst = ensure_seq_qsa_capacity(seq, seq.seq_len + 1);
         if (cst != LOOM_OK) return cst;
         if (seq.uses_v2_kv) {
@@ -1067,6 +1079,11 @@ LoomStatus Qwen4FlashModel::step_unified(const LoomUnifiedBatchDesc& batch,
         static_cast<uint64_t>(max_ctx)) {
       return LOOM_ERR_INVALID_ARG;
     }
+    if (validate_vision_chunk(*it->second, batch.token_ids + sd.token_offset,
+                              static_cast<int32_t>(sd.pos_offset), static_cast<int32_t>(sd.num_tokens),
+                              sd.is_prefill_chunk, sd.emit_next_token) != LOOM_OK) {
+      return LOOM_ERR_INVALID_ARG;
+    }
   }
   out_tokens->num_seqs = batch.num_seqs;
   const uint32_t stride = capabilities().max_draft_k + 1u;
@@ -1082,7 +1099,7 @@ LoomStatus Qwen4FlashModel::step_unified(const LoomUnifiedBatchDesc& batch,
       const auto& sd = batch.seqs[s];
       if (!sd.is_prefill_chunk && sd.num_tokens == 1u && sd.emit_next_token) {
         auto& seq = *seqs_.at(sd.seq_id);
-        if (seq.uses_v2_kv && seq.state_slot > 0) {
+        if (seq.uses_v2_kv && seq.state_slot > 0 && !seq.has_vision()) {
           LoomStatus cst = ensure_seq_qsa_capacity(seq, seq.seq_len + 1);
           if (cst != LOOM_OK) return cst;
           if (seq.uses_v2_kv) {

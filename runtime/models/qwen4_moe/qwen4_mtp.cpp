@@ -717,7 +717,7 @@ LoomStatus Qwen4FlashModel::run_mtp_step(Qwen4SeqState& seq,
   const bool want_prob = (do_emit && out_draft_prob != nullptr);
   const bool sparse_mtp_qsa = (start_pos + T > static_cast<int32_t>(cfg_.indexer_budget));
   const bool eligible_mtp_graph =
-      cuda_graph_enabled_ && !unified_memory_ && !embed_l3_ondemand_ && T >= 1 && T <= 8;
+      cuda_graph_enabled_ && !unified_memory_ && !embed_l3_ondemand_ && !seq.has_vision() && T >= 1 && T <= 8;
 
   if (T <= 64) {
     int32_t* io_slot = h_main_io_pin_.as<int32_t>() + static_cast<size_t>(main_io_ring_) * 256u;
@@ -752,8 +752,29 @@ LoomStatus Qwen4FlashModel::run_mtp_step(Qwen4SeqState& seq,
   }
 
   const int32_t R_idx = static_cast<int32_t>(cfg_.indexer_compress_ratio);
+  const int32_t eff_mtp_rope_offset = mtp_pos_offset_ + (seq.has_vision() ? seq.mrope_position_delta : 0);
+  const bool mtp_need_mrope = seq.has_vision() && (start_pos < seq.aligned_vision_end(R_idx));
+  const int32_t* mtp_d_mrope = nullptr;
+  if (mtp_need_mrope) {
+    st = ensure_vision_mrope_scratch(T, 1);
+    if (st != LOOM_OK) return st;
+    host_mrope_positions_.resize(static_cast<size_t>(T) * 3ULL);
+    for (int32_t i = 0; i < T; ++i) {
+      int32_t p3[3];
+      seq.mrope_pos_for(start_pos + i, p3);
+      host_mrope_positions_[static_cast<size_t>(i) * 3ULL + 0] = p3[0] + mtp_pos_offset_;
+      host_mrope_positions_[static_cast<size_t>(i) * 3ULL + 1] = p3[1] + mtp_pos_offset_;
+      host_mrope_positions_[static_cast<size_t>(i) * 3ULL + 2] = p3[2] + mtp_pos_offset_;
+    }
+    if (loom_cuda_memcpy_h2d(stream_, scratch_.mrope_positions.ptr, host_mrope_positions_.data(),
+                             host_mrope_positions_.size() * sizeof(int32_t)) != 0) {
+      return LOOM_ERR_CUDA;
+    }
+    mtp_d_mrope = static_cast<const int32_t*>(scratch_.mrope_positions.ptr);
+  }
   if (eligible_mtp_graph && sparse_mtp_qsa && seq.mtp_qsa_cache.num_compressed_groups < start_pos / R_idx) {
-    st = compress_pending_qsa_groups(mtp_.layer, seq.mtp_qsa_cache, start_pos, mtp_pos_offset_);
+    st = compress_pending_qsa_groups(mtp_.layer, seq.mtp_qsa_cache, start_pos, eff_mtp_rope_offset,
+                                     seq.has_vision() ? &seq : nullptr);
     if (st != LOOM_OK) return st;
   }
 
@@ -776,7 +797,8 @@ LoomStatus Qwen4FlashModel::run_mtp_step(Qwen4SeqState& seq,
     LoomStatus lst = run_hc_pre(mtp_.layer.attn_hc, scratch_.mtp_h_in.ptr, T,
                                 scratch_.sub_in.ptr, scratch_.h_norm.ptr, &inj_ptr, &inj_stride);
     if (lst != LOOM_OK) return lst;
-    lst = run_qsa_layer(mtp_.layer, seq.mtp_qsa_cache, start_pos, T, mtp_pos_offset_, graph_mode);
+    lst = run_qsa_layer(mtp_.layer, seq.mtp_qsa_cache, start_pos, T, eff_mtp_rope_offset, graph_mode,
+                        mtp_d_mrope, seq.has_vision() ? &seq : nullptr);
     if (lst != LOOM_OK) return lst;
     if ((lst = run_hc_inject_only(inj_ptr, inj_stride, T, scratch_.mtp_h_in.ptr)) != LOOM_OK) return lst;
 

@@ -16,7 +16,7 @@ LoomStatus qsa_prep_qkv_and_rope(const LoomExtQwen4Ops* qwen4_ops_, void* stream
                                  Qwen4Scratch& sc, bool unified_memory, const int32_t* d_rope_pos,
                                  const int32_t* slot_map, void* idx_raw_dst, bool want_idx_qk, int32_t T,
                                  void*& k_ptr, const void*& v_ptr, const void*& idx_qk_ptr,
-                                 bool& idx_k_raw_scattered) {
+                                 bool& idx_k_raw_scattered, const int32_t* d_mrope_pos3 = nullptr) {
   const int32_t Hq = static_cast<int32_t>(cfg.num_attention_heads);
   const int32_t Hkv = static_cast<int32_t>(cfg.num_key_value_heads);
   const int32_t HD = static_cast<int32_t>(cfg.head_dim);
@@ -29,7 +29,57 @@ LoomStatus qsa_prep_qkv_and_rope(const LoomExtQwen4Ops* qwen4_ops_, void* stream
   (void)unified_memory;
   idx_k_raw_scattered = false;
   if (ROT <= 256 && (ROT & 1) == 0 && ROT <= HD) {
-    if (loom::runtime::call_desc(qwen4_ops_->qsa_qkv_prep_bf16, stream, LoomQkvPrepDesc{.fused_bf16 = sc.fused_proj.ptr, .q_norm_w_bf16 = lg.q_norm.ptr, .k_norm_w_bf16 = lg.k_norm.ptr, .pos_dev = d_rope_pos, .slot_map_opt = slot_map, .num_tokens = T, .num_q_heads = Hq, .num_kv_heads = Hkv, .head_dim = HD, .rotary_dim = ROT, .idx_q_dim = IDX_Q_DIM, .idx_d = IDX_D, .rope_theta = cfg.rope_theta, .eps = cfg.rms_norm_eps, .q_out_bf16 = sc.attn_q.ptr, .gate_out_bf16 = sc.z_or_gate.ptr, .k_out_bf16 = sc.attn_k.ptr, .v_out_bf16 = sc.attn_v.ptr, .idx_qk_out_opt = want_idx_qk ? sc.idx_qk.ptr : nullptr, .idx_k_raw_dst_opt = idx_raw_dst}) != 0) {
+    const int32_t rc =
+        d_mrope_pos3
+            ? loom::runtime::call_desc(
+                  qwen4_ops_->qsa_qkv_prep_mrope_bf16, stream,
+                  LoomQkvPrepMropeDesc{
+                      .fused_bf16 = sc.fused_proj.ptr,
+                      .q_norm_w_bf16 = lg.q_norm.ptr,
+                      .k_norm_w_bf16 = lg.k_norm.ptr,
+                      .mrope_pos3_dev = d_mrope_pos3,
+                      .slot_map_opt = slot_map,
+                      .num_tokens = T,
+                      .num_q_heads = Hq,
+                      .num_kv_heads = Hkv,
+                      .head_dim = HD,
+                      .rotary_dim = ROT,
+                      .mrope_s1 = cfg.mrope_section[1],
+                      .mrope_s2 = cfg.mrope_section[2],
+                      .idx_q_dim = IDX_Q_DIM,
+                      .idx_d = IDX_D,
+                      .rope_theta = cfg.rope_theta,
+                      .eps = cfg.rms_norm_eps,
+                      .q_out_bf16 = sc.attn_q.ptr,
+                      .gate_out_bf16 = sc.z_or_gate.ptr,
+                      .k_out_bf16 = sc.attn_k.ptr,
+                      .v_out_bf16 = sc.attn_v.ptr,
+                      .idx_qk_out_opt = want_idx_qk ? sc.idx_qk.ptr : nullptr,
+                      .idx_k_raw_dst_opt = idx_raw_dst})
+            : loom::runtime::call_desc(
+                  qwen4_ops_->qsa_qkv_prep_bf16, stream,
+                  LoomQkvPrepDesc{
+                      .fused_bf16 = sc.fused_proj.ptr,
+                      .q_norm_w_bf16 = lg.q_norm.ptr,
+                      .k_norm_w_bf16 = lg.k_norm.ptr,
+                      .pos_dev = d_rope_pos,
+                      .slot_map_opt = slot_map,
+                      .num_tokens = T,
+                      .num_q_heads = Hq,
+                      .num_kv_heads = Hkv,
+                      .head_dim = HD,
+                      .rotary_dim = ROT,
+                      .idx_q_dim = IDX_Q_DIM,
+                      .idx_d = IDX_D,
+                      .rope_theta = cfg.rope_theta,
+                      .eps = cfg.rms_norm_eps,
+                      .q_out_bf16 = sc.attn_q.ptr,
+                      .gate_out_bf16 = sc.z_or_gate.ptr,
+                      .k_out_bf16 = sc.attn_k.ptr,
+                      .v_out_bf16 = sc.attn_v.ptr,
+                      .idx_qk_out_opt = want_idx_qk ? sc.idx_qk.ptr : nullptr,
+                      .idx_k_raw_dst_opt = idx_raw_dst});
+    if (rc != 0) {
       return LOOM_ERR_CUDA;
     }
     k_ptr = sc.attn_k.ptr;
@@ -57,9 +107,22 @@ LoomStatus qsa_prep_qkv_and_rope(const LoomExtQwen4Ops* qwen4_ops_, void* stream
   }
   if ((!q_already_split && qwen4_ops_->split_q_gate_bf16(stream, qg_ptr, T, Hq, HD, sc.attn_q.ptr, sc.z_or_gate.ptr) != 0) ||
       qwen4_ops_->rmsnorm_plus1_bf16(stream, sc.attn_q.ptr, lg.q_norm.ptr, T * Hq, HD, 1, cfg.rms_norm_eps, sc.attn_q.ptr) != 0 ||
-      qwen4_ops_->rmsnorm_plus1_bf16(stream, k_ptr, lg.k_norm.ptr, T * Hkv, HD, 1, cfg.rms_norm_eps, k_ptr) != 0 ||
-      qwen4_ops_->rope_neox_partial_bf16(stream, sc.attn_q.ptr, d_rope_pos, T, Hq, HD, ROT, cfg.rope_theta) != 0 ||
-      qwen4_ops_->rope_neox_partial_bf16(stream, k_ptr, d_rope_pos, T, Hkv, HD, ROT, cfg.rope_theta) != 0) {
+      qwen4_ops_->rmsnorm_plus1_bf16(stream, k_ptr, lg.k_norm.ptr, T * Hkv, HD, 1, cfg.rms_norm_eps, k_ptr) != 0) {
+    return LOOM_ERR_CUDA;
+  }
+  const int32_t q_rope_rc =
+      d_mrope_pos3
+          ? qwen4_ops_->rope_neox_partial_mrope_bf16(stream, sc.attn_q.ptr, d_mrope_pos3, T, Hq, HD, ROT,
+                                                     cfg.mrope_section[1], cfg.mrope_section[2], cfg.rope_theta)
+          : qwen4_ops_->rope_neox_partial_bf16(stream, sc.attn_q.ptr, d_rope_pos, T, Hq, HD, ROT, cfg.rope_theta);
+  const int32_t k_rope_rc =
+      (q_rope_rc != 0)
+          ? -1
+          : (d_mrope_pos3
+                 ? qwen4_ops_->rope_neox_partial_mrope_bf16(stream, k_ptr, d_mrope_pos3, T, Hkv, HD, ROT,
+                                                            cfg.mrope_section[1], cfg.mrope_section[2], cfg.rope_theta)
+                 : qwen4_ops_->rope_neox_partial_bf16(stream, k_ptr, d_rope_pos, T, Hkv, HD, ROT, cfg.rope_theta));
+  if (q_rope_rc != 0 || k_rope_rc != 0) {
     return LOOM_ERR_CUDA;
   }
   return LOOM_OK;
@@ -67,15 +130,23 @@ LoomStatus qsa_prep_qkv_and_rope(const LoomExtQwen4Ops* qwen4_ops_, void* stream
 
 inline LoomStatus qsa_prep_idx_q(const LoomExtQwen4Ops* qwen4_ops_, void* stream,
                                  const Qwen4Config& cfg, const Qwen4LayerGpu& lg,
-                                 Qwen4Scratch& sc, const void* idx_qk_ptr, const int32_t* d_rope_pos, int32_t T) {
+                                 Qwen4Scratch& sc, const void* idx_qk_ptr, const int32_t* d_rope_pos,
+                                 int32_t T, const int32_t* d_mrope_pos3 = nullptr) {
   const int32_t IH = static_cast<int32_t>(cfg.indexer_n_heads);
   const int32_t ID = static_cast<int32_t>(cfg.indexer_head_dim);
   const int32_t IQ = IH * ID;
-  return (loom_cuda_copy_strided_bf16(stream, idx_qk_ptr, IQ + ID, 0, sc.idx_q.ptr, IQ, 0, T, IQ) == 0 &&
-          qwen4_ops_->rmsnorm_plus1_bf16(stream, sc.idx_q.ptr, lg.indexer_q_norm.ptr, T * IH, ID, 1, cfg.rms_norm_eps, sc.idx_q.ptr) == 0 &&
-          qwen4_ops_->rope_neox_partial_bf16(stream, sc.idx_q.ptr, d_rope_pos, T, IH, ID, static_cast<int32_t>(cfg.rotary_dim), cfg.rope_theta) == 0)
-             ? LOOM_OK
-             : LOOM_ERR_CUDA;
+  if (loom_cuda_copy_strided_bf16(stream, idx_qk_ptr, IQ + ID, 0, sc.idx_q.ptr, IQ, 0, T, IQ) != 0 ||
+      qwen4_ops_->rmsnorm_plus1_bf16(stream, sc.idx_q.ptr, lg.indexer_q_norm.ptr, T * IH, ID, 1, cfg.rms_norm_eps, sc.idx_q.ptr) != 0) {
+    return LOOM_ERR_CUDA;
+  }
+  const int32_t rc =
+      d_mrope_pos3
+          ? qwen4_ops_->rope_neox_partial_mrope_bf16(stream, sc.idx_q.ptr, d_mrope_pos3, T, IH, ID,
+                                                     static_cast<int32_t>(cfg.rotary_dim),
+                                                     cfg.mrope_section[1], cfg.mrope_section[2], cfg.rope_theta)
+          : qwen4_ops_->rope_neox_partial_bf16(stream, sc.idx_q.ptr, d_rope_pos, T, IH, ID,
+                                               static_cast<int32_t>(cfg.rotary_dim), cfg.rope_theta);
+  return (rc == 0) ? LOOM_OK : LOOM_ERR_CUDA;
 }
 
 }  // namespace
@@ -346,7 +417,8 @@ LoomStatus Qwen4FlashModel::run_deltanet_layer(const Qwen4LayerGpu& lg,
 LoomStatus Qwen4FlashModel::compress_pending_qsa_groups(const Qwen4LayerGpu& lg,
                                                         Qwen4QsaSeqCache& cache,
                                                         int32_t total_kv_len,
-                                                        int32_t rope_pos_offset) {
+                                                        int32_t rope_pos_offset,
+                                                        const Qwen4SeqState* mrope_seq) {
   const int32_t R = static_cast<int32_t>(cfg_.indexer_compress_ratio);
   const int32_t D_idx = static_cast<int32_t>(cfg_.indexer_head_dim);
   const int32_t target_groups = total_kv_len / R;
@@ -355,9 +427,32 @@ LoomStatus Qwen4FlashModel::compress_pending_qsa_groups(const Qwen4LayerGpu& lg,
   const int32_t g0 = cache.num_compressed_groups;
   const int32_t ng = target_groups - g0;
 
-  /* 100% GPU-resident mean-pool + RMSNorm(+1) + NeoX partial RoPE (ZERO D2H, ZERO stream_sync, ZERO H2D!). */
-  if (qwen4_ops_->qsa_compress_groups_ring_bf16(stream_, cache.idx_k_raw.ptr, lg.indexer_k_norm.ptr, g0, ng, R, D_idx, static_cast<int32_t>(cfg_.rotary_dim), cfg_.rope_theta, rope_pos_offset, cfg_.rms_norm_eps, cache.idx_raw_ring_cap, cache.idx_k_grp.ptr) != 0) {
-    return LOOM_ERR_CUDA;
+  if (mrope_seq && mrope_seq->has_vision() && g0 * R < mrope_seq->last_vision_end()) {
+    LoomStatus mst = ensure_vision_mrope_scratch(1, ng);
+    if (mst != LOOM_OK) return mst;
+    const int32_t base_extra = rope_pos_offset - mrope_seq->mrope_position_delta;
+    host_grp_mrope_positions_.resize(static_cast<size_t>(ng) * 3ULL);
+    for (int32_t i = 0; i < ng; ++i) {
+      int32_t p3[3];
+      mrope_seq->mrope_pos_for((g0 + i) * R, p3);
+      host_grp_mrope_positions_[static_cast<size_t>(i) * 3ULL + 0] = p3[0] + base_extra;
+      host_grp_mrope_positions_[static_cast<size_t>(i) * 3ULL + 1] = p3[1] + base_extra;
+      host_grp_mrope_positions_[static_cast<size_t>(i) * 3ULL + 2] = p3[2] + base_extra;
+    }
+    if (loom_cuda_memcpy_h2d(stream_, scratch_.idx_grp_mrope_pos.ptr, host_grp_mrope_positions_.data(),
+                             host_grp_mrope_positions_.size() * sizeof(int32_t)) != 0 ||
+        qwen4_ops_->qsa_compress_groups_mrope_bf16(
+            stream_, cache.idx_k_raw.ptr, lg.indexer_k_norm.ptr,
+            static_cast<const int32_t*>(scratch_.idx_grp_mrope_pos.ptr), g0, ng, R, D_idx,
+            static_cast<int32_t>(cfg_.rotary_dim), cfg_.mrope_section[1], cfg_.mrope_section[2],
+            cfg_.rope_theta, cfg_.rms_norm_eps, cache.idx_raw_ring_cap, cache.idx_k_grp.ptr) != 0) {
+      return LOOM_ERR_CUDA;
+    }
+  } else {
+    /* 100% GPU-resident mean-pool + RMSNorm(+1) + NeoX partial RoPE (ZERO D2H, ZERO stream_sync, ZERO H2D!). */
+    if (qwen4_ops_->qsa_compress_groups_ring_bf16(stream_, cache.idx_k_raw.ptr, lg.indexer_k_norm.ptr, g0, ng, R, D_idx, static_cast<int32_t>(cfg_.rotary_dim), cfg_.rope_theta, rope_pos_offset, cfg_.rms_norm_eps, cache.idx_raw_ring_cap, cache.idx_k_grp.ptr) != 0) {
+      return LOOM_ERR_CUDA;
+    }
   }
 
   cache.num_compressed_groups = target_groups;
@@ -369,7 +464,9 @@ LoomStatus Qwen4FlashModel::run_qsa_layer(const Qwen4LayerGpu& lg,
                                           int32_t start_pos,
                                           int32_t T,
                                           int32_t rope_pos_offset,
-                                          bool graph_mode) {
+                                          bool graph_mode,
+                                          const int32_t* d_mrope_pos3,
+                                          const Qwen4SeqState* mrope_seq) {
   const int32_t Hq = static_cast<int32_t>(cfg_.num_attention_heads);
   const int32_t Hkv = static_cast<int32_t>(cfg_.num_key_value_heads);
   const int32_t HD = static_cast<int32_t>(cfg_.head_dim);
@@ -384,7 +481,7 @@ LoomStatus Qwen4FlashModel::run_qsa_layer(const Qwen4LayerGpu& lg,
 
   const int32_t* d_pos = static_cast<const int32_t*>(scratch_.positions.ptr);
   const int32_t* d_rope_pos = d_pos;
-  if (rope_pos_offset != 0) {
+  if (!d_mrope_pos3 && rope_pos_offset != 0) {
     if (!graph_mode) {
       host_rope_positions_.resize(static_cast<size_t>(T));
       for (int32_t i = 0; i < T; ++i) host_rope_positions_[static_cast<size_t>(i)] = start_pos + i + rope_pos_offset;
@@ -408,7 +505,8 @@ LoomStatus Qwen4FlashModel::run_qsa_layer(const Qwen4LayerGpu& lg,
   LoomStatus st_prep = qsa_prep_qkv_and_rope(qwen4_ops_, stream_, cfg_, lg, scratch_, unified_memory_, d_rope_pos,
                                              (graph_mode && !use_raw_ring) ? d_pos : nullptr,
                                              (graph_mode && !use_raw_ring) ? cache.idx_k_raw.ptr : nullptr,
-                                             /*want_idx_qk=*/true, T, k_ptr, v_ptr, idx_qk_ptr, idx_k_raw_scattered);
+                                             /*want_idx_qk=*/true, T, k_ptr, v_ptr, idx_qk_ptr, idx_k_raw_scattered,
+                                             d_mrope_pos3);
   if (st_prep != LOOM_OK) return st_prep;
 
   /* 2. Append K, V & raw indexer keys to contiguous KV cache (Group-32 FP8 or BF16; CUDA-Graph safe!). */
@@ -453,7 +551,7 @@ LoomStatus Qwen4FlashModel::run_qsa_layer(const Qwen4LayerGpu& lg,
         return LOOM_ERR_CUDA;
       }
     } else {
-      LoomStatus st = compress_pending_qsa_groups(lg, cache, total_kv_len, rope_pos_offset);
+      LoomStatus st = compress_pending_qsa_groups(lg, cache, total_kv_len, rope_pos_offset, mrope_seq);
       if (st != LOOM_OK) return st;
     }
   }
@@ -463,7 +561,7 @@ LoomStatus Qwen4FlashModel::run_qsa_layer(const Qwen4LayerGpu& lg,
     const int32_t smem_max_groups = (loom_device_backend_kind() == LOOM_DEVICE_BACKEND_CUDA) ? 512 : 6144;
     const int32_t cap_groups = cache.cap / R;
     const bool use_global_idx = (cap_groups > smem_max_groups || (total_kv_len / R) > smem_max_groups);
-    if (LoomStatus iqst = qsa_prep_idx_q(qwen4_ops_, stream_, cfg_, lg, scratch_, idx_qk_ptr, d_rope_pos, T); iqst != LOOM_OK) {
+    if (LoomStatus iqst = qsa_prep_idx_q(qwen4_ops_, stream_, cfg_, lg, scratch_, idx_qk_ptr, d_rope_pos, T, d_mrope_pos3); iqst != LOOM_OK) {
       return iqst;
     }
     if (!use_global_idx) {
@@ -626,7 +724,13 @@ LoomStatus Qwen4FlashModel::run_qsa_layer_v2_paged(const Qwen4LayerGpu& lg,
                                                    bool sparse_qsa,
                                                    bool use_global_idx,
                                                    bool sub_in_mxfp8_ready,
-                                                   bool mixed_sparse_qsa) {
+                                                   bool mixed_sparse_qsa,
+                                                   const int32_t* d_rope_pos,
+                                                   int32_t rope_pos_offset,
+                                                   const int32_t* d_mrope_pos3,
+                                                   int32_t mrope_grp_g0,
+                                                   int32_t mrope_grp_ng,
+                                                   const int32_t* d_grp_mrope_pos3) {
   const int32_t Hq = static_cast<int32_t>(cfg_.num_attention_heads);
   const int32_t Hkv = static_cast<int32_t>(cfg_.num_key_value_heads);
   const int32_t HD = static_cast<int32_t>(cfg_.head_dim);
@@ -640,6 +744,7 @@ LoomStatus Qwen4FlashModel::run_qsa_layer_v2_paged(const Qwen4LayerGpu& lg,
   const uint32_t fi = static_cast<uint32_t>(lg.full_idx);
   const int32_t ps = kv_pool_.page_size();
   const int32_t max_pps = kv_pool_.max_pages_per_seq();
+  const int32_t* eff_rope_pos = d_rope_pos ? d_rope_pos : d_pos;
 
   /* 1. Fused Q+gate, K, V, Indexer QK projection. */
   LoomStatus st_qkv = run_dense_linear_bf16(lg.qkv_idx_proj, scratch_.sub_in.ptr, T, scratch_.fused_proj.ptr,
@@ -650,9 +755,9 @@ LoomStatus Qwen4FlashModel::run_qsa_layer_v2_paged(const Qwen4LayerGpu& lg,
   const void* v_ptr = nullptr;
   const void* idx_qk_ptr = nullptr;
   bool idx_k_raw_scattered = false;
-  LoomStatus st_prep = qsa_prep_qkv_and_rope(qwen4_ops_, stream_, cfg_, lg, scratch_, unified_memory_, d_pos,
+  LoomStatus st_prep = qsa_prep_qkv_and_rope(qwen4_ops_, stream_, cfg_, lg, scratch_, unified_memory_, eff_rope_pos,
                                              d_slot_mapping, kv_pool_.idx_k_raw_pool_ptr(fi), sparse_qsa, T,
-                                             k_ptr, v_ptr, idx_qk_ptr, idx_k_raw_scattered);
+                                             k_ptr, v_ptr, idx_qk_ptr, idx_k_raw_scattered, d_mrope_pos3);
   if (st_prep != LOOM_OK) return st_prep;
 
   /* 2. Scatter K, V & raw indexer keys into fixed-address Two-Tier ShuttleKvPool (<0 -> padded no-op!). */
@@ -674,7 +779,50 @@ LoomStatus Qwen4FlashModel::run_qsa_layer_v2_paged(const Qwen4LayerGpu& lg,
   }
 
   /* 3. Always compress completed 4-token indexer groups eagerly on GPU (100% CUDA-Graph & batched safe!). */
-  if (loom::runtime::call_desc(qwen4_ops_->qsa_compress_groups_paged_bf16, stream_, LoomQsaCompressPagedDesc{.idx_k_raw_pool = kv_pool_.idx_k_raw_pool_ptr(fi), .k_norm_w_bf16 = lg.indexer_k_norm.ptr, .req_page_table = kv_pool_.d_req_page_table(), .req_slots = d_req_slots, .token_to_seq = d_tok_to_seq, .positions_dev = d_pos, .g0 = /*g0=*/0, .num_groups_or_tokens = T, .max_pages_per_seq = max_pps, .page_size = ps, .compress_ratio = R, .head_dim = IDX_D, .rotary_dim = ROT, .rope_theta = cfg_.rope_theta, .rope_pos_offset = 0, .eps = cfg_.rms_norm_eps, .idx_k_grp_pool = kv_pool_.idx_k_grp_pool_ptr(fi)}) != 0) {
+  if (d_grp_mrope_pos3 != nullptr) {
+    if (mrope_grp_ng > 0 &&
+        loom::runtime::call_desc(
+            qwen4_ops_->qsa_compress_groups_paged_mrope_bf16, stream_,
+            LoomQsaCompressPagedMropeDesc{
+                .idx_k_raw_pool = kv_pool_.idx_k_raw_pool_ptr(fi),
+                .k_norm_w_bf16 = lg.indexer_k_norm.ptr,
+                .req_page_table = kv_pool_.d_req_page_table(),
+                .req_slots = d_req_slots,
+                .grp_mrope_pos3_dev = d_grp_mrope_pos3,
+                .g0 = mrope_grp_g0,
+                .num_groups = mrope_grp_ng,
+                .max_pages_per_seq = max_pps,
+                .page_size = ps,
+                .compress_ratio = R,
+                .head_dim = IDX_D,
+                .rotary_dim = ROT,
+                .mrope_s1 = cfg_.mrope_section[1],
+                .mrope_s2 = cfg_.mrope_section[2],
+                .rope_theta = cfg_.rope_theta,
+                .eps = cfg_.rms_norm_eps,
+                .idx_k_grp_pool = kv_pool_.idx_k_grp_pool_ptr(fi)}) != 0) {
+      return LOOM_ERR_CUDA;
+    }
+  } else if (loom::runtime::call_desc(
+                 qwen4_ops_->qsa_compress_groups_paged_bf16, stream_,
+                 LoomQsaCompressPagedDesc{
+                     .idx_k_raw_pool = kv_pool_.idx_k_raw_pool_ptr(fi),
+                     .k_norm_w_bf16 = lg.indexer_k_norm.ptr,
+                     .req_page_table = kv_pool_.d_req_page_table(),
+                     .req_slots = d_req_slots,
+                     .token_to_seq = d_tok_to_seq,
+                     .positions_dev = d_pos,
+                     .g0 = /*g0=*/0,
+                     .num_groups_or_tokens = T,
+                     .max_pages_per_seq = max_pps,
+                     .page_size = ps,
+                     .compress_ratio = R,
+                     .head_dim = IDX_D,
+                     .rotary_dim = ROT,
+                     .rope_theta = cfg_.rope_theta,
+                     .rope_pos_offset = rope_pos_offset,
+                     .eps = cfg_.rms_norm_eps,
+                     .idx_k_grp_pool = kv_pool_.idx_k_grp_pool_ptr(fi)}) != 0) {
     return LOOM_ERR_CUDA;
   }
 
@@ -682,7 +830,7 @@ LoomStatus Qwen4FlashModel::run_qsa_layer_v2_paged(const Qwen4LayerGpu& lg,
   const int32_t* topk_ptr = nullptr;
   int32_t topk_w = 0;
   if (sparse_qsa) {
-    if (LoomStatus iqst = qsa_prep_idx_q(qwen4_ops_, stream_, cfg_, lg, scratch_, idx_qk_ptr, d_pos, T); iqst != LOOM_OK) {
+    if (LoomStatus iqst = qsa_prep_idx_q(qwen4_ops_, stream_, cfg_, lg, scratch_, idx_qk_ptr, eff_rope_pos, T, d_mrope_pos3); iqst != LOOM_OK) {
       return iqst;
     }
     const int32_t max_g = max_pps * (ps / R);
