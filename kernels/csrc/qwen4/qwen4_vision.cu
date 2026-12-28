@@ -117,7 +117,8 @@ __global__ void vit_gelu_bf16_kernel(
       const float clamped = fminf(fmaxf(inner, -20.0f), 20.0f);
       y = 0.5f * x * (1.0f + tanhf(clamped));
     } else {
-      y = 0.5f * x * (1.0f + erff(x * kInvSqrt2));
+      const float z = x * kInvSqrt2;
+      y = 0.5f * x * ((x < 0.0f) ? erfcf(-z) : (1.0f + erff(z)));
     }
     inout[idx] = __float2bfloat16_rn(y);
   }

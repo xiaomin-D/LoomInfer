@@ -2585,7 +2585,8 @@ int32_t metal_qwen4_vit_bidirectional_attn_bf16(void* stream, const void* q_bf16
                                                 const void* k_bf16, const void* v_bf16,
                                                 int32_t seq_len, int32_t num_heads,
                                                 int32_t head_dim, float scale, void* out_bf16) {
-  if (seq_len < 0 || num_heads <= 0 || head_dim <= 0 || head_dim > 256 || !std::isfinite(scale)) {
+  if (seq_len < 0 || num_heads <= 0 || num_heads > 65535 || head_dim <= 0 || head_dim > 256 ||
+      !std::isfinite(scale)) {
     return -1;
   }
   if (seq_len == 0) return 0;

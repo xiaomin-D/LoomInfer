@@ -735,7 +735,7 @@ LoomStatus Qwen4FlashModel::run_mtp_step(Qwen4SeqState& seq,
     if (eligible_mtp_graph && mtp_pos_offset_ != 0) {
       int32_t* h_rpos = io_slot + 128;
       for (int32_t i = 0; i < T; ++i) h_rpos[i] = start_pos + i + mtp_pos_offset_;
-      if (loom_cuda_memcpy_h2d(stream_, scratch_.mtp_rope_pos.ptr, h_rpos,
+      if (loom_cuda_memcpy_h2d(stream_, scratch_.shifted_rope_pos.ptr, h_rpos,
                                static_cast<size_t>(T) * sizeof(int32_t)) != 0) {
         return LOOM_ERR_CUDA;
       }
@@ -756,21 +756,8 @@ LoomStatus Qwen4FlashModel::run_mtp_step(Qwen4SeqState& seq,
   const bool mtp_need_mrope = seq.has_vision() && (start_pos < seq.aligned_vision_end(R_idx));
   const int32_t* mtp_d_mrope = nullptr;
   if (mtp_need_mrope) {
-    st = ensure_vision_mrope_scratch(T, 1);
+    st = upload_mrope_positions(seq, start_pos, T, mtp_pos_offset_, 1, mtp_d_mrope);
     if (st != LOOM_OK) return st;
-    host_mrope_positions_.resize(static_cast<size_t>(T) * 3ULL);
-    for (int32_t i = 0; i < T; ++i) {
-      int32_t p3[3];
-      seq.mrope_pos_for(start_pos + i, p3);
-      host_mrope_positions_[static_cast<size_t>(i) * 3ULL + 0] = p3[0] + mtp_pos_offset_;
-      host_mrope_positions_[static_cast<size_t>(i) * 3ULL + 1] = p3[1] + mtp_pos_offset_;
-      host_mrope_positions_[static_cast<size_t>(i) * 3ULL + 2] = p3[2] + mtp_pos_offset_;
-    }
-    if (loom_cuda_memcpy_h2d(stream_, scratch_.mrope_positions.ptr, host_mrope_positions_.data(),
-                             host_mrope_positions_.size() * sizeof(int32_t)) != 0) {
-      return LOOM_ERR_CUDA;
-    }
-    mtp_d_mrope = static_cast<const int32_t*>(scratch_.mrope_positions.ptr);
   }
   if (eligible_mtp_graph && sparse_mtp_qsa && seq.mtp_qsa_cache.num_compressed_groups < start_pos / R_idx) {
     st = compress_pending_qsa_groups(mtp_.layer, seq.mtp_qsa_cache, start_pos, eff_mtp_rope_offset,
@@ -785,24 +772,9 @@ LoomStatus Qwen4FlashModel::run_mtp_step(Qwen4SeqState& seq,
     }
     /* When prefill/sync spans visual placeholder tokens (`host_tokens[i]` is prompt position `start_pos + 1 + i`),
      * overlay the exact encoded visual embeddings so MTP QSA state stays aligned with the target backbone. */
-    if (seq.has_vision()) {
-      const int32_t tok_pos0 = start_pos + 1;
-      const int32_t tok_end = tok_pos0 + T;
-      for (const auto& sp : seq.vision_spans) {
-        if (sp.embeddings_bf16.empty()) continue;
-        const int32_t ov_beg = std::max(tok_pos0, sp.token_offset);
-        const int32_t ov_end = std::min(tok_end, sp.token_offset + sp.num_tokens);
-        if (ov_beg >= ov_end) continue;
-        const int32_t ov_n = ov_end - ov_beg;
-        const uint16_t* src_ptr =
-            sp.embeddings_bf16.data() + static_cast<size_t>(ov_beg - sp.token_offset) * static_cast<size_t>(D);
-        uint8_t* dst_ptr = static_cast<uint8_t*>(scratch_.mtp_emb_tmp.ptr) +
-                           static_cast<size_t>(ov_beg - tok_pos0) * static_cast<size_t>(D) * sizeof(uint16_t);
-        if (loom_cuda_memcpy_h2d(stream_, dst_ptr, src_ptr,
-                                 static_cast<size_t>(ov_n) * static_cast<size_t>(D) * sizeof(uint16_t)) != 0) {
-          return LOOM_ERR_CUDA;
-        }
-      }
+    if (LoomStatus ist = inject_vision_embeddings(seq, start_pos + 1, T, /*hc_mult=*/1, scratch_.mtp_emb_tmp.ptr);
+        ist != LOOM_OK) {
+      return ist;
     }
     if (qwen4_ops_->rmsnorm_plus1_bf16(stream_, scratch_.mtp_emb_tmp.ptr, mtp_.pre_fc_norm_embedding.ptr, T, D, 1, cfg_.rms_norm_eps, scratch_.mtp_emb_tmp.ptr) != 0 ||
         loom_cuda_gemm_bf16(stream_, scratch_.mtp_emb_tmp.ptr, mtp_.fc_embedding.ptr, nullptr,

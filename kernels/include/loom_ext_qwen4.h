@@ -478,7 +478,8 @@ typedef struct LoomExtQwen4Ops {
 
 #define LOOM_EXT_QWEN4_V1_BASE_SIZE \
   (offsetof(LoomExtQwen4Ops, hc_up_mix_fp8_splitk16_prequant_mxfp8_bf16) + sizeof(void*))
-#define LOOM_EXT_QWEN4_V2_VISION_SIZE sizeof(LoomExtQwen4Ops)
+#define LOOM_EXT_QWEN4_V2_VISION_SIZE \
+  (offsetof(LoomExtQwen4Ops, qsa_compress_groups_paged_mrope_bf16) + sizeof(void*))
 
 /* Returns static extension table on CUDA and Metal 4, or NULL on CPU-only stub. */
 LOOM_DEVICE_API const LoomExtQwen4Ops* loom_dev_get_ext_qwen4(void);

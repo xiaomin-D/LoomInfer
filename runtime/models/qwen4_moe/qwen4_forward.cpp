@@ -230,11 +230,7 @@ LoomStatus Qwen4FlashModel::forward_tokens(Qwen4SeqState& seq,
     }
     seq.seq_len = new_seq_len;
     seq.token_history.insert(seq.token_history.end(), host_token_ids, host_token_ids + T);
-    const int32_t vision_consumed =
-        (mtp_.enabled && !seq.mtp_disabled_for_long_ctx)
-            ? std::min<int32_t>(seq.seq_len, seq.mtp_seq_len + 1)
-            : seq.seq_len;
-    seq.release_consumed_vision_embeddings(vision_consumed);
+    seq.release_consumed_vision_embeddings();
     if (emit_next_token && out_next_token) *out_next_token = sampled_tok;
     mutated = false;
     return LOOM_OK;
@@ -610,6 +606,7 @@ LoomStatus Qwen4FlashModel::run_batched_decode_v2(const std::vector<Qwen4SeqStat
   bool all_greedy = true;
   for (int32_t b = 0; b < B_actual; ++b) {
     auto& seq = *batch_seqs[static_cast<size_t>(b)];
+    if (seq.has_vision()) return LOOM_ERR_INVALID_ARG;
     const int32_t pos = seq.seq_len;
     const int32_t phys_p = kv_pool_.logical_to_phys_page(seq.kv_req_slot, pos / ps);
     if (phys_p <= 0) return LOOM_ERR_CUDA;
@@ -696,7 +693,7 @@ LoomStatus Qwen4FlashModel::run_batched_decode_v2(const std::vector<Qwen4SeqStat
     break; /* Single PLE layer buffer; avoids double-advancing ple_prev_tokens */
   }
 
-  /* 3. Pre-reserve token_history (zero-alloc commit) & single 1.5 KiB metadata H2D upload. */
+  /* 3. Pre-reserve token_history (zero-alloc commit) & single 1.8 KiB metadata H2D upload. */
   for (int32_t b = 0; b < B_actual; ++b) {
     reserve_token_history(batch_seqs[static_cast<size_t>(b)]->token_history, 1u);
   }

@@ -485,12 +485,12 @@ LoomStatus Qwen4FlashModel::run_qsa_layer(const Qwen4LayerGpu& lg,
     if (!graph_mode) {
       host_rope_positions_.resize(static_cast<size_t>(T));
       for (int32_t i = 0; i < T; ++i) host_rope_positions_[static_cast<size_t>(i)] = start_pos + i + rope_pos_offset;
-      if (loom_cuda_memcpy_h2d(stream_, scratch_.mtp_rope_pos.ptr, host_rope_positions_.data(),
+      if (loom_cuda_memcpy_h2d(stream_, scratch_.shifted_rope_pos.ptr, host_rope_positions_.data(),
                                static_cast<size_t>(T) * sizeof(int32_t)) != 0) {
         return LOOM_ERR_CUDA;
       }
     }
-    d_rope_pos = static_cast<const int32_t*>(scratch_.mtp_rope_pos.ptr);
+    d_rope_pos = static_cast<const int32_t*>(scratch_.shifted_rope_pos.ptr);
   }
 
   /* 1. Single fused Q+gate, K, V, Indexer QK projection (eliminates 3 dispatches per QSA layer!). */

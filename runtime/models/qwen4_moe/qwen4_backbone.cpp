@@ -271,7 +271,7 @@ LoomStatus Qwen4FlashModel::run_backbone_v2_single(Qwen4SeqState& seq,
       (((start_pos + T) / R > smem_max_groups) ||
        (loom_device_backend_kind() == LOOM_DEVICE_BACKEND_CUDA && scratch_.idx_keys_global.ptr != nullptr));
 
-  /* Plan step metadata into ONE 1.5 KiB LoomStepMeta upload (ZERO per-sequence graph pointers!). */
+  /* Plan step metadata into ONE 1.8 KiB LoomStepMeta upload (ZERO per-sequence graph pointers!). */
   runtime::LoomStepMeta meta{};
   meta.clear_to_sink();
   for (int32_t i = 0; i < T; ++i) {
@@ -727,7 +727,7 @@ LoomStatus Qwen4FlashModel::run_backbone_tokens(Qwen4SeqState& seq,
     return LOOM_ERR_CUDA;
   }
   if (seq.has_vision()) {
-    if (LoomStatus ist = inject_vision_embeddings(seq, start_pos, T); ist != LOOM_OK) {
+    if (LoomStatus ist = inject_vision_embeddings(seq, start_pos, T, HC, scratch_.h.ptr); ist != LOOM_OK) {
       abort_ple();
       return ist;
     }
@@ -755,20 +755,10 @@ LoomStatus Qwen4FlashModel::run_backbone_tokens(Qwen4SeqState& seq,
   if (eager_need_mrope) {
     v2_grp_g0 = start_pos / eager_R;
     v2_grp_ng = (start_pos + T) / eager_R - v2_grp_g0;
-    if (LoomStatus mst = ensure_vision_mrope_scratch(T, std::max<int32_t>(1, v2_grp_ng)); mst != LOOM_OK) {
+    if (LoomStatus mst = upload_mrope_positions(seq, start_pos, T, 0, v2_grp_ng, eager_d_mrope); mst != LOOM_OK) {
       abort_ple();
       return mst;
     }
-    host_mrope_positions_.resize(static_cast<size_t>(T) * 3ULL);
-    for (int32_t i = 0; i < T; ++i) {
-      seq.mrope_pos_for(start_pos + i, host_mrope_positions_.data() + static_cast<size_t>(i) * 3ULL);
-    }
-    if (loom_cuda_memcpy_h2d(stream_, scratch_.mrope_positions.ptr, host_mrope_positions_.data(),
-                             host_mrope_positions_.size() * sizeof(int32_t)) != 0) {
-      abort_ple();
-      return LOOM_ERR_CUDA;
-    }
-    eager_d_mrope = static_cast<const int32_t*>(scratch_.mrope_positions.ptr);
     if (eager_v2_paged) {
       if (v2_grp_ng > 0) {
         host_grp_mrope_positions_.resize(static_cast<size_t>(v2_grp_ng) * 3ULL);
@@ -787,12 +777,12 @@ LoomStatus Qwen4FlashModel::run_backbone_tokens(Qwen4SeqState& seq,
   } else if (eager_v2_paged && eager_rope_offset != 0) {
     host_rope_positions_.resize(static_cast<size_t>(T));
     for (int32_t i = 0; i < T; ++i) host_rope_positions_[static_cast<size_t>(i)] = start_pos + i + eager_rope_offset;
-    if (loom_cuda_memcpy_h2d(stream_, scratch_.mtp_rope_pos.ptr, host_rope_positions_.data(),
+    if (loom_cuda_memcpy_h2d(stream_, scratch_.shifted_rope_pos.ptr, host_rope_positions_.data(),
                              static_cast<size_t>(T) * sizeof(int32_t)) != 0) {
       abort_ple();
       return LOOM_ERR_CUDA;
     }
-    eager_d_rope = static_cast<const int32_t*>(scratch_.mtp_rope_pos.ptr);
+    eager_d_rope = static_cast<const int32_t*>(scratch_.shifted_rope_pos.ptr);
   }
   if (eager_v2_paged) {
     const int32_t ps = kv_pool_.page_size();

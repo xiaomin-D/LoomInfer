@@ -36,7 +36,6 @@ struct Qwen4VisionConfig {
   int32_t vision_start_token_id = -1;
   int32_t vision_end_token_id = -1;
   int32_t image_token_id = -1;
-  int32_t video_token_id = -1;
 
   int32_t num_grid_per_side() const {
     if (num_position_embeddings <= 0) return 0;
@@ -107,6 +106,7 @@ class Qwen4VisionEncoder {
                                     std::vector<float>& out_cos_f32,
                                     std::vector<float>& out_sin_f32);
 
+  static uint64_t estimate_host_weight_bytes(const Qwen4VisionConfig& cfg);
   uint64_t estimate_transient_vram_bytes(const Qwen4VisionImageGeometry& geom) const;
 
   /* Validate and copy all 333 BF16 `model.visual.*` tensors into Host RAM (0 B permanent VRAM). */

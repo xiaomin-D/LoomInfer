@@ -286,6 +286,24 @@ bool Qwen4VisionEncoder::build_rot_pos_emb_f32(const Qwen4VisionImageGeometry& g
   return true;
 }
 
+uint64_t Qwen4VisionEncoder::estimate_host_weight_bytes(const Qwen4VisionConfig& cfg) {
+  if (!validate_config(cfg)) return 0ULL;
+  const uint64_t D = static_cast<uint64_t>(cfg.hidden_size);
+  const uint64_t I = static_cast<uint64_t>(cfg.intermediate_size);
+  const uint64_t patch_in = static_cast<uint64_t>(cfg.in_channels) *
+                            static_cast<uint64_t>(cfg.temporal_patch_size) *
+                            static_cast<uint64_t>(cfg.patch_size) * static_cast<uint64_t>(cfg.patch_size);
+  const uint64_t merge_in = static_cast<uint64_t>(cfg.merge_in_dim_i64());
+  const uint64_t D_out = static_cast<uint64_t>(cfg.out_hidden_size);
+  const uint64_t patch_elems = D * patch_in + D;
+  const uint64_t pos_elems = static_cast<uint64_t>(cfg.num_position_embeddings) * D;
+  /* Per block: norm1 (2D) + qkv (3D^2 + 3D) + proj (D^2 + D) + norm2 (2D) + fc1 (I*D + I) + fc2 (D*I + D) */
+  const uint64_t block_elems = 4ULL * D * D + 2ULL * D * I + 9ULL * D + I;
+  const uint64_t merger_elems = 2ULL * D + merge_in * merge_in + merge_in + D_out * merge_in + D_out;
+  const uint64_t total_elems = patch_elems + pos_elems + static_cast<uint64_t>(cfg.depth) * block_elems + merger_elems;
+  return total_elems * sizeof(uint16_t) + (32ULL << 20); /* +32 MiB alignment/overhead margin */
+}
+
 uint64_t Qwen4VisionEncoder::estimate_transient_vram_bytes(const Qwen4VisionImageGeometry& geom) const {
   const uint64_t N = static_cast<uint64_t>(std::max<int32_t>(1, geom.grid_h)) *
                      static_cast<uint64_t>(std::max<int32_t>(1, geom.grid_w));
@@ -583,18 +601,8 @@ LoomStatus Qwen4VisionEncoder::encode_image(void* stream,
     void* d_k = dev_off(d_work_b.ptr, hidden_bytes);
     void* d_v = dev_off(d_work_b.ptr, 2ULL * hidden_bytes);
 
-    constexpr size_t kSmallStagingMaxBlob = 1ULL << 20;
-    constexpr size_t kSmallStagingFlushThreshold = 2ULL << 20;
-    size_t small_staged_bytes = 0;
     for (int32_t l = 0; l < cfg_.depth; ++l) {
       const auto& blob = block_blobs_[static_cast<size_t>(l)];
-      if (blob.size() <= kSmallStagingMaxBlob) {
-        if (small_staged_bytes + blob.size() > kSmallStagingFlushThreshold) {
-          if (loom_cuda_stream_sync(stream) != 0) return LOOM_ERR_CUDA;
-          small_staged_bytes = 0;
-        }
-        small_staged_bytes += blob.size();
-      }
       if (loom_cuda_memcpy_h2d(stream, d_block.ptr, blob.data(), blob.size()) != 0) {
         return LOOM_ERR_CUDA;
       }

@@ -98,7 +98,6 @@ struct Qwen4Config {
   vision::Qwen4VisionConfig vision_cfg{};
   bool has_vision = false;
   int32_t mrope_section[3] = {11, 11, 10};
-  bool mrope_interleaved = true;
 
   uint32_t hc_hidden_size() const { return hc_count * hidden_size; }
   uint32_t linear_key_dim() const { return linear_num_key_heads * linear_key_head_dim; }
@@ -499,10 +498,9 @@ struct Qwen4SeqState {
     out_pos3[1] = p;
     out_pos3[2] = p;
   }
-  void release_consumed_vision_embeddings(int32_t consumed_up_to = -1) {
-    const int32_t limit = (consumed_up_to >= 0) ? consumed_up_to : seq_len;
+  void release_consumed_vision_embeddings() {
     for (auto& sp : vision_spans) {
-      if (!sp.embeddings_bf16.empty() && limit >= sp.token_offset + sp.num_tokens) {
+      if (!sp.embeddings_bf16.empty() && seq_len >= sp.token_offset + sp.num_tokens) {
         sp.embeddings_bf16.clear();
         sp.embeddings_bf16.shrink_to_fit();
       }
@@ -733,7 +731,7 @@ struct Qwen4Scratch {
   DevBuf mtp_h_in;      /* BF16 [T, 4*D] */
   DevBuf mtp_zero_inj;  /* BF16 [T, 4] all-zeros (2*sigmoid(0)=1.0 broadcast add) */
   DevBuf mtp_step_h;    /* BF16 [1, 4*D] working hidden for autoregressive MTP chain */
-  DevBuf mtp_rope_pos;  /* I32  [T] optional shifted RoPE positions when mtp_pos_offset_ != 0 */
+  DevBuf shifted_rope_pos;  /* I32  [T] shifted 1D RoPE positions (MTP pos_offset and/or vision mrope_position_delta) */
 
   /* Official DFlash2 (+ Candidate Selector) scratch */
   DevBuf dflash2_aux_h;         /* BF16 [T, 5*D] captured target hidden features */
@@ -871,7 +869,17 @@ class Qwen4FlashModel final : public ILoomModel {
                                    int32_t T,
                                    bool is_prefill,
                                    bool emit_next) const;
-  LoomStatus inject_vision_embeddings(const Qwen4SeqState& seq, int32_t pos0, int32_t T);
+  LoomStatus inject_vision_embeddings(const Qwen4SeqState& seq,
+                                      int32_t pos0,
+                                      int32_t T,
+                                      int32_t hc_mult,
+                                      void* dst_ptr);
+  LoomStatus upload_mrope_positions(const Qwen4SeqState& seq,
+                                    int32_t start_pos,
+                                    int32_t T,
+                                    int32_t pos_extra,
+                                    int32_t min_grp_cap,
+                                    const int32_t*& out_d_mrope);
   LoomStatus ensure_idx_keys_global(size_t num_u32);
   bool ensure_qsa_l1_stage(int32_t max_groups, int32_t topk_w, bool fp8_kv, int32_t* out_sub_t);
   void release_qsa_l1_stage();

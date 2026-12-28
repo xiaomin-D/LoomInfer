@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -297,8 +298,7 @@ bool test_validate_config() {
   {
     Qwen4VisionConfig bad = good;
     bad.hidden_size = 1000;
-    bad.num_heads = 10; /* head_dim=100 OK, try 1000/8=125 not div by 4 */
-    bad.num_heads = 8;
+    bad.num_heads = 8; /* head_dim = 125, not divisible by 4 */
     if (!check(!Qwen4VisionEncoder::validate_config(bad), "reject head_dim % 4 != 0")) return false;
   }
   {
@@ -388,6 +388,35 @@ bool test_mrope_geometry_and_aligned_end() {
              "release_consumed_vision_embeddings frees sp0 only at seq_len=12")) {
     return false;
   }
+  /* Verify MTP chunk-boundary span overlap math (MTP token[i] sits at prompt pos `start_pos + 1 + i`):
+   * - Chunk 0 [0..17] (T_chunk=18): MTP covers start_pos=0, T_mtp=17 -> tok_pos [1..18), overlapping sp1 [15..21)
+   *   at [15..18) (3 rows: sp1 rows 0..2, dst rows 14..16), while sp1 stays alive because seq_len(18) < 21.
+   * - Chunk 1 boundary MTP step at start_pos=17, T_mtp=1 -> tok_pos [18..19), overlapping sp1 row 3 at dst row 0.
+   * - Chunk 1 main MTP step at start_pos=18, T_mtp=5 -> tok_pos [19..24), overlapping sp1 rows 4..5 at dst rows 0..1. */
+  auto check_mtp_overlap = [&](int32_t mtp_start, int32_t mtp_T, int32_t exp_src_row, int32_t exp_dst_row,
+                               int32_t exp_n, const char* tag) -> bool {
+    const int32_t tok_pos0 = mtp_start + 1;
+    const int32_t tok_end = tok_pos0 + mtp_T;
+    const auto& sp = seq.vision_spans[1];
+    const int32_t ov_beg = std::max(tok_pos0, sp.token_offset);
+    const int32_t ov_end = std::min(tok_end, sp.token_offset + sp.num_tokens);
+    const int32_t got_n = std::max<int32_t>(0, ov_end - ov_beg);
+    return check(got_n == exp_n && (exp_n == 0 || (ov_beg - sp.token_offset == exp_src_row &&
+                                                   ov_beg - tok_pos0 == exp_dst_row)),
+                 tag);
+  };
+  if (!check_mtp_overlap(0, 17, 0, 14, 3, "MTP chunk 0 partial overlap with sp1") ||
+      !check_mtp_overlap(17, 1, 3, 0, 1, "MTP chunk 1 boundary single-token overlap with sp1") ||
+      !check_mtp_overlap(18, 5, 4, 0, 2, "MTP chunk 1 tail overlap with sp1") ||
+      !check_mtp_overlap(21, 4, 0, 0, 0, "MTP post-vision decode has zero vision overlap")) {
+    return false;
+  }
+  seq.seq_len = 18;
+  seq.release_consumed_vision_embeddings();
+  if (!check(!seq.vision_spans[1].embeddings_bf16.empty(),
+             "sp1 remains retained across chunk boundary when seq_len(18) < sp1_end(21)")) {
+    return false;
+  }
   seq.seq_len = 21;
   seq.release_consumed_vision_embeddings();
   if (!check(seq.vision_spans[1].embeddings_bf16.empty(),
@@ -399,9 +428,10 @@ bool test_mrope_geometry_and_aligned_end() {
 
 /* ============================================================================
  * 2. Live Dual-Platform GPU Kernel Parity Tests (CUDA SM120 & Apple Metal 4)
+ *    Returns: 0 = pass, 77 = skip (no GPU & LOOM_REQUIRE_GPU != 1), 1 = fail.
  * ============================================================================ */
 
-bool test_gpu_kernels() {
+int test_gpu_kernels() {
   LoomCudaDeviceInfo info{};
   const LoomExtQwen4Ops* ops = loom_dev_get_ext_qwen4();
   if (loom_cuda_probe_device(0, &info) != 0 || !ops) {
@@ -409,10 +439,10 @@ bool test_gpu_kernels() {
     if (req && std::strcmp(req, "1") == 0) {
       std::fprintf(stderr, "FAIL: No GPU available (LOOM_REQUIRE_GPU=1)\n");
       ++g_fail;
-      return false;
+      return 1;
     }
     std::printf("[SKIP] test_qwen4_vision GPU parity: no GPU available (backend=%d)\n", loom_device_backend_kind());
-    return true;
+    return 77;
   }
 
   std::printf("[Test][qwen4_vision] GPU parity on %s (backend=%d)\n", info.name, loom_device_backend_kind());
@@ -427,11 +457,11 @@ bool test_gpu_kernels() {
                  ops->qsa_compress_groups_mrope_bf16 != nullptr &&
                  ops->qsa_compress_groups_paged_mrope_bf16 != nullptr,
              "LoomExtQwen4Ops V2 vision table populated")) {
-    return false;
+    return 1;
   }
 
   void* stream = nullptr;
-  if (!check(loom_cuda_stream_create(&stream) == 0 && stream != nullptr, "create stream")) return false;
+  if (!check(loom_cuda_stream_create(&stream) == 0 && stream != nullptr, "create stream")) return 1;
 
   /* 2.1 vit_add_pos_embed_qwen4_bf16 */
   {
@@ -447,7 +477,7 @@ bool test_gpu_kernels() {
     if (!check(ops->vit_add_pos_embed_qwen4_bf16(stream, d_patches.ptr, d_table.ptr, S, GH, GW, M, D) == 0,
                "vit_add_pos_embed_qwen4_bf16 exec")) {
       loom_cuda_stream_destroy(stream);
-      return false;
+      return 1;
     }
     std::vector<uint16_t> h_got(N * D);
     loom_cuda_memcpy_d2h(stream, h_got.data(), d_patches.ptr, h_got.size() * 2u);
@@ -500,7 +530,7 @@ bool test_gpu_kernels() {
                                          ROWS, D, eps, dout.ptr) == 0,
                  "vit_layernorm_bf16 exec")) {
         loom_cuda_stream_destroy(stream);
-        return false;
+        return 1;
       }
       std::vector<uint16_t> hgot(ROWS * D);
       loom_cuda_memcpy_d2h(stream, hgot.data(), dout.ptr, hgot.size() * 2u);
@@ -525,7 +555,7 @@ bool test_gpu_kernels() {
     }
   }
 
-  /* 2.3 vit_gelu_bf16 (approx_tanh=1 and approx_tanh=0) */
+  /* 2.3 vit_gelu_bf16: approx_tanh=1 (513 pts) + exhaustive approx_tanh=0 across 64,770 non-FTZ BF16 inputs */
   {
     const int32_t N = 513;
     std::vector<uint16_t> hin(N);
@@ -533,29 +563,34 @@ bool test_gpu_kernels() {
       const float x = -10.0f + 20.0f * static_cast<float>(i) / static_cast<float>(N - 1);
       hin[i] = f32_to_bf16_rn_host(x);
     }
-    for (int32_t approx : {1, 0}) {
+    {
       DevBuf d;
       d.upload(hin.data(), hin.size() * 2u);
-      if (!check(ops->vit_gelu_bf16(stream, d.ptr, N, approx) == 0, "vit_gelu_bf16 exec")) {
+      if (!check(ops->vit_gelu_bf16(stream, d.ptr, N, 1) == 0, "vit_gelu_bf16 tanh exec")) {
         loom_cuda_stream_destroy(stream);
-        return false;
+        return 1;
       }
       std::vector<uint16_t> hgot(N);
-      loom_cuda_memcpy_d2h(stream, hgot.data(), d.ptr, hgot.size() * 2u);
-      loom_cuda_stream_sync(stream);
+      if (!check(loom_cuda_memcpy_d2h(stream, hgot.data(), d.ptr, hgot.size() * 2u) == 0 &&
+                     loom_cuda_stream_sync(stream) == 0,
+                 "vit_gelu_bf16 tanh D2H + sync")) {
+        loom_cuda_stream_destroy(stream);
+        return 1;
+      }
       for (int32_t i = 0; i < N; ++i) {
         const float x = bf16_to_f32_host(hin[i]);
-        const float ref = approx
-                              ? (0.5f * x * (1.0f + std::tanh(0.79788456080286535588f * (x + 0.044715f * x * x * x))))
-                              : (0.5f * x * (1.0f + std::erf(x * 0.70710678118654752440f)));
+        const float ref =
+            0.5f * x * (1.0f + std::tanh(0.79788456080286535588f * (x + 0.044715f * x * x * x)));
         const float tol = std::max(2e-2f, std::fabs(ref) * 2e-2f);
-        check_close(approx ? "vit_gelu_tanh" : "vit_gelu_erf", bf16_to_f32_host(hgot[i]), ref, tol);
+        check_close("vit_gelu_tanh", bf16_to_f32_host(hgot[i]), ref, tol);
       }
     }
 
-    /* Exhaustive 0-ULP check on exact erf GELU across ALL 65,026 normal + zero finite BF16 inputs! */
+    /* Exhaustive check on exact erf GELU across all 64,770 non-FTZ normal + zero finite BF16 inputs
+     * against cancellation-free IEEE FP64 reference (0.5 * x * erfc(-x/sqrt(2)) for x < 0):
+     * 0-ULP everywhere on both CUDA SM120 and Apple Metal 4! */
     std::vector<uint16_t> all_bf16;
-    all_bf16.reserve(65026);
+    all_bf16.reserve(64770);
     for (uint32_t b = 0; b < 65536u; ++b) {
       const uint32_t exp_bits = b & 0x7F80u;
       if (exp_bits == 0x7F80u) continue;                      /* skip Inf/NaN */
@@ -571,15 +606,17 @@ bool test_gpu_kernels() {
                    loom_cuda_stream_sync(stream) == 0,
                "vit_gelu_bf16 exhaustive erf exec")) {
       loom_cuda_stream_destroy(stream);
-      return false;
+      return 1;
     }
     int erf_ulp_bad = 0;
     for (size_t i = 0; i < all_bf16.size(); ++i) {
       const float x = bf16_to_f32_host(all_bf16[i]);
-      const float ref = 0.5f * x * (1.0f + std::erff(x * 0.70710678118654752440f));
+      const double xd = static_cast<double>(x);
+      const double zd = xd * 0.70710678118654752440;
+      const float ref = static_cast<float>(0.5 * xd * ((xd < 0.0) ? std::erfc(-zd) : (1.0 + std::erf(zd))));
       const uint16_t exp_u16 = f32_to_bf16_rn_host(ref);
-      /* Skip subnormal BF16 outputs (<1.18e-38) which flush to zero on GPU FTZ hardware. */
-      if ((exp_u16 & 0x7F80u) == 0u && (exp_u16 & 0x007Fu) != 0u) continue;
+      /* Skip outputs where output or intermediate erfc(|z|) is subnormal (<1e-36, GPU FTZ). */
+      if (ref != 0.0f && std::fabs(ref) < 1e-36f) continue;
       if (hgot_all[i] != exp_u16) {
         if (++erf_ulp_bad <= 5) {
           std::fprintf(stderr, "FAIL [vit_gelu_erf_0ulp]: x=%.6f got=0x%04x exp=0x%04x\n",
@@ -587,9 +624,49 @@ bool test_gpu_kernels() {
         }
       }
     }
-    if (!check(erf_ulp_bad == 0, "vit_gelu_bf16 exact erf 0-ULP across all normal finite BF16 inputs")) {
+    if (!check(erf_ulp_bad == 0, "vit_gelu_bf16 exact erf 0-ULP across all 64,770 non-FTZ finite BF16 inputs")) {
       loom_cuda_stream_destroy(stream);
-      return false;
+      return 1;
+    }
+
+    /* Staged H2D wrap-around regression: queue 24 x 256 KiB (= 6 MiB > Metal 4 MiB staging ring)
+     * into ONE active GPU stream before syncing, ensuring earlier staged blits are never clobbered! */
+    {
+      constexpr int32_t kChunks = 24;
+      constexpr size_t kChunkBytes = 256ULL * 1024ULL;
+      DevBuf d_wrap;
+      d_wrap.alloc(static_cast<size_t>(kChunks) * kChunkBytes);
+      /* Enqueue a tiny GPU op first so the Metal command buffer is active when H2D copies arrive. */
+      if (!check(ops->vit_gelu_bf16(stream, d_wrap.ptr, 16, 1) == 0, "prime active GPU stream for staging test")) {
+        loom_cuda_stream_destroy(stream);
+        return 1;
+      }
+      std::vector<uint8_t> h_pat(kChunkBytes);
+      for (int32_t c = 0; c < kChunks; ++c) {
+        std::memset(h_pat.data(), static_cast<int>(0x20 + c), kChunkBytes);
+        if (!check(loom_cuda_memcpy_h2d(stream, static_cast<uint8_t*>(d_wrap.ptr) + static_cast<size_t>(c) * kChunkBytes,
+                                        h_pat.data(), kChunkBytes) == 0,
+                   "queued 256 KiB H2D copy")) {
+          loom_cuda_stream_destroy(stream);
+          return 1;
+        }
+      }
+      std::vector<uint8_t> h_verify(static_cast<size_t>(kChunks) * kChunkBytes);
+      if (!check(loom_cuda_memcpy_d2h(stream, h_verify.data(), d_wrap.ptr, h_verify.size()) == 0 &&
+                     loom_cuda_stream_sync(stream) == 0,
+                 "staged H2D wrap-around D2H + sync")) {
+        loom_cuda_stream_destroy(stream);
+        return 1;
+      }
+      for (int32_t c = 0; c < kChunks; ++c) {
+        const uint8_t exp_b = static_cast<uint8_t>(0x20 + c);
+        const uint8_t* p = h_verify.data() + static_cast<size_t>(c) * kChunkBytes;
+        if (!check(p[0] == exp_b && p[kChunkBytes / 2] == exp_b && p[kChunkBytes - 1] == exp_b,
+                   "staged H2D >4 MiB wrap-around preserves every queued chunk")) {
+          loom_cuda_stream_destroy(stream);
+          return 1;
+        }
+      }
     }
 
     /* Empty-workload no-op & invalid-parameter parity across CUDA & Metal. */
@@ -607,7 +684,7 @@ bool test_gpu_kernels() {
                    ops->vit_bidirectional_attn_bf16(stream, dall.ptr, dall.ptr, dall.ptr, 1, 1, 16, inf_f, dall.ptr) != 0,
                "reject non-positive/non-finite eps and non-finite attn scale")) {
       loom_cuda_stream_destroy(stream);
-      return false;
+      return 1;
     }
   }
 
@@ -635,7 +712,7 @@ bool test_gpu_kernels() {
                                               dq.ptr, dk.ptr, dv.ptr) == 0,
                "vit_qkv_split_rope2d_bf16 exec")) {
       loom_cuda_stream_destroy(stream);
-      return false;
+      return 1;
     }
     std::vector<uint16_t> hq(N * hd), hk(N * hd), hv(N * hd);
     loom_cuda_memcpy_d2h(stream, hq.data(), dq.ptr, hq.size() * 2u);
@@ -663,7 +740,7 @@ bool test_gpu_kernels() {
                          hv[dst_base + j + HALF] == hqkv[src_base + 2u * hd + j + HALF],
                      "vit_rope2d_v exact copy")) {
             loom_cuda_stream_destroy(stream);
-            return false;
+            return 1;
           }
         }
       }
@@ -690,7 +767,7 @@ bool test_gpu_kernels() {
     if (!check(ops->vit_bidirectional_attn_bf16(stream, dq.ptr, dk.ptr, dv.ptr, N, H, D, scale, dout.ptr) == 0,
                "vit_bidirectional_attn_bf16 exec")) {
       loom_cuda_stream_destroy(stream);
-      return false;
+      return 1;
     }
     std::vector<uint16_t> hgot(total);
     loom_cuda_memcpy_d2h(stream, hgot.data(), dout.ptr, total * 2u);
@@ -749,7 +826,7 @@ bool test_gpu_kernels() {
                                                  T, H, D, ROT, S1, S2, theta) == 0,
                "rope_neox_partial_mrope_bf16 exec")) {
       loom_cuda_stream_destroy(stream);
-      return false;
+      return 1;
     }
     std::vector<uint16_t> hgot(hx.size());
     loom_cuda_memcpy_d2h(stream, hgot.data(), dx.ptr, hgot.size() * 2u);
@@ -769,7 +846,7 @@ bool test_gpu_kernels() {
         for (int32_t d = ROT; d < D; ++d) {
           if (!check(hgot[base + d] == hx[base + d], "mrope passthrough dims bit-exact")) {
             loom_cuda_stream_destroy(stream);
-            return false;
+            return 1;
           }
         }
       }
@@ -794,7 +871,7 @@ bool test_gpu_kernels() {
                                                      T, H, D, ROT, S1, S2, theta) == 0,
                "rope 1D vs MRoPE exec")) {
       loom_cuda_stream_destroy(stream);
-      return false;
+      return 1;
     }
     std::vector<uint16_t> h1(hx.size()), h3(hx.size());
     loom_cuda_memcpy_d2h(stream, h1.data(), dx1.ptr, h1.size() * 2u);
@@ -802,7 +879,7 @@ bool test_gpu_kernels() {
     loom_cuda_stream_sync(stream);
     if (!check(h1 == h3, "rope_neox_partial_mrope 0-ULP bit-exact parity with 1D rope")) {
       loom_cuda_stream_destroy(stream);
-      return false;
+      return 1;
     }
   }
 
@@ -863,7 +940,7 @@ bool test_gpu_kernels() {
                          }) == 0,
                "qsa_qkv_prep_mrope_bf16 exec")) {
       loom_cuda_stream_destroy(stream);
-      return false;
+      return 1;
     }
 
     std::vector<uint16_t> hq(T * Q_DIM), hg(T * Q_DIM), hk(T * KV_DIM), hv(T * KV_DIM), hidx(T * IDX_QK),
@@ -911,7 +988,7 @@ bool test_gpu_kernels() {
           if (!check(hg[(static_cast<size_t>(t) * Hq + h) * HD + d] == row[static_cast<size_t>(h) * (2 * HD) + HD + d],
                      "qsa_prep_mrope gate exact")) {
             loom_cuda_stream_destroy(stream);
-            return false;
+            return 1;
           }
         }
       }
@@ -925,7 +1002,7 @@ bool test_gpu_kernels() {
                          row[2 * Q_DIM + KV_DIM + static_cast<size_t>(h) * HD + d],
                      "qsa_prep_mrope v exact")) {
             loom_cuda_stream_destroy(stream);
-            return false;
+            return 1;
           }
         }
       }
@@ -933,13 +1010,13 @@ bool test_gpu_kernels() {
         const uint16_t exp = row[2 * Q_DIM + 2 * KV_DIM + c];
         if (!check(hidx[static_cast<size_t>(t) * IDX_QK + c] == exp, "qsa_prep_mrope idx_qk exact")) {
           loom_cuda_stream_destroy(stream);
-          return false;
+          return 1;
         }
         if (c >= IDX_Q) {
           if (!check(hraw[static_cast<size_t>(h_slots[t]) * IDX_D + (c - IDX_Q)] == exp,
                      "qsa_prep_mrope idx_k_raw scatter exact")) {
             loom_cuda_stream_destroy(stream);
-            return false;
+            return 1;
           }
         }
       }
@@ -996,7 +1073,7 @@ bool test_gpu_kernels() {
                                                   .v_out_bf16 = dv.ptr}) == 0,
                "qsa_qkv_prep 1D vs MRoPE exec")) {
       loom_cuda_stream_destroy(stream);
-      return false;
+      return 1;
     }
     std::vector<uint16_t> hq1(T * Q_DIM), hk1(T * KV_DIM);
     loom_cuda_memcpy_d2h(stream, hq1.data(), dq1.ptr, hq1.size() * 2u);
@@ -1006,7 +1083,7 @@ bool test_gpu_kernels() {
     loom_cuda_stream_sync(stream);
     if (!check(hq == hq1 && hk == hk1, "qsa_qkv_prep_mrope 0-ULP bit-exact parity with 1D qsa_qkv_prep")) {
       loom_cuda_stream_destroy(stream);
-      return false;
+      return 1;
     }
   }
 
@@ -1068,7 +1145,7 @@ bool test_gpu_kernels() {
                                                    G0, NG, R, D, ROT, S1, S2, theta, eps, 0, dgrp.ptr) == 0,
                "qsa_compress_groups_mrope_bf16 exec")) {
       loom_cuda_stream_destroy(stream);
-      return false;
+      return 1;
     }
     std::vector<uint16_t> hgrp(static_cast<size_t>(G0 + NG) * D);
     loom_cuda_memcpy_d2h(stream, hgrp.data(), dgrp.ptr, hgrp.size() * 2u);
@@ -1123,7 +1200,7 @@ bool test_gpu_kernels() {
                          }) == 0,
                "qsa_compress_groups_paged_mrope_bf16 exec")) {
       loom_cuda_stream_destroy(stream);
-      return false;
+      return 1;
     }
     std::vector<uint16_t> hgrp_pool(static_cast<size_t>(NUM_PHYS_PAGES) * GPP * D);
     loom_cuda_memcpy_d2h(stream, hgrp_pool.data(), dgrp_pool.ptr, hgrp_pool.size() * 2u);
@@ -1138,7 +1215,7 @@ bool test_gpu_kernels() {
       if (!check(std::memcmp(hgrp.data() + src_off, hgrp_pool.data() + dst_off, static_cast<size_t>(D) * 2u) == 0,
                  "qsa_compress_groups_paged_mrope 0-ULP parity vs contiguous mrope")) {
         loom_cuda_stream_destroy(stream);
-        return false;
+        return 1;
       }
     }
 
@@ -1203,7 +1280,7 @@ bool test_gpu_kernels() {
                                                            .idx_k_grp_pool = dgrp_pool_m.ptr}) == 0,
                "qsa_compress 1D vs MRoPE exec")) {
       loom_cuda_stream_destroy(stream);
-      return false;
+      return 1;
     }
     std::vector<uint16_t> h1d(static_cast<size_t>(G0 + NG) * D), hm(static_cast<size_t>(G0 + NG) * D);
     std::vector<uint16_t> hp1d(static_cast<size_t>(NUM_PHYS_PAGES) * GPP * D),
@@ -1215,12 +1292,12 @@ bool test_gpu_kernels() {
                    loom_cuda_stream_sync(stream) == 0,
                "qsa_compress D2H + sync")) {
       loom_cuda_stream_destroy(stream);
-      return false;
+      return 1;
     }
     if (!check(h1d == hm, "qsa_compress_groups_mrope 0-ULP parity vs 1D linear compress") ||
         !check(hp1d == hpm, "qsa_compress_groups_paged_mrope 0-ULP parity vs 1D paged compress")) {
       loom_cuda_stream_destroy(stream);
-      return false;
+      return 1;
     }
 
     /* Real wrapped ring-buffer test (raw_ring_cap = 16 -> wraps g=4,5,6,7 back into physical slots 0..15!). */
@@ -1255,7 +1332,7 @@ bool test_gpu_kernels() {
                                                        S1, S2, theta, eps, RING_CAP, dring_m.ptr) == 0,
                "qsa_compress wrapped ring exec")) {
       loom_cuda_stream_destroy(stream);
-      return false;
+      return 1;
     }
     std::vector<uint16_t> hr1d(static_cast<size_t>(RG0 + RNG) * D), hrm(static_cast<size_t>(RG0 + RNG) * D);
     if (!check(loom_cuda_memcpy_d2h(stream, hr1d.data(), dring_1d.ptr, hr1d.size() * 2u) == 0 &&
@@ -1264,7 +1341,7 @@ bool test_gpu_kernels() {
                "qsa_compress wrapped ring D2H + sync") ||
         !check(hr1d == hrm, "qsa_compress_groups_mrope wrapped ring 0-ULP parity vs 1D ring")) {
       loom_cuda_stream_destroy(stream);
-      return false;
+      return 1;
     }
     for (int32_t gi = 0; gi < RNG; ++gi) {
       const int32_t g = RG0 + gi;
@@ -1304,23 +1381,40 @@ bool test_gpu_kernels() {
                                                        .idx_k_grp_pool = dgrp_pool.ptr}) != 0,
                "reject out-of-bounds paged group range in qsa_compress_groups_paged_mrope")) {
       loom_cuda_stream_destroy(stream);
-      return false;
+      return 1;
     }
   }
 
   loom_cuda_stream_destroy(stream);
-  return g_fail == 0;
+  return (g_fail == 0) ? 0 : 1;
 }
 
 }  // namespace
 
-int main() {
-  if (!test_smart_resize_and_geometry()) return 1;
-  if (!test_preprocess_rgb_to_patches()) return 1;
-  if (!test_build_rot_pos_emb()) return 1;
-  if (!test_validate_config()) return 1;
-  if (!test_mrope_geometry_and_aligned_end()) return 1;
-  if (!test_gpu_kernels()) return 1;
+int main(int argc, char** argv) {
+  bool run_unit = true;
+  bool run_gpu = true;
+  for (int i = 1; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--unit-only") == 0) {
+      run_unit = true;
+      run_gpu = false;
+    } else if (std::strcmp(argv[i], "--gpu-only") == 0) {
+      run_unit = false;
+      run_gpu = true;
+    }
+  }
+  if (run_unit) {
+    if (!test_smart_resize_and_geometry()) return 1;
+    if (!test_preprocess_rgb_to_patches()) return 1;
+    if (!test_build_rot_pos_emb()) return 1;
+    if (!test_validate_config()) return 1;
+    if (!test_mrope_geometry_and_aligned_end()) return 1;
+  }
+  if (run_gpu) {
+    const int gpu_rc = test_gpu_kernels();
+    if (gpu_rc == 77 && !run_unit) return 77;
+    if (gpu_rc != 0 && gpu_rc != 77) return 1;
+  }
   if (g_fail > 0) {
     std::fprintf(stderr, "FAILED [test_qwen4_vision] with %d failures\n", g_fail);
     return 1;
