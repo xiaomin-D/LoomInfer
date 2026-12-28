@@ -347,7 +347,7 @@ pub(crate) fn parse_anthropic_messages_request(
                                     is_error,
                                     content,
                                 } => {
-                                    if !content_buf.is_empty() {
+                                    if !content_buf.is_empty() || prev_was_text {
                                         messages.push(ChatMessage {
                                             role: role.clone(),
                                             content: std::mem::take(&mut content_buf),
@@ -391,7 +391,7 @@ pub(crate) fn parse_anthropic_messages_request(
                             },
                         }
                     }
-                    if !content_buf.is_empty() || !emitted_any {
+                    if !content_buf.is_empty() || prev_was_text || !emitted_any {
                         messages.push(ChatMessage {
                             role,
                             content: content_buf,
@@ -1134,5 +1134,30 @@ mod tests {
             format!("Look:{marker}and\ndescribe"),
             "newlines must only separate adjacent text blocks, never surround image sentinels"
         );
+
+        // Empty text block before tool_result flushes cleanly and resets prev_was_text so
+        // subsequent text never gains a spurious leading newline.
+        let req2 = parse_anthropic_messages_request(
+            r#"{
+                "max_tokens": 32,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": ""},
+                        {"type": "tool_result", "tool_use_id": "t1", "content": "ok"},
+                        {"type": "text", "text": "after"}
+                    ]
+                }]
+            }"#,
+            "m",
+            MaxTokensRequirement::Required,
+        )
+        .unwrap();
+        assert_eq!(req2.messages.len(), 3);
+        assert_eq!(req2.messages[0].role, ChatRole::User);
+        assert_eq!(req2.messages[0].content, "");
+        assert_eq!(req2.messages[1].role, ChatRole::Tool);
+        assert_eq!(req2.messages[2].role, ChatRole::User);
+        assert_eq!(req2.messages[2].content, "after");
     }
 }

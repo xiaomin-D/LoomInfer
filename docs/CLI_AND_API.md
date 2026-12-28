@@ -124,7 +124,7 @@ vision = true
 
 ### Multimodal Image Inputs (Hy4 / Hy4.1-Flash, CUDA Backend)
 
-When serving a vision-capable model on CUDA (such as `Hy4.1-Flash-INT4` or `Hy4-Flash-NVFP4`, enabled by default via `LOOM_HY4_VISION=1`; set `LOOM_HY4_VISION=0` to force text-only mode or on non-CUDA backends), user messages accept inline base64 images across all three chat protocols:
+When serving a vision-capable model on CUDA (such as `Hy4.1-Flash-INT4` or `Hy4-Flash-NVFP4`, enabled by default via `LOOM_HY4_VISION=1`; set `LOOM_HY4_VISION=0` to force text-only mode or suppress the unsupported-vision warning on non-CUDA backends, which otherwise continue in text-only mode automatically), user messages accept inline base64 images across all three chat protocols:
 
 - **OpenAI `/v1/chat/completions`**: `{"type": "image_url", "image_url": {"url": "data:image/png;base64,...", "detail": "auto"}}` (also accepts string shorthand `"image_url": "data:..."`). Optional `detail` is validated against `"auto" | "low" | "high"` (unknown values return `400`); resolution always follows the model's native `smart_resize` pixel budget.
 - **OpenAI `/v1/responses`**: `{"type": "input_image", "image_url": "data:image/jpeg;base64,...", "detail": "auto"}` (or `{"url": "data:..."}`).

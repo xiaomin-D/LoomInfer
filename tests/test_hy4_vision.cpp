@@ -502,6 +502,26 @@ bool test_base_model_set_sequence_images_and_shuttle_host_reserve() {
              "discrete GPU ShuttlePager deducts extra_host_reserve_bytes even when backbone fits in L1")) {
     return false;
   }
+
+  // 3. Low-budget fallback MUST stay clamped to remaining L2 capacity after all reserves (never
+  //    returning more than l2_budget - non_expert_reserve when >= 512 MiB remains).
+  loom::memory::ShuttleProfile tight_hw{};
+  tight_hw.unified_memory = false;
+  tight_hw.l1_total_bytes = 8ULL * 1024 * 1024 * 1024;
+  tight_hw.l1_budget_bytes = 8ULL * 1024 * 1024 * 1024;
+  tight_hw.l2_total_bytes = 8ULL * 1024 * 1024 * 1024;
+  tight_hw.l2_budget_bytes = 6ULL * 1024 * 1024 * 1024;
+  loom::memory::ShuttlePager tight_pager;
+  tight_pager.init(tight_hw);
+  // Backbone 5 GiB on 8 GiB L1 -> fits (5 + 2.2 <= 8 GiB) => spilled=0; kv_reserve=2 GiB;
+  // extra_host_reserve=3 GiB => remaining = 6 - 5 = 1 GiB (<= 2 GiB fallback threshold).
+  const uint64_t tight_extra = 3ULL * 1024 * 1024 * 1024;
+  const uint64_t tight_budget =
+      tight_pager.recommended_loader_expert_ram_budget(5ULL * 1024 * 1024 * 1024, experts, tight_extra);
+  if (!check(tight_budget == (1ULL * 1024 * 1024 * 1024),
+             "low-budget fallback clamps strictly to remaining L2 after extra_host_reserve_bytes")) {
+    return false;
+  }
   return true;
 }
 

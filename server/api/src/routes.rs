@@ -404,6 +404,7 @@ async fn encode_multimodal_chat_prompt(
     reasoning_effort: ReasoningEffort,
     raw_images: Vec<RawImageInput>,
     sentinel_prefix: &str,
+    queue_permit: &Arc<ByteLease>,
 ) -> Result<(Vec<i32>, Vec<ScheduledImage>), VisionError> {
     let tok = ctx.worker.tokenizer();
     let formatted = format_chat_prompt(tok, messages, tools, reasoning_effort);
@@ -416,14 +417,17 @@ async fn encode_multimodal_chat_prompt(
                 ProtocolError::invalid("active model does not support image inputs").into(),
             );
         }
-        // Move `decode_permit` and current tracing span into `spawn_blocking` so cancelling the
-        // HTTP future never releases the decode concurrency slot before the blocking decode finishes.
+        // Move `decode_permit`, a clone of `queue_permit`, and the current tracing span into
+        // `spawn_blocking` so cancelling the HTTP future never releases either concurrency or
+        // unified queue capacity before the blocking decode finishes.
         let decode_permit = ctx.vision_pool.acquire_decode_permit().await?;
         let pool = ctx.vision_pool.clone();
+        let queue_permit_guard = Arc::clone(queue_permit);
         let span = tracing::Span::current();
         let decoded = tokio::task::spawn_blocking(move || {
             let _entered = span.enter();
             let _decode_permit = decode_permit;
+            let _queue_permit = queue_permit_guard;
             decode_all_images_with_pool(&raw_images, &vision_cfg, Some(&pool))
         })
         .await
@@ -454,9 +458,14 @@ async fn count_chat_prompt_tokens_header_only(
     if !vision_cfg.is_enabled() {
         return Err(ProtocolError::invalid("active model does not support image inputs").into());
     }
+    // Bound concurrent header inspections via a dedicated semaphore (isolated from full-decode
+    // permits and RGB8 leases) and hold the permit inside `spawn_blocking` so canceled requests
+    // cannot pile up detached blocking tasks holding large base64 payloads.
+    let inspect_permit = ctx.vision_pool.acquire_header_inspect_permit().await?;
     let span = tracing::Span::current();
     let token_counts = tokio::task::spawn_blocking(move || {
         let _entered = span.enter();
+        let _inspect_permit = inspect_permit;
         inspect_all_image_token_counts(&raw_images, &vision_cfg)
     })
     .await
@@ -1184,6 +1193,7 @@ async fn handle_chat_completions(State(ctx): State<ServerContext>, body: Body) -
         parsed.reasoning_effort,
         parsed.images,
         &parsed.image_sentinel_prefix,
+        &queue_permit,
     )
     .await
     {
@@ -1641,6 +1651,7 @@ async fn handle_responses(State(ctx): State<ServerContext>, body: Body) -> Respo
         parsed.reasoning_effort,
         raw_images,
         &parsed.image_sentinel_prefix,
+        &queue_permit,
     )
     .await
     {
@@ -1993,6 +2004,7 @@ async fn handle_anthropic_messages(State(ctx): State<ServerContext>, body: Body)
         parsed.reasoning_effort,
         parsed.images,
         &parsed.image_sentinel_prefix,
+        &queue_permit,
     )
     .await
     {
@@ -2966,7 +2978,7 @@ mod tests {
         assert_eq!(r_503.status(), StatusCode::SERVICE_UNAVAILABLE);
 
         // ...while header-only /v1/messages/count_tokens STILL succeeds (HTTP 200) without touching
-        // the exhausted VisionAdmissionPool!
+        // the exhausted VisionAdmissionPool RGB/decode budgets (it uses an isolated inspection cap).
         let r_count_ok = app_tiny
             .oneshot(json_post(
                 "/v1/messages/count_tokens",
@@ -2977,6 +2989,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r_count_ok.status(), StatusCode::OK);
+
+        // Exhausting/closing the dedicated header-inspection semaphore bounds /v1/messages/count_tokens
+        // with HTTP 503 Service Unavailable (so canceled inspection floods cannot pile up unboundedly).
+        let mut ctx_no_inspect = ctx.clone();
+        let closed_pool = crate::vision::VisionAdmissionPool::default();
+        closed_pool.close_header_inspect_for_test();
+        ctx_no_inspect.vision_pool = closed_pool;
+        let app_no_inspect = build_router(ctx_no_inspect);
+        let r_count_503 = app_no_inspect
+            .oneshot(json_post(
+                "/v1/messages/count_tokens",
+                &format!(
+                    r#"{{"model":"loom-test","messages":[{{"role":"user","content":[{{"type":"text","text":"hi"}},{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{b64}"}}}}]}}]}}"#
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r_count_503.status(), StatusCode::SERVICE_UNAVAILABLE);
 
         // Wire validation: reject invalid `detail` values and non-standard `InputImage.url` alias.
         let r_bad_detail = app

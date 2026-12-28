@@ -24,6 +24,10 @@ pub const MAX_TOTAL_IMAGE_RGB_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_GLOBAL_IMAGE_RGB_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum concurrent CPU image decoding jobs running simultaneously.
 pub const MAX_CONCURRENT_IMAGE_DECODES: usize = 4;
+/// Maximum concurrent header-only image inspections (`/v1/messages/count_tokens`), isolated from
+/// `MAX_CONCURRENT_IMAGE_DECODES` so token counting never competes with active generation while
+/// still bounding blocking work and memory under cancellation floods.
+pub const MAX_CONCURRENT_HEADER_INSPECTIONS: usize = 4;
 /// Maximum cumulative ViT quadratic self-attention patch work `sum((grid_h * grid_w)^2)` per request
 /// (equivalent to two full 2048x2048 images = `2 * 16384^2`).
 pub const MAX_TOTAL_VIT_PATCH_WORK: u64 = 2 * 16_384 * 16_384;
@@ -44,10 +48,12 @@ const MAX_ASPECT_RATIO: f64 = 200.0;
 const SENTINEL_START: char = '\u{E000}';
 const SENTINEL_END: char = '\u{E001}';
 
-/// Process-wide multimodal decode concurrency, retained RGB8 memory, and transient decode scratch pool.
+/// Process-wide multimodal decode concurrency, header-inspection concurrency, retained RGB8 memory,
+/// and transient decode scratch pool.
 #[derive(Clone)]
 pub struct VisionAdmissionPool {
     decode_sem: Arc<Semaphore>,
+    header_inspect_sem: Arc<Semaphore>,
     global_rgb_bytes: Arc<AtomicUsize>,
     max_global_rgb_bytes: usize,
     global_decode_scratch_bytes: Arc<AtomicUsize>,
@@ -68,11 +74,17 @@ impl VisionAdmissionPool {
             .max(1);
         Self {
             decode_sem: Arc::new(Semaphore::new(decodes)),
+            header_inspect_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_HEADER_INSPECTIONS)),
             global_rgb_bytes: Arc::new(AtomicUsize::new(0)),
             max_global_rgb_bytes: max_global_rgb_bytes.max(1),
             global_decode_scratch_bytes: Arc::new(AtomicUsize::new(0)),
             max_global_decode_scratch_bytes: max_scratch,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn close_header_inspect_for_test(&self) {
+        self.header_inspect_sem.close();
     }
 
     #[cfg(test)]
@@ -101,6 +113,22 @@ impl VisionAdmissionPool {
         .map_err(|_| {
             VisionError::Overloaded(
                 "image decoding concurrency limit reached; retry shortly".to_string(),
+            )
+        })?
+        .map_err(|_| VisionError::Overloaded("image admission pool closed".to_string()))
+    }
+
+    pub(crate) async fn acquire_header_inspect_permit(
+        &self,
+    ) -> Result<OwnedSemaphorePermit, VisionError> {
+        tokio::time::timeout(
+            DECODE_SEMAPHORE_WAIT_TIMEOUT,
+            Arc::clone(&self.header_inspect_sem).acquire_owned(),
+        )
+        .await
+        .map_err(|_| {
+            VisionError::Overloaded(
+                "image header inspection concurrency limit reached; retry shortly".to_string(),
             )
         })?
         .map_err(|_| VisionError::Overloaded("image admission pool closed".to_string()))

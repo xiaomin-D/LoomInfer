@@ -591,10 +591,19 @@ uint64_t ShuttlePager::recommended_loader_expert_ram_budget(uint64_t estimated_b
 
   const uint64_t non_expert_reserve =
       spilled_backbone_est + kv_prefix_reserve + extra_host_reserve_bytes;
-  const uint64_t avail_for_experts =
-      (hw_.l2_budget_bytes > non_expert_reserve + (2048ULL * 1024 * 1024))
+  const uint64_t remaining_after_reserves =
+      (hw_.l2_budget_bytes > non_expert_reserve)
           ? (hw_.l2_budget_bytes - non_expert_reserve)
-          : std::max<uint64_t>(2560ULL * 1024 * 1024, (hw_.l2_budget_bytes * 65ULL) / 100ULL);
+          : 0ULL;
+  const uint64_t low_budget_fallback = std::min<uint64_t>(
+      std::max<uint64_t>(2560ULL * 1024 * 1024, (hw_.l2_budget_bytes * 65ULL) / 100ULL),
+      remaining_after_reserves);
+  /* Never return 0 (Full-L2 passthrough) on tight RAM, while clamping strictly to remaining L2
+   * capacity after all reserves whenever >= 512 MiB remains. */
+  const uint64_t avail_for_experts =
+      (remaining_after_reserves > (2048ULL * 1024 * 1024))
+          ? remaining_after_reserves
+          : std::max<uint64_t>(512ULL * 1024 * 1024, low_budget_fallback);
 
   if (!hw_.simulated_ram_cap) {
     /* Allow Full-L2 HugePage when all experts fit with >= 6 GiB KV/prefix headroom above the OS
