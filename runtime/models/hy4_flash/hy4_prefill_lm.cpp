@@ -137,34 +137,22 @@ LoomStatus Hy4FlashModel::forward_seq_prefill_layer_major(SeqState& seq,
                          : static_cast<const int32_t*>(s.d_positions.ptr);
   auto upload_chunk_meta = [&](int32_t c_pos0, int32_t c_n, bool& out_use_mrope) -> LoomStatus {
     auto* h_pos = s.h_step_positions.as<int32_t>();
-    auto* h_rope_pos = has_vision_scratch ? s.h_step_rope_positions.as<int32_t>() : nullptr;
-    auto* h_mrope_pos = has_vision_scratch ? s.h_step_mrope_positions.as<int32_t>() : nullptr;
     auto* h_pk = s.h_step_pos_kvlen.as<int32_t>();
     out_use_mrope = false;
-    for (int32_t t = 0; t < c_n; ++t) {
-      h_pos[t] = c_pos0 + t;
-      if (has_vision_scratch) {
-        if (seq.has_vision()) {
-          int32_t p3[3];
-          seq.mrope_pos_for(c_pos0 + t, p3);
-          h_rope_pos[t] = p3[0];
-          h_mrope_pos[static_cast<size_t>(t) * 3ULL + 0] = p3[0];
-          h_mrope_pos[static_cast<size_t>(t) * 3ULL + 1] = p3[1];
-          h_mrope_pos[static_cast<size_t>(t) * 3ULL + 2] = p3[2];
-          if (p3[0] != p3[1] || p3[0] != p3[2]) out_use_mrope = true;
-        } else {
-          h_rope_pos[t] = c_pos0 + t;
-        }
-      }
+    for (int32_t t = 0; t < c_n; ++t) h_pos[t] = c_pos0 + t;
+    if (has_vision_scratch) {
+      prepare_step_mrope_positions(seq, h_pos, c_n, 0, out_use_mrope);
     }
     h_pk[0] = c_pos0;
     h_pk[1] = c_pos0 + c_n;
     h_pk[2] = 0;
     h_pk[3] = 0;
     if (loom_cuda_memcpy_h2d(compute_stream_, s.d_positions.ptr, h_pos, static_cast<size_t>(c_n) * 4) != 0 ||
-        (has_vision_scratch && loom_cuda_memcpy_h2d(compute_stream_, s.d_rope_positions.ptr, h_rope_pos,
+        (has_vision_scratch && loom_cuda_memcpy_h2d(compute_stream_, s.d_rope_positions.ptr,
+                                                    s.h_step_rope_positions.as<void>(),
                                                     static_cast<size_t>(c_n) * 4) != 0) ||
-        (out_use_mrope && loom_cuda_memcpy_h2d(compute_stream_, s.d_mrope_positions.ptr, h_mrope_pos,
+        (out_use_mrope && loom_cuda_memcpy_h2d(compute_stream_, s.d_mrope_positions.ptr,
+                                               s.h_step_mrope_positions.as<void>(),
                                                static_cast<size_t>(c_n) * 3ULL * 4ULL) != 0) ||
         loom_cuda_memcpy_h2d(compute_stream_, s.d_step_pos_kvlen.ptr, h_pk, 4 * sizeof(int32_t)) != 0) {
       return LOOM_ERR_CUDA;

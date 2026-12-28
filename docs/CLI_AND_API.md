@@ -122,15 +122,15 @@ vision = true
 
 > **Single-model server note**: `GET /v1/models/{id}` validates the model ID and returns `404` if it does not match the served model name. Generation endpoints (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`) route directly to the single loaded model regardless of the requested `model` string.
 
-### Multimodal Image Inputs (Hy4 / Hy4.1-Flash)
+### Multimodal Image Inputs (Hy4 / Hy4.1-Flash, CUDA Backend)
 
-When serving a vision-capable model (such as `Hy4.1-Flash-INT4` or `Hy4-Flash-NVFP4`, enabled by default via `LOOM_HY4_VISION=1`), user messages accept inline base64 images across all three chat protocols:
+When serving a vision-capable model on CUDA (such as `Hy4.1-Flash-INT4` or `Hy4-Flash-NVFP4`, enabled by default via `LOOM_HY4_VISION=1`; set `LOOM_HY4_VISION=0` to force text-only mode or on non-CUDA backends), user messages accept inline base64 images across all three chat protocols:
 
-- **OpenAI `/v1/chat/completions`**: `{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}` (also accepts string shorthand `"image_url": "data:..."`).
-- **OpenAI `/v1/responses`**: `{"type": "input_image", "image_url": "data:image/jpeg;base64,..."}` (or `{"url": "data:..."}`).
-- **Anthropic `/v1/messages` & `/v1/messages/count_tokens`**: `{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "..."}}` (or `source.type = "url"` with a `data:` URL).
+- **OpenAI `/v1/chat/completions`**: `{"type": "image_url", "image_url": {"url": "data:image/png;base64,...", "detail": "auto"}}` (also accepts string shorthand `"image_url": "data:..."`). Optional `detail` is validated against `"auto" | "low" | "high"` (unknown values return `400`); resolution always follows the model's native `smart_resize` pixel budget.
+- **OpenAI `/v1/responses`**: `{"type": "input_image", "image_url": "data:image/jpeg;base64,...", "detail": "auto"}` (or `{"url": "data:..."}`).
+- **Anthropic `/v1/messages` & `/v1/messages/count_tokens`**: `{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "..."}}` (or `source.type = "url"` with a `data:` URL). `/v1/messages/count_tokens` inspects image headers + EXIF orientation only (zero pixel decoding and zero decode-pool reservation).
 
-Supported image formats: **PNG, JPEG, WebP, GIF, BMP** (up to 16 images per request, 32 MiB encoded payload per image, 16384 px max dimension). For security (zero SSRF), remote `http(s)://` and local `file://` URLs are rejected with HTTP `400 Bad Request`. Text-only models return HTTP `400` when an image block is supplied.
+Supported image formats & limits: **PNG, JPEG, WebP, GIF, BMP** with automatic EXIF orientation handling, up to **16 images per request**, **64 MiB** total HTTP request body cap, **32 MiB** encoded payload per image, **16,384 px** max dimension, **128 MiB** decoded RGB8 per request (**256 MiB** global retained RGB8 pool across concurrent requests), and a cumulative quadratic ViT attention work cap of **`2 × 16,384²` patch²** (`sum((grid_h * grid_w)²)` — equivalent to two full 2048×2048 images, or more lower-resolution images). For security (zero SSRF), remote `http(s)://` and local `file://` URLs are rejected with HTTP `400 Bad Request`. Text-only models return HTTP `400` when an image block is supplied.
 
 ### Example `curl` Invocations
 

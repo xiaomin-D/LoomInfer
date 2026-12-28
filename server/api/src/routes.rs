@@ -32,9 +32,9 @@ use crate::telemetry::{
     SystemResponseInput,
 };
 use crate::vision::{
-    decode_all_images_with_pool, new_image_sentinel_prefix, remap_image_sentinels,
-    splice_vision_prompt_tokens, strip_image_sentinels, RawImageInput, VisionError,
-    MAX_IMAGES_PER_REQUEST,
+    decode_all_images_with_pool, inspect_all_image_token_counts, new_image_sentinel_prefix,
+    remap_image_sentinels, splice_vision_prompt_tokens, splice_vision_token_counts,
+    strip_image_sentinels, RawImageInput, VisionError, MAX_IMAGES_PER_REQUEST,
 };
 use crate::worker::{StreamEvent, TokenLogprobInfo, WorkerError, WorkerHandle};
 use axum::body::Body;
@@ -48,7 +48,7 @@ use bytes::Bytes;
 use futures_core::Stream;
 use loom_common::{compute_prefix_block_hashes, SamplingParams, PREFIX_BLOCK_TOKENS};
 use loom_ffi::{LoomModelCapabilities, PrefixRetention};
-use loom_scheduler::{FinishReason, RequestParams, ScheduledImage};
+use loom_scheduler::{ByteLease, FinishReason, RequestParams, ScheduledImage};
 use loom_tokenizer::{
     ChatDelta, ChatMessage, ChatRole, ChatStreamParser, ChatTemplateOptions, CompiledSchema,
     ReasoningEffort, Tokenizer, ToolCall, ToolDefinition,
@@ -57,6 +57,7 @@ use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
 use std::error::Error as StdError;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
@@ -149,6 +150,7 @@ fn vision_error_response(path: &str, err: VisionError) -> Response {
     match err {
         VisionError::Invalid(e) => bad_request(path, &e.to_string()),
         VisionError::Overloaded(msg) => service_unavailable(path, &msg),
+        VisionError::Internal(msg) => internal_error(path, &msg),
     }
 }
 
@@ -395,7 +397,7 @@ pub fn clamp_max_tokens_to_context(
     requested.min(remaining)
 }
 
-async fn encode_chat_prompt_and_images_unchecked(
+async fn encode_multimodal_chat_prompt(
     ctx: &ServerContext,
     messages: &[ChatMessage],
     tools: &[ToolDefinition],
@@ -405,78 +407,99 @@ async fn encode_chat_prompt_and_images_unchecked(
 ) -> Result<(Vec<i32>, Vec<ScheduledImage>), VisionError> {
     let tok = ctx.worker.tokenizer();
     let formatted = format_chat_prompt(tok, messages, tools, reasoning_effort);
-    if raw_images.is_empty() {
-        return Ok((tok.encode_i32(&formatted, false), Vec::new()));
-    }
-    let vision_cfg = ctx.worker.vision_config();
-    if !vision_cfg.is_enabled() {
-        return Err(ProtocolError::invalid("active model does not support image inputs").into());
-    }
-    let _decode_permit = ctx.vision_pool.acquire_decode_permit().await?;
-    let pool = ctx.vision_pool.clone();
-    let decoded = tokio::task::spawn_blocking(move || {
-        decode_all_images_with_pool(&raw_images, &vision_cfg, Some(&pool))
-    })
-    .await
-    .map_err(|e| VisionError::Overloaded(format!("image decoding worker failed: {e}")))??;
-    Ok(splice_vision_prompt_tokens(
-        &formatted,
-        tok,
-        decoded,
-        &vision_cfg,
-        sentinel_prefix,
-    )?)
+    let (tokens, scheduled_images) = if raw_images.is_empty() {
+        (tok.encode_i32(&formatted, false), Vec::new())
+    } else {
+        let vision_cfg = ctx.worker.vision_config();
+        if !vision_cfg.is_enabled() {
+            return Err(
+                ProtocolError::invalid("active model does not support image inputs").into(),
+            );
+        }
+        // Move `decode_permit` and current tracing span into `spawn_blocking` so cancelling the
+        // HTTP future never releases the decode concurrency slot before the blocking decode finishes.
+        let decode_permit = ctx.vision_pool.acquire_decode_permit().await?;
+        let pool = ctx.vision_pool.clone();
+        let span = tracing::Span::current();
+        let decoded = tokio::task::spawn_blocking(move || {
+            let _entered = span.enter();
+            let _decode_permit = decode_permit;
+            decode_all_images_with_pool(&raw_images, &vision_cfg, Some(&pool))
+        })
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "image decoding blocking worker failed");
+            VisionError::Internal("image decoding worker failed unexpectedly".to_string())
+        })??;
+        splice_vision_prompt_tokens(&formatted, tok, decoded, &vision_cfg, sentinel_prefix)?
+    };
+    validate_prompt_tokens(&tokens, &ctx.worker.capabilities())?;
+    Ok((tokens, scheduled_images))
 }
 
-async fn encode_multimodal_chat_prompt(
+async fn count_chat_prompt_tokens_header_only(
     ctx: &ServerContext,
     messages: &[ChatMessage],
     tools: &[ToolDefinition],
     reasoning_effort: ReasoningEffort,
     raw_images: Vec<RawImageInput>,
     sentinel_prefix: &str,
-) -> Result<(Vec<i32>, Vec<ScheduledImage>), VisionError> {
-    let (tokens, scheduled_images) = encode_chat_prompt_and_images_unchecked(
-        ctx,
-        messages,
-        tools,
-        reasoning_effort,
-        raw_images,
-        sentinel_prefix,
-    )
-    .await?;
-    validate_prompt_tokens(&tokens, &ctx.worker.capabilities())?;
-    Ok((tokens, scheduled_images))
+) -> Result<usize, VisionError> {
+    let tok = ctx.worker.tokenizer();
+    let formatted = format_chat_prompt(tok, messages, tools, reasoning_effort);
+    if raw_images.is_empty() {
+        return Ok(tok.encode_i32(&formatted, false).len());
+    }
+    let vision_cfg = ctx.worker.vision_config();
+    if !vision_cfg.is_enabled() {
+        return Err(ProtocolError::invalid("active model does not support image inputs").into());
+    }
+    let span = tracing::Span::current();
+    let token_counts = tokio::task::spawn_blocking(move || {
+        let _entered = span.enter();
+        inspect_all_image_token_counts(&raw_images, &vision_cfg)
+    })
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "image header inspection blocking worker failed");
+        VisionError::Internal("image header inspection failed unexpectedly".to_string())
+    })??;
+    let (tokens, _) =
+        splice_vision_token_counts(&formatted, tok, &token_counts, &vision_cfg, sentinel_prefix)?;
+    Ok(tokens.len())
 }
 
-fn build_request_params(
-    tok: &Tokenizer,
+struct RequestBuildInput {
     prompt_tokens: Vec<i32>,
     max_tokens: usize,
     max_context_len: u32,
     sampling: SamplingParams,
     stop_sequences: Vec<String>,
-) -> RequestParams {
-    let eff_max_tokens =
-        clamp_max_tokens_to_context(max_tokens, prompt_tokens.len(), max_context_len);
-    let hashable_len = prompt_tokens.len().saturating_sub(1);
-    let prefix_hashes =
-        compute_prefix_block_hashes(&prompt_tokens[..hashable_len], PREFIX_BLOCK_TOKENS);
-    let mut params = RequestParams::new(prompt_tokens, eff_max_tokens);
-    params.prefix_hashes = prefix_hashes;
-    params.keep_as_prefix = true;
-    params.sampling = sampling;
-    params.eos_token_ids = tok.stop_token_ids();
-    params.stop_sequences = stop_sequences;
-    params
+    images: Vec<ScheduledImage>,
+    queue_permit: Arc<ByteLease>,
 }
 
-fn attach_scheduled_images(params: &mut RequestParams, images: Vec<ScheduledImage>) {
-    if !images.is_empty() {
-        params.images = images;
-        params.prefix_hashes.clear();
-        params.keep_as_prefix = false;
-    }
+fn build_request_params(tok: &Tokenizer, input: RequestBuildInput) -> RequestParams {
+    let eff_max_tokens = clamp_max_tokens_to_context(
+        input.max_tokens,
+        input.prompt_tokens.len(),
+        input.max_context_len,
+    );
+    let hashable_len = input.prompt_tokens.len().saturating_sub(1);
+    let prefix_hashes = if input.images.is_empty() {
+        compute_prefix_block_hashes(&input.prompt_tokens[..hashable_len], PREFIX_BLOCK_TOKENS)
+    } else {
+        Vec::new()
+    };
+    let mut params = RequestParams::new(input.prompt_tokens, eff_max_tokens);
+    params.prefix_hashes = prefix_hashes;
+    params.keep_as_prefix = input.images.is_empty();
+    params.sampling = input.sampling;
+    params.eos_token_ids = tok.stop_token_ids();
+    params.stop_sequences = input.stop_sequences;
+    params.images = input.images;
+    params.queue_permit = Some(input.queue_permit);
+    params
 }
 
 fn log_generation(
@@ -883,6 +906,11 @@ async fn handle_completions(State(ctx): State<ServerContext>, body: Body) -> Res
         Err(err) => return bad_request(path, &err.to_string()),
     };
 
+    let queue_permit = match ctx.worker.try_acquire_queue_slot() {
+        Ok(p) => p,
+        Err(err) => return map_submit_error(path, err),
+    };
+
     let tok = ctx.worker.tokenizer();
     let mut prompt_tokens = match parsed.prompt {
         CompletionPrompt::Text(ref text) => tok.encode_i32(text, false),
@@ -904,11 +932,15 @@ async fn handle_completions(State(ctx): State<ServerContext>, body: Body) -> Res
     let max_ctx = ctx.worker.capabilities().max_context_len;
     let params = build_request_params(
         tok,
-        prompt_tokens,
-        parsed.max_tokens,
-        max_ctx,
-        parsed.sampling,
-        parsed.stop,
+        RequestBuildInput {
+            prompt_tokens,
+            max_tokens: parsed.max_tokens,
+            max_context_len: max_ctx,
+            sampling: parsed.sampling,
+            stop_sequences: parsed.stop,
+            images: Vec::new(),
+            queue_permit,
+        },
     );
 
     let reply = match ctx.worker.submit(params, true).await {
@@ -1139,6 +1171,11 @@ async fn handle_chat_completions(State(ctx): State<ServerContext>, body: Body) -
         Err(e) => return bad_request(path, &e.to_string()),
     };
 
+    let queue_permit = match ctx.worker.try_acquire_queue_slot() {
+        Ok(p) => p,
+        Err(err) => return map_submit_error(path, err),
+    };
+
     let tok = ctx.worker.tokenizer();
     let (prompt_tokens, scheduled_images) = match encode_multimodal_chat_prompt(
         &ctx,
@@ -1156,15 +1193,18 @@ async fn handle_chat_completions(State(ctx): State<ServerContext>, body: Body) -
 
     let prompt_n_init = prompt_tokens.len();
     let max_ctx = ctx.worker.capabilities().max_context_len;
-    let mut params = build_request_params(
+    let params = build_request_params(
         tok,
-        prompt_tokens,
-        parsed.max_tokens,
-        max_ctx,
-        parsed.sampling,
-        parsed.stop,
+        RequestBuildInput {
+            prompt_tokens,
+            max_tokens: parsed.max_tokens,
+            max_context_len: max_ctx,
+            sampling: parsed.sampling,
+            stop_sequences: parsed.stop,
+            images: scheduled_images,
+            queue_permit,
+        },
     );
-    attach_scheduled_images(&mut params, scheduled_images);
 
     let dialect_kind = tok.dialect_kind();
     let has_schema = compiled_schema.is_some();
@@ -1575,6 +1615,11 @@ async fn handle_responses(State(ctx): State<ServerContext>, body: Body) -> Respo
         Err(e) => return bad_request(path, &e.to_string()),
     };
 
+    let queue_permit = match ctx.worker.try_acquire_queue_slot() {
+        Ok(p) => p,
+        Err(err) => return map_submit_error(path, err),
+    };
+
     let tok = ctx.worker.tokenizer();
     let raw_images = std::mem::take(&mut parsed.images);
     let (retained_images, retained_images_omitted) = if parsed.store && !raw_images.is_empty() {
@@ -1605,15 +1650,18 @@ async fn handle_responses(State(ctx): State<ServerContext>, body: Body) -> Respo
 
     let prompt_n_init = prompt_tokens.len();
     let max_ctx = ctx.worker.capabilities().max_context_len;
-    let mut params = build_request_params(
+    let params = build_request_params(
         tok,
-        prompt_tokens,
-        parsed.max_output_tokens,
-        max_ctx,
-        parsed.sampling,
-        parsed.stop.clone(),
+        RequestBuildInput {
+            prompt_tokens,
+            max_tokens: parsed.max_output_tokens,
+            max_context_len: max_ctx,
+            sampling: parsed.sampling,
+            stop_sequences: parsed.stop.clone(),
+            images: scheduled_images,
+            queue_permit,
+        },
     );
-    attach_scheduled_images(&mut params, scheduled_images);
 
     let dialect_kind = tok.dialect_kind();
     let has_schema = compiled_schema.is_some();
@@ -1889,7 +1937,7 @@ async fn handle_anthropic_count_tokens(State(ctx): State<ServerContext>, body: B
         Ok(p) => p,
         Err(err) => return bad_request(path, &err.to_string()),
     };
-    let (tokens, _imgs) = match encode_chat_prompt_and_images_unchecked(
+    let input_tokens = match count_chat_prompt_tokens_header_only(
         &ctx,
         &parsed.messages,
         &parsed.tools,
@@ -1899,12 +1947,10 @@ async fn handle_anthropic_count_tokens(State(ctx): State<ServerContext>, body: B
     )
     .await
     {
-        Ok(res) => res,
+        Ok(n) => n,
         Err(err) => return vision_error_response(path, err),
     };
-    let dto = CountTokensResponse {
-        input_tokens: tokens.len(),
-    };
+    let dto = CountTokensResponse { input_tokens };
     serialize_json_response(path, StatusCode::OK, &dto)
 }
 
@@ -1926,6 +1972,11 @@ async fn handle_anthropic_messages(State(ctx): State<ServerContext>, body: Body)
     let compiled_schema = match CompiledSchema::from_response_format(&parsed.response_format) {
         Ok(s) => s,
         Err(e) => return bad_request(path, &e.to_string()),
+    };
+
+    let queue_permit = match ctx.worker.try_acquire_queue_slot() {
+        Ok(p) => p,
+        Err(err) => return map_submit_error(path, err),
     };
 
     let tok = ctx.worker.tokenizer();
@@ -1951,15 +2002,18 @@ async fn handle_anthropic_messages(State(ctx): State<ServerContext>, body: Body)
 
     let prompt_n_init = prompt_tokens.len();
     let max_ctx = ctx.worker.capabilities().max_context_len;
-    let mut params = build_request_params(
+    let params = build_request_params(
         tok,
-        prompt_tokens,
-        parsed.max_tokens,
-        max_ctx,
-        parsed.sampling,
-        parsed.stop_sequences,
+        RequestBuildInput {
+            prompt_tokens,
+            max_tokens: parsed.max_tokens,
+            max_context_len: max_ctx,
+            sampling: parsed.sampling,
+            stop_sequences: parsed.stop_sequences,
+            images: scheduled_images,
+            queue_permit,
+        },
     );
-    attach_scheduled_images(&mut params, scheduled_images);
 
     let dialect_kind = tok.dialect_kind();
     let has_schema = compiled_schema.is_some();
@@ -2895,11 +2949,12 @@ mod tests {
         responder.join().unwrap();
         assert_eq!(ctx.vision_pool.active_rgb_bytes(), 0);
 
-        // Exhausting global vision_pool returns HTTP 503 Service Unavailable.
+        // Exhausting global vision_pool returns HTTP 503 Service Unavailable on generation routes...
         let mut ctx_tiny = ctx.clone();
         ctx_tiny.vision_pool = crate::vision::VisionAdmissionPool::new(2, 1024);
         let app_tiny = build_router(ctx_tiny);
         let r_503 = app_tiny
+            .clone()
             .oneshot(json_post(
                 "/v1/chat/completions",
                 &format!(
@@ -2909,6 +2964,61 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // ...while header-only /v1/messages/count_tokens STILL succeeds (HTTP 200) without touching
+        // the exhausted VisionAdmissionPool!
+        let r_count_ok = app_tiny
+            .oneshot(json_post(
+                "/v1/messages/count_tokens",
+                &format!(
+                    r#"{{"model":"loom-test","messages":[{{"role":"user","content":[{{"type":"text","text":"hi"}},{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{b64}"}}}}]}}]}}"#
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r_count_ok.status(), StatusCode::OK);
+
+        // Wire validation: reject invalid `detail` values and non-standard `InputImage.url` alias.
+        let r_bad_detail = app
+            .clone()
+            .oneshot(json_post(
+                "/v1/chat/completions",
+                &format!(
+                    r#"{{"model":"loom-test","messages":[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"{data_url}","detail":"ultra"}}}}]}}]}}"#
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r_bad_detail.status(), StatusCode::BAD_REQUEST);
+
+        let r_legacy_url = app
+            .clone()
+            .oneshot(json_post(
+                "/v1/responses",
+                &format!(
+                    r#"{{"model":"loom-test","input":[{{"role":"user","content":[{{"type":"input_image","url":"{data_url}"}}]}}]}}"#
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r_legacy_url.status(), StatusCode::BAD_REQUEST);
+
+        // Unified queue cap rejects overflow upfront with 503 BEFORE decoding images!
+        let (worker_q1, _rx_q1) = WorkerHandle::mock_for_test_with_limits(vision_cfg, 1);
+        let held_slot = worker_q1.try_acquire_queue_slot().unwrap();
+        let mut ctx_qfull = ctx.clone();
+        ctx_qfull.worker = worker_q1;
+        let app_qfull = build_router(ctx_qfull.clone());
+        let r_qfull = app_qfull
+            .oneshot(json_post(
+                "/v1/chat/completions",
+                r#"{"model":"loom-test","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://invalid.example/never-decoded.png"}}]}]}"#,
+            ))
+            .await
+            .unwrap();
+        // Fails fast with 503 Overloaded BEFORE even validating/decoding the image URL!
+        assert_eq!(r_qfull.status(), StatusCode::SERVICE_UNAVAILABLE);
+        drop(held_slot);
 
         ctx.hardware.shutdown();
     }

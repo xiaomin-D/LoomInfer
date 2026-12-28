@@ -155,6 +155,8 @@ pub struct RequestParams {
     pub draft_k_override: Option<u32>,
     /// Retain sequence KV blocks in the prefix cache on normal completion.
     pub keep_as_prefix: bool,
+    /// Optional unified queue-slot permit held while pending in channel/scheduler until admission or cancel.
+    pub queue_permit: Option<Arc<ByteLease>>,
 }
 
 impl RequestParams {
@@ -169,6 +171,7 @@ impl RequestParams {
             stop_sequences: Vec::new(),
             draft_k_override: None,
             keep_as_prefix: false,
+            queue_permit: None,
         }
     }
 }
@@ -383,16 +386,14 @@ impl Scheduler {
         }
     }
 
-    /// Admit queued requests into `Prefilling` up to `max_active_seqs`.
+    /// Admit a single queued request into `Prefilling` if `active_count() < max_active_seqs`.
     ///
-    /// Callers MUST invoke [`Self::mark_created`] once `loom_seq_create` succeeds so failed
-    /// creations never schedule a spurious `loom_seq_release`.
-    pub fn admit_pending(&mut self) -> Vec<AdmittedSeq> {
-        let mut admitted = Vec::new();
-        while self.active_count() < self.max_active_seqs {
-            let Some(seq_id) = self.queue.pop_front() else {
-                break;
-            };
+    /// Releases `queue_permit` upon admission so unified queue bounds track pending + queued entries only.
+    pub fn admit_next_pending(&mut self) -> Option<AdmittedSeq> {
+        if self.active_count() >= self.max_active_seqs {
+            return None;
+        }
+        while let Some(seq_id) = self.queue.pop_front() {
             let Some(entry) = self.entries.get_mut(&seq_id) else {
                 continue;
             };
@@ -401,12 +402,25 @@ impl Scheduler {
             }
             let total = entry.params.prompt_tokens.len();
             entry.state = RequestState::Prefilling { offset: 0, total };
+            entry.params.queue_permit = None;
             let images = std::mem::take(&mut entry.params.images);
-            admitted.push(AdmittedSeq {
+            return Some(AdmittedSeq {
                 seq_id,
                 prefix_hashes: entry.params.prefix_hashes.clone(),
                 images,
             });
+        }
+        None
+    }
+
+    /// Admit queued requests into `Prefilling` up to `max_active_seqs`.
+    ///
+    /// Callers MUST invoke [`Self::mark_created`] once `loom_seq_create` succeeds so failed
+    /// creations never schedule a spurious `loom_seq_release`.
+    pub fn admit_pending(&mut self) -> Vec<AdmittedSeq> {
+        let mut admitted = Vec::new();
+        while let Some(seq) = self.admit_next_pending() {
+            admitted.push(seq);
         }
         admitted
     }

@@ -35,8 +35,8 @@ pub fn unix_timestamp_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Generate a cryptographically random 128-bit hex response ID (`resp_<32hex>`).
-pub fn generate_random_response_id() -> String {
+/// Generate 128 bits of cryptographic randomness encoded as 32 lowercase hex characters.
+pub(crate) fn random_hex_128() -> String {
     let mut bytes = [0u8; 16];
     let got_urandom = File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut bytes))
@@ -56,13 +56,17 @@ pub fn generate_random_response_id() -> String {
         bytes[8..].copy_from_slice(&s1.to_le_bytes());
     }
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(5 + 32);
-    out.push_str("resp_");
+    let mut out = String::with_capacity(32);
     for b in bytes {
         out.push(HEX[(b >> 4) as usize] as char);
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+/// Generate a cryptographically random 128-bit hex response ID (`resp_<32hex>`).
+pub fn generate_random_response_id() -> String {
+    format!("resp_{}", random_hex_128())
 }
 
 /// Serialize a DTO for SSE emission, logging if serialization unexpectedly fails.
@@ -992,6 +996,18 @@ pub(crate) enum ObjectContentPolicy {
     Reject,
 }
 
+fn validate_image_detail(detail: Option<&str>) -> Result<(), ProtocolError> {
+    if let Some(d) = detail {
+        let norm = d.trim().to_ascii_lowercase();
+        if !matches!(norm.as_str(), "auto" | "low" | "high") {
+            return Err(ProtocolError::invalid(format!(
+                "unsupported image 'detail' value '{d}' (expected 'auto', 'low', or 'high')"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Wire payload for OpenAI `image_url` (`{"url": "...", "detail": "..."}` or shorthand string).
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
@@ -1000,16 +1016,18 @@ pub(crate) enum ImageUrlWire {
     Object {
         url: String,
         #[serde(default)]
-        #[allow(dead_code)]
         detail: Option<String>,
     },
 }
 
 impl ImageUrlWire {
-    pub fn into_url(self) -> String {
+    pub fn into_url(self) -> Result<String, ProtocolError> {
         match self {
-            Self::Url(u) => u,
-            Self::Object { url, .. } => url,
+            Self::Url(u) => Ok(u),
+            Self::Object { url, detail } => {
+                validate_image_detail(detail.as_deref())?;
+                Ok(url)
+            }
         }
     }
 }
@@ -1041,12 +1059,8 @@ pub(crate) enum TypedContentPartWire {
         image_url: ImageUrlWire,
     },
     InputImage {
+        image_url: ImageUrlWire,
         #[serde(default)]
-        image_url: Option<ImageUrlWire>,
-        #[serde(default)]
-        url: Option<String>,
-        #[serde(default)]
-        #[allow(dead_code)]
         detail: Option<String>,
     },
 }
@@ -1066,16 +1080,13 @@ impl TypedContentPartWire {
             | Self::SummaryText { text } => Ok(ParsedContentPart::Text(text)),
             Self::Refusal { refusal } => Ok(ParsedContentPart::Text(refusal)),
             Self::ImageUrl { image_url } => Ok(ParsedContentPart::Image(RawImageInput::DataUrl(
-                image_url.into_url(),
+                image_url.into_url()?,
             ))),
-            Self::InputImage { image_url, url, .. } => {
-                let resolved = image_url
-                    .map(ImageUrlWire::into_url)
-                    .or(url)
-                    .ok_or_else(|| {
-                        ProtocolError::invalid("input_image block requires 'image_url' or 'url'")
-                    })?;
-                Ok(ParsedContentPart::Image(RawImageInput::DataUrl(resolved)))
+            Self::InputImage { image_url, detail } => {
+                validate_image_detail(detail.as_deref())?;
+                Ok(ParsedContentPart::Image(RawImageInput::DataUrl(
+                    image_url.into_url()?,
+                )))
             }
         }
     }

@@ -750,6 +750,8 @@ class Hy4FlashModel final : public ILoomModel {
   LoomStatus ensure_moe_gpu_scratch(int32_t rows, size_t need_sf_bytes);
   LoomStatus ensure_head_scratch(int32_t M_head);
   LoomStatus ensure_scratch(int32_t T);
+  uint64_t vision_scratch_vram_bytes(int32_t cap) const;
+  bool alloc_vision_scratch_buffers(int32_t cap);
   LoomStatus ensure_vision_scratch();
   void invalidate_all_seq_graphs() {
     for (auto& kv : seqs_) kv.second.clear_graphs();
@@ -954,6 +956,11 @@ class Hy4FlashModel final : public ILoomModel {
                                     bool allow_elastic_shrink = true,
                                     const int32_t* d_rope_pos = nullptr,
                                     const int32_t* d_mrope_pos3 = nullptr);
+  void prepare_step_mrope_positions(const SeqState& seq,
+                                    const int32_t* h_pos,
+                                    int32_t T,
+                                    int32_t out_off,
+                                    bool& out_use_mrope);
   LoomStatus validate_vision_chunk(const SeqState& seq,
                                    const int32_t* toks,
                                    int32_t pos0,

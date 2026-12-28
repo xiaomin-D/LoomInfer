@@ -802,8 +802,6 @@ LoomStatus Hy4FlashModel::forward_seq_multi(SeqState& seq,
   auto* h_toks = s.h_step_tokens.as<int32_t>();
   auto* h_pos = s.h_step_positions.as<int32_t>();
   const bool has_vision_scratch = (s.d_rope_positions.ptr != nullptr);
-  auto* h_rope_pos = has_vision_scratch ? s.h_step_rope_positions.as<int32_t>() : nullptr;
-  auto* h_mrope_pos = has_vision_scratch ? s.h_step_mrope_positions.as<int32_t>() : nullptr;
   auto* h_pk = s.h_step_pos_kvlen.as<int32_t>();
   std::memcpy(h_toks, token_ids, static_cast<size_t>(T) * sizeof(int32_t));
   if (custom_positions) {
@@ -813,19 +811,7 @@ LoomStatus Hy4FlashModel::forward_seq_multi(SeqState& seq,
   }
   bool use_mrope = false;
   if (has_vision_scratch) {
-    if (seq.has_vision()) {
-      for (int32_t t = 0; t < T; ++t) {
-        int32_t p3[3];
-        seq.mrope_pos_for(h_pos[t], p3);
-        h_rope_pos[t] = p3[0];
-        h_mrope_pos[static_cast<size_t>(t) * 3ULL + 0] = p3[0];
-        h_mrope_pos[static_cast<size_t>(t) * 3ULL + 1] = p3[1];
-        h_mrope_pos[static_cast<size_t>(t) * 3ULL + 2] = p3[2];
-        if (p3[0] != p3[1] || p3[0] != p3[2]) use_mrope = true;
-      }
-    } else {
-      std::memcpy(h_rope_pos, h_pos, static_cast<size_t>(T) * sizeof(int32_t));
-    }
+    prepare_step_mrope_positions(seq, h_pos, T, 0, use_mrope);
   }
   h_pk[0] = pos0;
   h_pk[1] = new_kv_len;
@@ -833,9 +819,11 @@ LoomStatus Hy4FlashModel::forward_seq_multi(SeqState& seq,
 
   if (loom_cuda_memcpy_h2d(compute_stream_, s.d_token_ids.ptr, h_toks, static_cast<size_t>(T) * 4) != 0 ||
       loom_cuda_memcpy_h2d(compute_stream_, s.d_positions.ptr, h_pos, static_cast<size_t>(T) * 4) != 0 ||
-      (has_vision_scratch && loom_cuda_memcpy_h2d(compute_stream_, s.d_rope_positions.ptr, h_rope_pos,
+      (has_vision_scratch && loom_cuda_memcpy_h2d(compute_stream_, s.d_rope_positions.ptr,
+                                                  s.h_step_rope_positions.as<void>(),
                                                   static_cast<size_t>(T) * 4) != 0) ||
-      (use_mrope && loom_cuda_memcpy_h2d(compute_stream_, s.d_mrope_positions.ptr, h_mrope_pos,
+      (use_mrope && loom_cuda_memcpy_h2d(compute_stream_, s.d_mrope_positions.ptr,
+                                         s.h_step_mrope_positions.as<void>(),
                                          static_cast<size_t>(T) * 3ULL * 4ULL) != 0) ||
       loom_cuda_memcpy_h2d(compute_stream_, s.d_step_pos_kvlen.ptr, h_pk, 4 * sizeof(int32_t)) != 0) {
     return LOOM_ERR_CUDA;
@@ -1031,7 +1019,7 @@ LoomStatus Hy4FlashModel::forward_seq_multi(SeqState& seq,
       if (seq.layer_graphs[T].size() <= l) seq.layer_graphs[T].resize(active_num_layers_);
       if ((st = capture_or_launch_graph(
                seq.layer_graphs[T][l], s.d_residual.ptr, use_lowbit_kv_ ? swa_mx : swa_kvc, swa_kpe,
-               s.d_positions.ptr, s.d_step_pos_kvlen.ptr,
+               const_cast<void*>(static_cast<const void*>(d_rope_pos_ptr)), s.d_step_pos_kvlen.ptr,
                [&]() -> LoomStatus {
                  LoomStatus cst = LOOM_OK;
                  bool lg_done = false;
@@ -1101,7 +1089,8 @@ LoomStatus Hy4FlashModel::forward_seq_multi(SeqState& seq,
         void* dsa_k0 = use_lowbit_kv_ ? s.d_new_kv_mxfp8.ptr : s.d_new_kv_c.ptr;
         void* dsa_k1 = use_lowbit_kv_ ? nullptr : s.d_new_k_pe.ptr;
         if ((st = capture_or_launch_graph(
-                 model_dsa_pre_graphs_[T][l], s.d_residual.ptr, dsa_k0, dsa_k1, s.d_positions.ptr, s.d_q_abs.ptr,
+                 model_dsa_pre_graphs_[T][l], s.d_residual.ptr, dsa_k0, dsa_k1,
+                 const_cast<void*>(static_cast<const void*>(d_rope_pos_ptr)), s.d_q_abs.ptr,
                  [&]() -> LoomStatus {
                    if (use_aux_dag) {
                      if (hy4_ops_->ihc_pre_rmsnorm(compute_stream_, s.d_residual.ptr, static_cast<const float*>(lg.hc_attn.hc_fn.ptr), static_cast<const float*>(lg.hc_attn.hc_scale.ptr), static_cast<const float*>(lg.hc_attn.hc_base.ptr), lg.input_layernorm.ptr, T, HC, D, cfg_.hc_magnitude, cfg_.hc_eps, cfg_.rms_norm_eps, nullptr, s.d_normed.ptr, static_cast<float*>(s.d_post_gates.ptr)) != 0 ||

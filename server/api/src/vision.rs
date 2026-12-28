@@ -1,17 +1,17 @@
 //! Multimodal image input validation, base64/data-URL decoding, `smart_resize` token accounting,
 //! and prompt-injection-safe visual token splicing.
 
-use crate::protocol::wire::{next_request_seq, ProtocolError};
-use image::{ImageFormat, ImageReader, Limits};
+use crate::protocol::wire::{next_request_seq, random_hex_128, ProtocolError};
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use loom_ffi::LoomVisionConfig;
 use loom_scheduler::{ByteLease, ScheduledImage};
-use loom_tokenizer::{mix64, ChatMessage, Tokenizer};
+use loom_tokenizer::{ChatMessage, Tokenizer};
 use std::fmt;
-use std::fs::File;
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Maximum number of images accepted in a single inference request.
@@ -20,7 +20,7 @@ pub const MAX_IMAGES_PER_REQUEST: usize = 16;
 pub const MAX_IMAGE_ENCODED_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum decoded RGB8 byte budget across all images in a single request (128 MiB).
 pub const MAX_TOTAL_IMAGE_RGB_BYTES: usize = 128 * 1024 * 1024;
-/// Process-wide decoded + queued RGB8 image memory ceiling across all concurrent requests (256 MiB).
+/// Process-wide retained decoded + queued RGB8 image memory ceiling across all concurrent requests (256 MiB).
 pub const MAX_GLOBAL_IMAGE_RGB_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum concurrent CPU image decoding jobs running simultaneously.
 pub const MAX_CONCURRENT_IMAGE_DECODES: usize = 4;
@@ -29,20 +29,29 @@ pub const MAX_CONCURRENT_IMAGE_DECODES: usize = 4;
 pub const MAX_TOTAL_VIT_PATCH_WORK: u64 = 2 * 16_384 * 16_384;
 /// Maximum permitted single-image width or height in pixels (decompression bomb guard).
 pub const MAX_IMAGE_DIM: u32 = 16_384;
+/// Minimum per-image decoder allocation ceiling (1 MiB) so small images with ICC/EXIF metadata or
+/// 16-bit RGBA channels (8 B/px) never fail spuriously.
+pub const MIN_DECODER_ALLOC_BYTES: u64 = 1024 * 1024;
 /// Maximum decoded allocation permitted by the `image` decoder per image (128 MiB).
 pub const MAX_DECODER_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
+/// Process-wide transient decode scratch budget (`MAX_CONCURRENT_IMAGE_DECODES * MAX_DECODER_ALLOC_BYTES`),
+/// tracked separately from retained RGB8 memory so transient decoding never crowds out queued RGB8 leases.
+pub const MAX_GLOBAL_DECODE_SCRATCH_BYTES: usize =
+    MAX_CONCURRENT_IMAGE_DECODES * (MAX_DECODER_ALLOC_BYTES as usize);
 
 const DECODE_SEMAPHORE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ASPECT_RATIO: f64 = 200.0;
 const SENTINEL_START: char = '\u{E000}';
 const SENTINEL_END: char = '\u{E001}';
 
-/// Process-wide multimodal decode concurrency and RGB8 memory admission pool.
+/// Process-wide multimodal decode concurrency, retained RGB8 memory, and transient decode scratch pool.
 #[derive(Clone)]
 pub struct VisionAdmissionPool {
     decode_sem: Arc<Semaphore>,
     global_rgb_bytes: Arc<AtomicUsize>,
     max_global_rgb_bytes: usize,
+    global_decode_scratch_bytes: Arc<AtomicUsize>,
+    max_global_decode_scratch_bytes: usize,
 }
 
 impl Default for VisionAdmissionPool {
@@ -53,15 +62,34 @@ impl Default for VisionAdmissionPool {
 
 impl VisionAdmissionPool {
     pub fn new(max_concurrent_decodes: usize, max_global_rgb_bytes: usize) -> Self {
+        let decodes = max_concurrent_decodes.max(1);
+        let max_scratch = decodes
+            .saturating_mul(MAX_DECODER_ALLOC_BYTES as usize)
+            .max(1);
         Self {
-            decode_sem: Arc::new(Semaphore::new(max_concurrent_decodes.max(1))),
+            decode_sem: Arc::new(Semaphore::new(decodes)),
             global_rgb_bytes: Arc::new(AtomicUsize::new(0)),
             max_global_rgb_bytes: max_global_rgb_bytes.max(1),
+            global_decode_scratch_bytes: Arc::new(AtomicUsize::new(0)),
+            max_global_decode_scratch_bytes: max_scratch,
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_decode_scratch_cap(mut self, max_decode_scratch_bytes: usize) -> Self {
+        self.max_global_decode_scratch_bytes = max_decode_scratch_bytes.max(1);
+        self
+    }
+
+    /// Bytes currently held by retained decoded RGB8 image buffers across in-flight/queued requests.
     pub fn active_rgb_bytes(&self) -> usize {
         self.global_rgb_bytes.load(Ordering::Acquire)
+    }
+
+    /// Bytes currently held by transient image-decoder scratch allocations.
+    #[cfg(test)]
+    pub(crate) fn active_decode_scratch_bytes(&self) -> usize {
+        self.global_decode_scratch_bytes.load(Ordering::Acquire)
     }
 
     pub(crate) async fn acquire_decode_permit(&self) -> Result<OwnedSemaphorePermit, VisionError> {
@@ -78,42 +106,48 @@ impl VisionAdmissionPool {
         .map_err(|_| VisionError::Overloaded("image admission pool closed".to_string()))
     }
 
-    pub fn try_reserve_bytes(&self, bytes: usize) -> Option<Arc<ByteLease>> {
+    fn try_reserve_from(
+        counter: &Arc<AtomicUsize>,
+        cap: usize,
+        bytes: usize,
+    ) -> Option<Arc<ByteLease>> {
         if bytes == 0 {
-            return Some(Arc::new(ByteLease::new(
-                Arc::clone(&self.global_rgb_bytes),
-                0,
-            )));
+            return Some(Arc::new(ByteLease::new(Arc::clone(counter), 0)));
         }
-        let mut cur = self.global_rgb_bytes.load(Ordering::Acquire);
+        let mut cur = counter.load(Ordering::Acquire);
         loop {
             let next = cur.checked_add(bytes)?;
-            if next > self.max_global_rgb_bytes {
+            if next > cap {
                 return None;
             }
-            match self.global_rgb_bytes.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
+            match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
-                    return Some(Arc::new(ByteLease::new(
-                        Arc::clone(&self.global_rgb_bytes),
-                        bytes,
-                    )));
+                    return Some(Arc::new(ByteLease::new(Arc::clone(counter), bytes)));
                 }
                 Err(actual) => cur = actual,
             }
         }
     }
+
+    pub fn try_reserve_bytes(&self, bytes: usize) -> Option<Arc<ByteLease>> {
+        Self::try_reserve_from(&self.global_rgb_bytes, self.max_global_rgb_bytes, bytes)
+    }
+
+    pub fn try_reserve_decode_scratch_bytes(&self, bytes: usize) -> Option<Arc<ByteLease>> {
+        Self::try_reserve_from(
+            &self.global_decode_scratch_bytes,
+            self.max_global_decode_scratch_bytes,
+            bytes,
+        )
+    }
 }
 
-/// Typed multimodal validation or process-wide admission overload error.
+/// Typed multimodal validation, admission overload, or internal worker error.
 #[derive(Debug)]
 pub(crate) enum VisionError {
     Invalid(ProtocolError),
     Overloaded(String),
+    Internal(String),
 }
 
 impl From<ProtocolError> for VisionError {
@@ -126,7 +160,7 @@ impl fmt::Display for VisionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Invalid(err) => err.fmt(f),
-            Self::Overloaded(msg) => f.write_str(msg),
+            Self::Overloaded(msg) | Self::Internal(msg) => f.write_str(msg),
         }
     }
 }
@@ -162,31 +196,7 @@ pub(crate) struct DecodedImage {
 
 fn process_sentinel_secret() -> &'static str {
     static SECRET: OnceLock<String> = OnceLock::new();
-    SECRET.get_or_init(|| {
-        let mut bytes = [0u8; 16];
-        let got_urandom = File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(&mut bytes))
-            .is_ok();
-        if !got_urandom {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let s0 = mix64(
-                (nanos as u64) ^ ((std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
-            );
-            let s1 = mix64(((nanos >> 64) as u64) ^ (&bytes as *const [u8; 16] as usize as u64));
-            bytes[..8].copy_from_slice(&s0.to_le_bytes());
-            bytes[8..].copy_from_slice(&s1.to_le_bytes());
-        }
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut out = String::with_capacity(32);
-        for b in bytes {
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
-        }
-        out
-    })
+    SECRET.get_or_init(random_hex_128)
 }
 
 /// Generate a unique, unforgeable per-request sentinel prefix used to track image slots across
@@ -482,24 +492,6 @@ fn is_supported_image_format(fmt: ImageFormat) -> bool {
     )
 }
 
-/// Exact Python `round()` (round-half-to-even), matching `Hy4VisionEncoder::smart_resize`.
-fn round_half_to_even(x: f64) -> i64 {
-    let fl = x.floor();
-    let diff = x - fl;
-    if diff < 0.5 {
-        fl as i64
-    } else if diff > 0.5 {
-        (fl as i64) + 1
-    } else {
-        let i = fl as i64;
-        if (i & 1) == 0 {
-            i
-        } else {
-            i + 1
-        }
-    }
-}
-
 /// Exact Rust mirror of `Hy4VisionEncoder::smart_resize`.
 pub(crate) fn smart_resize(
     height: u32,
@@ -520,8 +512,8 @@ pub(crate) fn smart_resize(
     let i64_factor = factor as i64;
     let i64_max_px = max_pixels as i64;
     let i64_min_px = min_pixels as i64;
-    let mut h = round_half_to_even((height as f64) / f64_factor) * i64_factor;
-    let mut w = round_half_to_even((width as f64) / f64_factor) * i64_factor;
+    let mut h = ((height as f64) / f64_factor).round_ties_even() as i64 * i64_factor;
+    let mut w = ((width as f64) / f64_factor).round_ties_even() as i64 * i64_factor;
     if h.saturating_mul(w) > i64_max_px {
         let scale = (((height as f64) * (width as f64)) / (max_pixels as f64)).sqrt();
         h = (((height as f64) / scale / f64_factor).floor() as i64 * i64_factor).max(i64_factor);
@@ -577,15 +569,37 @@ pub(crate) fn compute_vision_num_tokens(
     compute_vision_geometry_stats(width, height, cfg).map(|(ntok, _)| ntok)
 }
 
-/// Validate header dimensions, per-request/global RGB budgets, and ViT patch-work budget BEFORE
-/// allocating full pixel buffers, then decode into packed RGB8 bytes via zero-copy `into_rgb8()`.
-fn decode_raw_image_bounded(
+fn orientation_swaps_axes(orientation: Orientation) -> bool {
+    matches!(
+        orientation,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    )
+}
+
+struct InspectedImageHeader {
+    encoded_bytes: Vec<u8>,
+    resolved_fmt: ImageFormat,
+    raw_w: u32,
+    raw_h: u32,
+    oriented_w: u32,
+    oriented_h: u32,
+    orientation: Orientation,
+    rgb_bytes_needed: usize,
+    num_tokens: u32,
+    patch_work: u64,
+}
+
+/// Inspect image container header, EXIF orientation, per-request RGB budget, and ViT patch-work
+/// budget WITHOUT decoding full pixels or reserving `VisionAdmissionPool` memory.
+fn inspect_raw_image_header(
     raw: &RawImageInput,
     cfg: &LoomVisionConfig,
     remaining_rgb_budget: usize,
     remaining_vit_work: u64,
-    pool: Option<&VisionAdmissionPool>,
-) -> Result<(DecodedImage, u64), VisionError> {
+) -> Result<InspectedImageHeader, ProtocolError> {
     let (declared_fmt, b64_str) = match raw {
         RawImageInput::DataUrl(url) => parse_data_url(url)?,
         RawImageInput::Base64 { media_type, data } => {
@@ -603,7 +617,6 @@ fn decode_raw_image_bounded(
         .filter(|&fmt| is_supported_image_format(fmt))
         .unwrap_or(declared_fmt);
 
-    // 1. Header-only dimension inspection BEFORE any full-frame pixel allocation!
     let mut hdr_reader = ImageReader::with_format(Cursor::new(&encoded_bytes), resolved_fmt);
     let mut hdr_limits = Limits::default();
     hdr_limits.max_image_width = Some(MAX_IMAGE_DIM);
@@ -611,49 +624,108 @@ fn decode_raw_image_bounded(
     hdr_limits.max_alloc = Some(MAX_DECODER_ALLOC_BYTES);
     hdr_reader.limits(hdr_limits);
 
-    let (hdr_w, hdr_h) = hdr_reader
-        .into_dimensions()
-        .map_err(|e| ProtocolError::invalid(format!("failed to read image dimensions: {e}")))?;
-    if hdr_w == 0 || hdr_h == 0 || hdr_w > MAX_IMAGE_DIM || hdr_h > MAX_IMAGE_DIM {
+    let mut decoder = hdr_reader
+        .into_decoder()
+        .map_err(|e| ProtocolError::invalid(format!("failed to read image header: {e}")))?;
+    let (raw_w, raw_h) = decoder.dimensions();
+    if raw_w == 0 || raw_h == 0 || raw_w > MAX_IMAGE_DIM || raw_h > MAX_IMAGE_DIM {
         return Err(ProtocolError::invalid(format!(
-            "image dimensions {hdr_w}x{hdr_h} out of supported bounds (1..={MAX_IMAGE_DIM})"
-        ))
-        .into());
+            "image dimensions {raw_w}x{raw_h} out of supported bounds (1..={MAX_IMAGE_DIM})"
+        )));
     }
-    let rgb_bytes_needed = (hdr_w as usize)
-        .checked_mul(hdr_h as usize)
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    drop(decoder);
+    let (oriented_w, oriented_h) = if orientation_swaps_axes(orientation) {
+        (raw_h, raw_w)
+    } else {
+        (raw_w, raw_h)
+    };
+    let rgb_bytes_needed = (oriented_w as usize)
+        .checked_mul(oriented_h as usize)
         .and_then(|px| px.checked_mul(3))
         .ok_or_else(|| ProtocolError::invalid("image dimensions overflow RGB buffer size"))?;
     if rgb_bytes_needed > remaining_rgb_budget {
         return Err(ProtocolError::invalid(format!(
             "total decoded image RGB memory exceeds {} MiB limit",
             MAX_TOTAL_IMAGE_RGB_BYTES / (1024 * 1024)
-        ))
-        .into());
+        )));
     }
     let (num_tokens, patch_work) =
-        compute_vision_geometry_stats(hdr_w, hdr_h, cfg).ok_or_else(|| {
+        compute_vision_geometry_stats(oriented_w, oriented_h, cfg).ok_or_else(|| {
             ProtocolError::invalid(format!(
-                "image dimensions {hdr_w}x{hdr_h} violate model aspect-ratio or pixel budget limits"
+                "image dimensions {oriented_w}x{oriented_h} violate model aspect-ratio or pixel budget limits"
             ))
         })?;
     if patch_work > remaining_vit_work {
         return Err(ProtocolError::invalid(
             "total image vision-encoder work exceeds per-request limit; reduce image count or resolution",
-        )
-        .into());
+        ));
     }
 
-    // 2. Acquire process-wide byte-weighted leases BEFORE decoding full pixels:
-    //    - `rgb_lease` stays attached to the returned `DecodedImage` / `ScheduledImage` until consumed.
-    //    - `transient_decode_lease` covers peak decoder + intermediate `DynamicImage` allocations
-    //      capped by `decode_limits.max_alloc` and is released immediately after `into_rgb8()`.
-    let decode_limit_u64 = (rgb_bytes_needed as u64)
-        .saturating_mul(2)
-        .clamp(64 * 1024, MAX_DECODER_ALLOC_BYTES);
+    Ok(InspectedImageHeader {
+        encoded_bytes,
+        resolved_fmt,
+        raw_w,
+        raw_h,
+        oriented_w,
+        oriented_h,
+        orientation,
+        rgb_bytes_needed,
+        num_tokens,
+        patch_work,
+    })
+}
+
+/// Header-only inspection for `/v1/messages/count_tokens`: validates all images and computes exact
+/// post-EXIF visual token counts without decoding pixels or touching `VisionAdmissionPool`.
+pub(crate) fn inspect_all_image_token_counts(
+    raw_images: &[RawImageInput],
+    cfg: &LoomVisionConfig,
+) -> Result<Vec<u32>, ProtocolError> {
+    if raw_images.len() > MAX_IMAGES_PER_REQUEST {
+        return Err(ProtocolError::invalid(format!(
+            "request contains {} images, exceeding maximum of {MAX_IMAGES_PER_REQUEST}",
+            raw_images.len()
+        )));
+    }
+    let mut counts = Vec::with_capacity(raw_images.len());
+    let mut remaining_rgb = MAX_TOTAL_IMAGE_RGB_BYTES;
+    let mut remaining_work = MAX_TOTAL_VIT_PATCH_WORK;
+    for (idx, raw) in raw_images.iter().enumerate() {
+        let hdr = inspect_raw_image_header(raw, cfg, remaining_rgb, remaining_work)
+            .map_err(|e| ProtocolError::invalid(format!("invalid image at index {idx}: {e}")))?;
+        remaining_rgb = remaining_rgb.saturating_sub(hdr.rgb_bytes_needed);
+        remaining_work = remaining_work.saturating_sub(hdr.patch_work);
+        counts.push(hdr.num_tokens);
+    }
+    Ok(counts)
+}
+
+/// Validate header dimensions, EXIF orientation, per-request/global RGB budgets, and ViT patch-work
+/// budget BEFORE allocating full pixel buffers, then decode into EXIF-oriented packed RGB8 bytes.
+fn decode_raw_image_bounded(
+    raw: &RawImageInput,
+    cfg: &LoomVisionConfig,
+    remaining_rgb_budget: usize,
+    remaining_vit_work: u64,
+    pool: Option<&VisionAdmissionPool>,
+) -> Result<(DecodedImage, u64), VisionError> {
+    // 1. Header-only dimension & EXIF orientation inspection BEFORE any full-frame pixel allocation.
+    let hdr = inspect_raw_image_header(raw, cfg, remaining_rgb_budget, remaining_vit_work)?;
+
+    // 2. Acquire separate retained RGB8 and transient decode-scratch leases BEFORE decoding pixels:
+    //    - `rgb_lease` tracks only retained RGB8 buffers (`MAX_GLOBAL_IMAGE_RGB_BYTES`).
+    //    - `transient_decode_lease` tracks worst-case decoder scratch (8 B/px RGBA16 + 1 MiB
+    //      headroom, capped at `MAX_DECODER_ALLOC_BYTES`) in a separate pool and releases
+    //      immediately after `apply_orientation()` + `into_rgb8()`.
+    let raw_pixels = u64::from(hdr.raw_w).saturating_mul(u64::from(hdr.raw_h));
+    let decode_limit_u64 = raw_pixels
+        .saturating_mul(8)
+        .saturating_add(MIN_DECODER_ALLOC_BYTES)
+        .min(MAX_DECODER_ALLOC_BYTES);
     let transient_decode_bytes = decode_limit_u64 as usize;
     let rgb_lease = match pool {
-        Some(p) => Some(p.try_reserve_bytes(rgb_bytes_needed).ok_or_else(|| {
+        Some(p) => Some(p.try_reserve_bytes(hdr.rgb_bytes_needed).ok_or_else(|| {
             VisionError::Overloaded(
                 "server image memory budget temporarily exhausted; retry shortly".to_string(),
             )
@@ -661,37 +733,45 @@ fn decode_raw_image_bounded(
         None => None,
     };
     let transient_decode_lease = match pool {
-        Some(p) => Some(p.try_reserve_bytes(transient_decode_bytes).ok_or_else(|| {
-            VisionError::Overloaded(
-                "server image decode memory budget temporarily exhausted; retry shortly"
-                    .to_string(),
-            )
-        })?),
+        Some(p) => Some(
+            p.try_reserve_decode_scratch_bytes(transient_decode_bytes)
+                .ok_or_else(|| {
+                    VisionError::Overloaded(
+                        "server image decode scratch budget temporarily exhausted; retry shortly"
+                            .to_string(),
+                    )
+                })?,
+        ),
         None => None,
     };
 
-    // 3. Full pixel decode tightly capped to the leased allocation ceiling, reusing RGB8 buffer.
-    let mut reader = ImageReader::with_format(Cursor::new(&encoded_bytes), resolved_fmt);
+    // 3. Full pixel decode bounded by stored (pre-EXIF) dimensions + `decode_limit_u64`, then
+    //    apply EXIF orientation so portrait/rotated images match their declared logical dimensions.
+    let mut reader = ImageReader::with_format(Cursor::new(&hdr.encoded_bytes), hdr.resolved_fmt);
     let mut decode_limits = Limits::default();
-    decode_limits.max_image_width = Some(hdr_w);
-    decode_limits.max_image_height = Some(hdr_h);
+    decode_limits.max_image_width = Some(hdr.raw_w);
+    decode_limits.max_image_height = Some(hdr.raw_h);
     decode_limits.max_alloc = Some(decode_limit_u64);
     reader.limits(decode_limits);
 
-    let dyn_img = reader
-        .decode()
+    let decoder = reader
+        .into_decoder()
         .map_err(|e| ProtocolError::invalid(format!("failed to decode image: {e}")))?;
+    let mut dyn_img = DynamicImage::from_decoder(decoder)
+        .map_err(|e| ProtocolError::invalid(format!("failed to decode image: {e}")))?;
+    dyn_img.apply_orientation(hdr.orientation);
     let rgb = dyn_img.into_rgb8();
     drop(transient_decode_lease);
     let (width, height) = rgb.dimensions();
-    if width != hdr_w || height != hdr_h {
+    if width != hdr.oriented_w || height != hdr.oriented_h {
         return Err(ProtocolError::invalid(format!(
-            "decoded image dimensions {width}x{height} disagreed with header {hdr_w}x{hdr_h}"
+            "decoded image dimensions {width}x{height} disagreed with oriented header {}x{}",
+            hdr.oriented_w, hdr.oriented_h
         ))
         .into());
     }
     let raw_rgb = rgb.into_raw();
-    if raw_rgb.len() != rgb_bytes_needed {
+    if raw_rgb.len() != hdr.rgb_bytes_needed {
         return Err(ProtocolError::invalid("decoded RGB8 byte length mismatch").into());
     }
     Ok((
@@ -699,10 +779,10 @@ fn decode_raw_image_bounded(
             rgb_bytes: raw_rgb,
             width,
             height,
-            num_tokens,
+            num_tokens: hdr.num_tokens,
             rgb_lease,
         },
-        patch_work,
+        hdr.patch_work,
     ))
 }
 
@@ -721,7 +801,9 @@ pub(crate) fn decode_raw_image(
     ) {
         Ok((img, _)) => Ok(img),
         Err(VisionError::Invalid(e)) => Err(e),
-        Err(VisionError::Overloaded(msg)) => Err(ProtocolError::invalid(msg)),
+        Err(VisionError::Overloaded(msg)) | Err(VisionError::Internal(msg)) => {
+            Err(ProtocolError::invalid(msg))
+        }
     }
 }
 
@@ -749,6 +831,7 @@ pub(crate) fn decode_all_images_with_pool(
                 "invalid image at index {idx}: {e}"
             ))),
             VisionError::Overloaded(msg) => VisionError::Overloaded(msg),
+            VisionError::Internal(msg) => VisionError::Internal(msg),
         })?;
         remaining_rgb = remaining_rgb.saturating_sub(img.rgb_bytes.len());
         remaining_work = remaining_work.saturating_sub(work);
@@ -758,16 +841,17 @@ pub(crate) fn decode_all_images_with_pool(
 }
 
 /// Tokenize a formatted chat prompt containing per-request image sentinels, replacing each
-/// sentinel `i` with `[image_start_token_id, image_token_id * num_tokens, image_end_token_id]`
-/// and computing exact `token_offset` spans for every image.
-pub(crate) fn splice_vision_prompt_tokens(
+/// sentinel `i` with `[image_start_token_id, image_token_id * token_counts[i], image_end_token_id]`
+/// and returning `(prompt_tokens, token_offsets)`. Shared between full decode and header-only
+/// `/v1/messages/count_tokens`.
+pub(crate) fn splice_vision_token_counts(
     formatted_prompt: &str,
     tok: &Tokenizer,
-    decoded_images: Vec<DecodedImage>,
+    token_counts: &[u32],
     cfg: &LoomVisionConfig,
     sentinel_prefix: &str,
-) -> Result<(Vec<i32>, Vec<ScheduledImage>), ProtocolError> {
-    if decoded_images.is_empty() {
+) -> Result<(Vec<i32>, Vec<u32>), ProtocolError> {
+    if token_counts.is_empty() {
         return Ok((tok.encode_i32(formatted_prompt, false), Vec::new()));
     }
     if !cfg.is_enabled()
@@ -781,10 +865,10 @@ pub(crate) fn splice_vision_prompt_tokens(
     }
 
     let mut prompt_tokens: Vec<i32> = Vec::new();
-    let mut scheduled: Vec<ScheduledImage> = Vec::with_capacity(decoded_images.len());
+    let mut token_offsets: Vec<u32> = Vec::with_capacity(token_counts.len());
     let mut rest = formatted_prompt;
 
-    for (idx, img) in decoded_images.into_iter().enumerate() {
+    for (idx, &num_tokens) in token_counts.iter().enumerate() {
         let marker = format_image_sentinel(sentinel_prefix, idx);
         let Some(pos) = rest.find(&marker) else {
             return Err(ProtocolError::invalid(format!(
@@ -800,18 +884,11 @@ pub(crate) fn splice_vision_prompt_tokens(
             ProtocolError::invalid("prompt token length overflow while placing image span")
         })?;
         prompt_tokens.resize(
-            prompt_tokens.len() + img.num_tokens as usize,
+            prompt_tokens.len() + num_tokens as usize,
             cfg.image_token_id,
         );
         prompt_tokens.push(cfg.image_end_token_id);
-        scheduled.push(ScheduledImage {
-            rgb_bytes: img.rgb_bytes,
-            width: img.width,
-            height: img.height,
-            token_offset,
-            num_tokens: img.num_tokens,
-            rgb_lease: img.rgb_lease,
-        });
+        token_offsets.push(token_offset);
         rest = &rest[pos + marker.len()..];
     }
 
@@ -824,6 +901,34 @@ pub(crate) fn splice_vision_prompt_tokens(
         prompt_tokens.extend(tok.encode_i32(rest, false));
     }
 
+    Ok((prompt_tokens, token_offsets))
+}
+
+/// Tokenize a formatted chat prompt containing per-request image sentinels, replacing each
+/// sentinel `i` with `[image_start_token_id, image_token_id * num_tokens, image_end_token_id]`
+/// and attaching exact `token_offset` spans to each `ScheduledImage`.
+pub(crate) fn splice_vision_prompt_tokens(
+    formatted_prompt: &str,
+    tok: &Tokenizer,
+    decoded_images: Vec<DecodedImage>,
+    cfg: &LoomVisionConfig,
+    sentinel_prefix: &str,
+) -> Result<(Vec<i32>, Vec<ScheduledImage>), ProtocolError> {
+    let token_counts: Vec<u32> = decoded_images.iter().map(|img| img.num_tokens).collect();
+    let (prompt_tokens, offsets) =
+        splice_vision_token_counts(formatted_prompt, tok, &token_counts, cfg, sentinel_prefix)?;
+    let scheduled = decoded_images
+        .into_iter()
+        .zip(offsets)
+        .map(|(img, token_offset)| ScheduledImage {
+            rgb_bytes: img.rgb_bytes,
+            width: img.width,
+            height: img.height,
+            token_offset,
+            num_tokens: img.num_tokens,
+            rgb_lease: img.rgb_lease,
+        })
+        .collect();
     Ok((prompt_tokens, scheduled))
 }
 
@@ -896,24 +1001,38 @@ mod tests {
     }
 
     #[test]
-    fn admission_pool_leases_release_on_drop_and_enforce_global_and_predecode_caps() {
+    fn admission_pool_leases_release_on_drop_and_enforce_separate_rgb_and_scratch_caps() {
         let cfg = hy4_vision_cfg();
-        let url = make_test_png_data_url(64, 64, "image/png"); // 64*64*3 = 12,288 B (+ 64 KiB transient decode cap)
-        let pool = VisionAdmissionPool::new(2, 84_000);
-        assert_eq!(pool.active_rgb_bytes(), 0);
-
+        // 64x64 RGB8 = 12,288 B retained; worst-case decoder scratch = 64*64*8 + 1 MiB = 1,081,344 B.
+        let url = make_test_png_data_url(64, 64, "image/png");
         let raw1 = vec![RawImageInput::DataUrl(url.clone())];
-        let imgs1 = decode_all_images_with_pool(&raw1, &cfg, Some(&pool)).unwrap();
-        // Transient decode lease released immediately after into_rgb8(); only retained RGB8 stays leased.
-        assert_eq!(pool.active_rgb_bytes(), 12_288);
 
-        // Second concurrent image needs 12,288 + 65,536 transient = 77,824 B on top of 12,288 B -> Overloaded
+        // 1. Retained RGB8 cap (20,000 B) is tracked independently from transient decode scratch
+        //    (2 MiB), so a retained image near the RGB cap never suffers spurious 503 from scratch.
+        let pool = VisionAdmissionPool::new(2, 20_000).with_decode_scratch_cap(2 * 1024 * 1024);
+        assert_eq!(pool.active_rgb_bytes(), 0);
+        assert_eq!(pool.active_decode_scratch_bytes(), 0);
+
+        let imgs1 = decode_all_images_with_pool(&raw1, &cfg, Some(&pool)).unwrap();
+        assert_eq!(pool.active_rgb_bytes(), 12_288);
+        assert_eq!(pool.active_decode_scratch_bytes(), 0);
+
+        // Second concurrent image needs 12,288 more retained RGB bytes (24,576 > 20,000) -> Overloaded
         let err = decode_all_images_with_pool(&raw1, &cfg, Some(&pool)).unwrap_err();
         assert!(matches!(err, VisionError::Overloaded(_)));
 
         // Dropping decoded images returns lease bytes immediately
         drop(imgs1);
         assert_eq!(pool.active_rgb_bytes(), 0);
+
+        // 2. Transient decode-scratch cap is enforced independently when tighter than decode_limit_u64.
+        let tight_scratch =
+            VisionAdmissionPool::new(2, 1024 * 1024).with_decode_scratch_cap(512 * 1024);
+        let err_scratch =
+            decode_all_images_with_pool(&raw1, &cfg, Some(&tight_scratch)).unwrap_err();
+        assert!(matches!(err_scratch, VisionError::Overloaded(_)));
+        assert_eq!(tight_scratch.active_rgb_bytes(), 0);
+        assert_eq!(tight_scratch.active_decode_scratch_bytes(), 0);
 
         // Strict data-URL grammar rejects duplicate ;base64 or trailing parameters after ;base64
         let dup = url.replacen(";base64,", ";base64;base64,", 1);
@@ -923,30 +1042,116 @@ mod tests {
     }
 
     #[test]
-    fn smart_resize_matches_hy4_reference_cases() {
-        // Exact multiple of factor=32 inside pixel budget
-        assert_eq!(smart_resize(64, 64, 32, 4096, 4_194_304), Some((64, 64)));
-        // Tie-to-even rounding: 48/32 = 1.5 -> 2 -> 64; 80/32 = 2.5 -> 2 -> 64; 112/32 = 3.5 -> 4 -> 128
-        assert_eq!(smart_resize(48, 80, 32, 4096, 4_194_304), Some((64, 64)));
-        assert_eq!(
-            smart_resize(112, 112, 32, 4096, 4_194_304),
-            Some((128, 128))
-        );
-        // Small image upscaled to >= min_pixels (4096 = 64x64)
-        assert_eq!(smart_resize(16, 16, 32, 4096, 4_194_304), Some((64, 64)));
-        // Huge image downscaled to <= max_pixels (4194304 = 2048x2048)
-        assert_eq!(
-            smart_resize(4096, 4096, 32, 4096, 4_194_304),
-            Some((2048, 2048))
-        );
-        // Extreme aspect ratio > 200 rejected
-        assert_eq!(smart_resize(10, 2001, 32, 4096, 4_194_304), None);
-
+    fn decode_handles_rgba16_png_and_exif_rotate90_and_header_only_matches() {
         let cfg = hy4_vision_cfg();
-        // 64x64 -> merged 2x2, +1 newline per row -> 2 * (2 + 1) = 6 tokens
-        assert_eq!(compute_vision_num_tokens(64, 64, &cfg), Some(6));
-        // 224x224 -> merged 7x7, +1 newline -> 7 * 8 = 56 tokens
-        assert_eq!(compute_vision_num_tokens(224, 224, &cfg), Some(56));
+
+        // 1. Valid 100x100 16-bit RGBA PNG (80,000 B raw pixels > 64 KiB) MUST decode cleanly
+        //    under the 1 MiB minimum + 8 B/px decoder allocation ceiling.
+        let rgba16: ImageBuffer<image::Rgba<u16>, Vec<u16>> =
+            ImageBuffer::from_fn(100, 100, |x, y| {
+                image::Rgba([(x * 655) as u16, (y * 655) as u16, 32768, 65535])
+            });
+        let mut png16_buf = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba16(rgba16)
+            .write_to(&mut png16_buf, ImageFormat::Png)
+            .unwrap();
+        let raw16 = RawImageInput::Base64 {
+            media_type: "image/png".to_string(),
+            data: encode_b64(&png16_buf.into_inner()),
+        };
+        let dec16 = decode_raw_image(&raw16, &cfg).unwrap();
+        assert_eq!((dec16.width, dec16.height), (100, 100));
+        assert_eq!(dec16.rgb_bytes.len(), 100 * 100 * 3);
+
+        // 2. JPEG with EXIF Orientation=6 (Rotate90 clockwise): stored 128x64 with a bright-red
+        //    top-left 32x32 block over blue background becomes portrait 64x128 with red at top-right!
+        let jpg_src: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_fn(128, 64, |x, y| {
+            if x < 32 && y < 32 {
+                Rgb([255, 0, 0])
+            } else {
+                Rgb([0, 0, 255])
+            }
+        });
+        let mut jpg_buf = Cursor::new(Vec::new());
+        jpg_src.write_to(&mut jpg_buf, ImageFormat::Jpeg).unwrap();
+        let raw_jpg = jpg_buf.into_inner();
+        assert_eq!(&raw_jpg[..2], &[0xFF, 0xD8]);
+        // Minimal valid APP1 EXIF segment: Orientation (0x0112) = 6 (Rotate90 clockwise).
+        let exif_app1: [u8; 36] = [
+            0xFF, 0xE1, 0x00, 0x22, // APP1 marker + length 34
+            0x45, 0x78, 0x69, 0x66, 0x00, 0x00, // "Exif\0\0"
+            0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00, // TIFF LE header, IFD0 @ 8
+            0x01, 0x00, // 1 IFD entry
+            0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00,
+            0x00, // Orientation=6
+            0x00, 0x00, 0x00, 0x00, // next IFD = 0
+        ];
+        let mut oriented_jpg = Vec::with_capacity(raw_jpg.len() + exif_app1.len());
+        oriented_jpg.extend_from_slice(&raw_jpg[..2]);
+        oriented_jpg.extend_from_slice(&exif_app1);
+        oriented_jpg.extend_from_slice(&raw_jpg[2..]);
+
+        let raw_rot = RawImageInput::Base64 {
+            media_type: "image/jpeg".to_string(),
+            data: encode_b64(&oriented_jpg),
+        };
+        let dec_rot = decode_raw_image(&raw_rot, &cfg).unwrap();
+        assert_eq!((dec_rot.width, dec_rot.height), (64, 128));
+        // Portrait 64x128 -> merged 4 rows x 2 cols (+1 newline/row) = 4 * 3 = 12 tokens
+        // (unrotated 128x64 would be 2 * 5 = 10 tokens!).
+        assert_eq!(dec_rot.num_tokens, 12);
+        // Verify top-right pixel (x=56, y=8) is red and top-left pixel (x=8, y=8) is blue.
+        let tr_off = (8 * 64 + 56) * 3;
+        let tl_off = (8 * 64 + 8) * 3;
+        assert!(
+            dec_rot.rgb_bytes[tr_off] > 200 && dec_rot.rgb_bytes[tr_off + 2] < 50,
+            "expected red at top-right after Rotate90, got {:?}",
+            &dec_rot.rgb_bytes[tr_off..tr_off + 3]
+        );
+        assert!(
+            dec_rot.rgb_bytes[tl_off + 2] > 200 && dec_rot.rgb_bytes[tl_off] < 50,
+            "expected blue at top-left after Rotate90, got {:?}",
+            &dec_rot.rgb_bytes[tl_off..tl_off + 3]
+        );
+
+        // 3. Header-only inspection matches full decode token counts (including EXIF Rotate90!).
+        let hdr_counts = inspect_all_image_token_counts(&[raw16, raw_rot], &cfg).unwrap();
+        assert_eq!(hdr_counts, vec![dec16.num_tokens, dec_rot.num_tokens]);
+    }
+
+    #[test]
+    fn smart_resize_matches_hy4_reference_cases() {
+        // Parity matrix mirrored verbatim in `tests/test_hy4_vision.cpp::test_smart_resize_and_geometry`.
+        type ResizeCase = (u32, u32, Option<(u32, u32, u32)>);
+        let cfg = hy4_vision_cfg();
+        let cases: &[ResizeCase] = &[
+            (64, 64, Some((64, 64, 6))),
+            (48, 80, Some((64, 64, 6))),
+            (112, 112, Some((128, 128, 20))),
+            (16, 16, Some((64, 64, 6))),
+            (4096, 4096, Some((2048, 2048, 4160))),
+            (224, 224, Some((224, 224, 56))),
+            (128, 64, Some((128, 64, 12))),
+            (64, 128, Some((64, 128, 10))),
+            (10, 2001, None),
+            (0, 64, None),
+        ];
+        for &(h, w, expected) in cases {
+            let resized = smart_resize(h, w, 32, 4096, 4_194_304);
+            match expected {
+                Some((eh, ew, etok)) => {
+                    assert_eq!(resized, Some((eh, ew)), "smart_resize({h}, {w})");
+                    assert_eq!(
+                        compute_vision_num_tokens(w, h, &cfg),
+                        Some(etok),
+                        "num_tokens({w}x{h})"
+                    );
+                }
+                None => {
+                    assert_eq!(resized, None, "expected reject for ({h}, {w})");
+                }
+            }
+        }
     }
 
     #[test]

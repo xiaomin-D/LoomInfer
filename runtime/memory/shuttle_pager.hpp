@@ -214,7 +214,8 @@ class ShuttlePager {
    * Accounts for whether Dense backbone fits in L1 VRAM (avoiding unnecessary 6-8 GiB RAM waste on 16G+64G!).
    */
   uint64_t recommended_loader_expert_ram_budget(uint64_t estimated_backbone_bytes,
-                                                uint64_t estimated_total_expert_bytes = 0) const;
+                                                uint64_t estimated_total_expert_bytes = 0,
+                                                uint64_t extra_host_reserve_bytes = 0) const;
 
   /* Compute optimal L1/L2 Dense Layer budgets via Phi(DenseLayer) vs Phi(Ultra-Hot MoE). */
   void plan_dense_layer_budgets(uint32_t num_layers,

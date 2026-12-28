@@ -14,8 +14,8 @@ use loom_ffi::{
     PrefixRetention, UnifiedSeqInput, UnifiedSeqOutput,
 };
 use loom_scheduler::{
-    FinishReason, RequestParams, Scheduler, SchedulerStats, StopCheck, StopSequenceMatcher,
-    UnifiedItem,
+    ByteLease, FinishReason, RequestParams, RequestState, Scheduler, SchedulerStats, StopCheck,
+    StopSequenceMatcher, UnifiedItem,
 };
 use loom_tokenizer::{CompiledSchema, JsonConstrainedDecoder, StreamingDecoder, Tokenizer};
 use std::collections::{HashMap, VecDeque};
@@ -107,14 +107,6 @@ pub struct SubmitReply {
     pub events: tokio_mpsc::Receiver<StreamEvent>,
 }
 
-pub(crate) struct PendingSubmitGuard(Arc<AtomicUsize>);
-
-impl Drop for PendingSubmitGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 pub(crate) enum EngineCmd {
     Submit {
         params: Box<RequestParams>,
@@ -123,7 +115,6 @@ pub(crate) enum EngineCmd {
         compiled_schema: Option<Arc<CompiledSchema>>,
         allow_thinking_prefix: bool,
         reply: oneshot::Sender<Result<SubmitReply, WorkerError>>,
-        _queue_guard: PendingSubmitGuard,
     },
     Cancel {
         seq_id: u64,
@@ -134,7 +125,8 @@ pub(crate) enum EngineCmd {
 #[derive(Clone)]
 pub struct WorkerHandle {
     tx: Sender<EngineCmd>,
-    pending_submits: Arc<AtomicUsize>,
+    queued_and_pending: Arc<AtomicUsize>,
+    max_pending_submits: usize,
     caps: LoomModelCapabilities,
     effective_cfg: LoomEffectiveConfig,
     vision_cfg: LoomVisionConfig,
@@ -183,6 +175,14 @@ impl WorkerHandle {
     pub(crate) fn mock_for_test_with_vision(
         vision_cfg: LoomVisionConfig,
     ) -> (Self, Receiver<EngineCmd>) {
+        Self::mock_for_test_with_limits(vision_cfg, MAX_PENDING_SUBMITS)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mock_for_test_with_limits(
+        vision_cfg: LoomVisionConfig,
+        max_pending_submits: usize,
+    ) -> (Self, Receiver<EngineCmd>) {
         let (tx, rx) = mpsc::channel();
         let caps = LoomModelCapabilities {
             num_layers: 2,
@@ -195,7 +195,8 @@ impl WorkerHandle {
         };
         let handle = Self {
             tx,
-            pending_submits: Arc::new(AtomicUsize::new(0)),
+            queued_and_pending: Arc::new(AtomicUsize::new(0)),
+            max_pending_submits: max_pending_submits.max(1),
             caps,
             effective_cfg: LoomEffectiveConfig::default(),
             vision_cfg,
@@ -209,6 +210,37 @@ impl WorkerHandle {
             ))),
         };
         (handle, rx)
+    }
+
+    /// Reserve one unified pending+queued submission slot upfront (before prompt tokenization or
+    /// image decoding). The returned lease stays attached to `RequestParams.queue_permit` across
+    /// the submission channel and `Scheduler` queue until admission, cancellation, or early error.
+    pub(crate) fn try_acquire_queue_slot(&self) -> Result<Arc<ByteLease>, WorkerError> {
+        let mut cur = self.queued_and_pending.load(Ordering::Acquire);
+        loop {
+            if cur >= self.max_pending_submits {
+                return Err(WorkerError::Overloaded);
+            }
+            match self.queued_and_pending.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Ok(Arc::new(ByteLease::new(
+                        Arc::clone(&self.queued_and_pending),
+                        1,
+                    )));
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_queue_len(&self) -> usize {
+        self.queued_and_pending.load(Ordering::Acquire)
     }
 
     pub async fn submit(
@@ -232,28 +264,15 @@ impl WorkerHandle {
 
     async fn submit_with_options(
         &self,
-        params: RequestParams,
+        mut params: RequestParams,
         skip_special_tokens: bool,
         preserve_chat_markup: bool,
         compiled_schema: Option<Arc<CompiledSchema>>,
         allow_thinking_prefix: bool,
     ) -> Result<SubmitReply, WorkerError> {
-        let mut cur = self.pending_submits.load(Ordering::Acquire);
-        loop {
-            if cur >= MAX_PENDING_SUBMITS {
-                return Err(WorkerError::Overloaded);
-            }
-            match self.pending_submits.compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
+        if params.queue_permit.is_none() {
+            params.queue_permit = Some(self.try_acquire_queue_slot()?);
         }
-        let queue_guard = PendingSubmitGuard(Arc::clone(&self.pending_submits));
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(EngineCmd::Submit {
@@ -263,7 +282,6 @@ impl WorkerHandle {
                 compiled_schema,
                 allow_thinking_prefix,
                 reply: reply_tx,
-                _queue_guard: queue_guard,
             })
             .map_err(|_| WorkerError::ShutDown)?;
         reply_rx
@@ -944,8 +962,9 @@ pub fn spawn_engine_worker(
             let vision_cfg = match engine.vision_config() {
                 Ok(cfg) => cfg,
                 Err(err) => {
-                    tracing::warn!(error = %err, "engine.vision_config() failed; defaulting vision to disabled");
-                    LoomVisionConfig::default()
+                    let _ = init_tx.send(Err(err));
+                    engine.shutdown();
+                    return;
                 }
             };
 
@@ -1023,7 +1042,8 @@ pub fn spawn_engine_worker(
     Ok((
         WorkerHandle {
             tx: cmd_tx,
-            pending_submits: Arc::new(AtomicUsize::new(0)),
+            queued_and_pending: Arc::new(AtomicUsize::new(0)),
+            max_pending_submits: MAX_PENDING_SUBMITS,
             caps,
             effective_cfg,
             vision_cfg,
@@ -1105,18 +1125,8 @@ fn handle_cmd(
             compiled_schema,
             allow_thinking_prefix,
             reply,
-            _queue_guard: _,
         } => {
             let mut params = *params;
-            if scheduler.stats().queued_requests >= MAX_PENDING_SUBMITS {
-                tracing::warn!(
-                    queued = scheduler.stats().queued_requests,
-                    limit = MAX_PENDING_SUBMITS,
-                    "rejected submission: scheduler queue at capacity"
-                );
-                let _ = reply.send(Err(WorkerError::Overloaded));
-                return false;
-            }
             let prompt_tokens = params.prompt_tokens.len();
             let stop_sequences = params.stop_sequences.clone();
             if compiled_schema.is_some() {
@@ -1258,11 +1268,32 @@ fn run_worker_loop(
             constrained_decoders.remove(&rel.seq_id);
         }
 
-        for admitted in scheduler.admit_pending() {
+        while let Some(admitted) = scheduler.admit_next_pending() {
+            let has_images = !admitted.images.is_empty();
             match engine.create_seq(admitted.seq_id, &admitted.prefix_hashes) {
                 Ok(matched) => {
                     scheduler.mark_created(admitted.seq_id);
-                    if !admitted.images.is_empty() {
+                    if has_images {
+                        // Drain pending commands/disconnects right before running ViT encode
+                        // so a recently cancelled sequence skips vision work completely.
+                        while let Ok(cmd) = cmd_rx.try_recv() {
+                            if handle_cmd(
+                                cmd,
+                                scheduler,
+                                tokenizer,
+                                postproc_tx,
+                                &mut constrained_decoders,
+                            ) {
+                                return;
+                            }
+                        }
+                        drain_postproc_feedback(feedback_rx, scheduler, &mut constrained_decoders);
+                        if !matches!(
+                            scheduler.state(admitted.seq_id),
+                            Some(RequestState::Prefilling { .. })
+                        ) {
+                            break;
+                        }
                         let image_refs: Vec<ImageInputRef<'_>> = admitted
                             .images
                             .iter()
@@ -1289,7 +1320,7 @@ fn run_worker_loop(
                                 );
                                 return;
                             }
-                            continue;
+                            break;
                         }
                     }
                     let applied = scheduler.apply_matched_prefix(admitted.seq_id, matched);
@@ -1304,6 +1335,11 @@ fn run_worker_loop(
                             "post-processor thread exited unexpectedly; stopping engine worker"
                         );
                         return;
+                    }
+                    // Yield after admitting one multimodal request so active decode streams and
+                    // cancellation handling advance before running another ViT encode.
+                    if has_images {
+                        break;
                     }
                 }
                 Err(err) => {
@@ -2200,5 +2236,45 @@ mod tests {
 
         handle.shutdown();
         join.join().unwrap();
+    }
+
+    #[test]
+    fn unified_queue_cap_enforces_limit_across_channel_and_scheduler_and_releases_on_admit_and_cancel(
+    ) {
+        let (handle, _cmd_rx) =
+            WorkerHandle::mock_for_test_with_limits(LoomVisionConfig::default(), 2);
+        let mut sched = Scheduler::new(1, 64, 0);
+
+        let p1 = handle.try_acquire_queue_slot().expect("slot 1");
+        let p2 = handle.try_acquire_queue_slot().expect("slot 2");
+        assert_eq!(handle.pending_queue_len(), 2);
+        assert_eq!(
+            handle.try_acquire_queue_slot().unwrap_err(),
+            WorkerError::Overloaded
+        );
+
+        let mut req1 = RequestParams::new(vec![1, 2], 4);
+        req1.queue_permit = Some(p1);
+        let mut req2 = RequestParams::new(vec![3, 4], 4);
+        req2.queue_permit = Some(p2);
+
+        let seq1 = sched.submit(req1).expect("submit seq1");
+        let seq2 = sched.submit(req2).expect("submit seq2");
+        // Permits remain held while entries wait inside Scheduler queue -> 3rd submit still rejected!
+        assert_eq!(handle.pending_queue_len(), 2);
+        assert_eq!(
+            handle.try_acquire_queue_slot().unwrap_err(),
+            WorkerError::Overloaded
+        );
+
+        // Admitting seq1 releases its queue slot immediately.
+        let admitted = sched.admit_next_pending().expect("admit seq1");
+        assert_eq!(admitted.seq_id, seq1);
+        assert_eq!(handle.pending_queue_len(), 1);
+
+        // Cancelling queued seq2 releases its queue slot immediately.
+        sched.cancel(seq2);
+        assert_eq!(handle.pending_queue_len(), 0);
+        assert!(handle.try_acquire_queue_slot().is_ok());
     }
 }

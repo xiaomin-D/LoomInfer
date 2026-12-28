@@ -36,13 +36,10 @@ struct Hy4VisionConfig {
   std::string hidden_act = "gelu";
   std::string interpolate_mode = "bilinear";
 
-  int32_t image_start_token_id = 120118;
-  int32_t image_end_token_id = 120119;
-  int32_t image_token_id = 120120;
-  int32_t image_newline_token_id = 120121;
-  int32_t video_start_token_id = 120122;
-  int32_t video_end_token_id = 120123;
-  int32_t video_token_id = 120124;
+  int32_t image_start_token_id = -1;
+  int32_t image_end_token_id = -1;
+  int32_t image_token_id = -1;
+  int32_t video_token_id = -1;
 
   int64_t effective_perceive_inter_i64() const {
     if (perceive_intermediate_size > 0) return static_cast<int64_t>(perceive_intermediate_size);

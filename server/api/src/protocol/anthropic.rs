@@ -291,13 +291,25 @@ pub(crate) fn parse_anthropic_messages_request(
                         tool_call_id: None,
                     });
                 } else {
-                    let mut text_parts = Vec::new();
+                    let mut content_buf = String::new();
+                    let mut prev_was_text = false;
                     let mut emitted_any = false;
+                    let push_text_part = |buf: &mut String, prev_text: &mut bool, s: &str| {
+                        if *prev_text {
+                            buf.push('\n');
+                        }
+                        buf.push_str(s);
+                        *prev_text = true;
+                    };
                     for b in blocks {
                         match b {
-                            AnthropicContentBlockWire::Text(s) => text_parts.push(s),
+                            AnthropicContentBlockWire::Text(s) => {
+                                push_text_part(&mut content_buf, &mut prev_was_text, &s);
+                            }
                             AnthropicContentBlockWire::Typed(blk) => match *blk {
-                                AnthropicTypedBlockWire::Text { text } => text_parts.push(text),
+                                AnthropicTypedBlockWire::Text { text } => {
+                                    push_text_part(&mut content_buf, &mut prev_was_text, &text);
+                                }
                                 AnthropicTypedBlockWire::Image { source } => {
                                     if role != ChatRole::User {
                                         return Err(ProtocolError::invalid(
@@ -323,22 +335,27 @@ pub(crate) fn parse_anthropic_messages_request(
                                         }
                                     };
                                     images.push(raw_img);
-                                    text_parts
-                                        .push(format_image_sentinel(&image_sentinel_prefix, idx));
+                                    // Match OpenAI Chat/Responses: never insert synthetic '\n' around image sentinels.
+                                    content_buf.push_str(&format_image_sentinel(
+                                        &image_sentinel_prefix,
+                                        idx,
+                                    ));
+                                    prev_was_text = false;
                                 }
                                 AnthropicTypedBlockWire::ToolResult {
                                     tool_use_id,
                                     is_error,
                                     content,
                                 } => {
-                                    if !text_parts.is_empty() {
+                                    if !content_buf.is_empty() {
                                         messages.push(ChatMessage {
                                             role: role.clone(),
-                                            content: std::mem::take(&mut text_parts).join("\n"),
+                                            content: std::mem::take(&mut content_buf),
                                             reasoning_content: None,
                                             tool_calls: Vec::new(),
                                             tool_call_id: None,
                                         });
+                                        prev_was_text = false;
                                     }
                                     let raw_content = match content {
                                         Some(c) => {
@@ -374,10 +391,10 @@ pub(crate) fn parse_anthropic_messages_request(
                             },
                         }
                     }
-                    if !text_parts.is_empty() || !emitted_any {
+                    if !content_buf.is_empty() || !emitted_any {
                         messages.push(ChatMessage {
                             role,
-                            content: text_parts.join("\n"),
+                            content: content_buf,
                             reasoning_content: None,
                             tool_calls: Vec::new(),
                             tool_call_id: None,
@@ -1088,5 +1105,34 @@ mod tests {
         assert_eq!(req.messages[1].content, "ok");
         assert_eq!(req.messages[2].role, ChatRole::User);
         assert_eq!(req.messages[2].content, "after");
+    }
+
+    #[test]
+    fn anthropic_image_blocks_do_not_insert_extra_newlines_around_sentinels() {
+        let req = parse_anthropic_messages_request(
+            r#"{
+                "max_tokens": 32,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Look:"},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
+                        {"type": "text", "text": "and"},
+                        {"type": "text", "text": "describe"}
+                    ]
+                }]
+            }"#,
+            "m",
+            MaxTokensRequirement::Required,
+        )
+        .unwrap();
+        assert_eq!(req.images.len(), 1);
+        let marker = crate::vision::format_image_sentinel(&req.image_sentinel_prefix, 0);
+        assert_eq!(req.messages.len(), 1);
+        assert_eq!(
+            req.messages[0].content,
+            format!("Look:{marker}and\ndescribe"),
+            "newlines must only separate adjacent text blocks, never surround image sentinels"
+        );
     }
 }

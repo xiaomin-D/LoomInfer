@@ -543,7 +543,8 @@ void ShuttlePager::reset() {
 }
 
 uint64_t ShuttlePager::recommended_loader_expert_ram_budget(uint64_t estimated_backbone_bytes,
-                                                            uint64_t estimated_total_expert_bytes) const {
+                                                            uint64_t estimated_total_expert_bytes,
+                                                            uint64_t extra_host_reserve_bytes) const {
   if (hw_.l2_expert_budget_bytes > 0) {
     return hw_.l2_expert_budget_bytes;
   }
@@ -560,7 +561,8 @@ uint64_t ShuttlePager::recommended_loader_expert_ram_budget(uint64_t estimated_b
         uma_budget / 16ULL,
         640ULL * 1024 * 1024,
         1536ULL * 1024 * 1024);
-    const uint64_t non_expert_reserve = estimated_backbone_bytes + kv_scratch_reserve;
+    const uint64_t non_expert_reserve =
+        estimated_backbone_bytes + kv_scratch_reserve + extra_host_reserve_bytes;
     const uint64_t avail_for_experts =
         (uma_budget > non_expert_reserve + (512ULL * 1024 * 1024))
             ? (uma_budget - non_expert_reserve)
@@ -587,7 +589,8 @@ uint64_t ShuttlePager::recommended_loader_expert_ram_budget(uint64_t estimated_b
       2048ULL * 1024 * 1024,
       8192ULL * 1024 * 1024);
 
-  const uint64_t non_expert_reserve = spilled_backbone_est + kv_prefix_reserve;
+  const uint64_t non_expert_reserve =
+      spilled_backbone_est + kv_prefix_reserve + extra_host_reserve_bytes;
   const uint64_t avail_for_experts =
       (hw_.l2_budget_bytes > non_expert_reserve + (2048ULL * 1024 * 1024))
           ? (hw_.l2_budget_bytes - non_expert_reserve)
@@ -597,7 +600,8 @@ uint64_t ShuttlePager::recommended_loader_expert_ram_budget(uint64_t estimated_b
     /* Allow Full-L2 HugePage when all experts fit with >= 6 GiB KV/prefix headroom above the OS
      * reserve so full-RAM models do not fall back to L3 NVMe demand paging near the boundary. */
     const uint64_t full_l2_kv_reserve = std::min<uint64_t>(kv_prefix_reserve, 6144ULL * 1024 * 1024);
-    const uint64_t full_l2_non_expert = spilled_backbone_est + full_l2_kv_reserve;
+    const uint64_t full_l2_non_expert =
+        spilled_backbone_est + full_l2_kv_reserve + extra_host_reserve_bytes;
     const uint64_t full_l2_avail =
         (hw_.l2_budget_bytes > full_l2_non_expert + (2048ULL * 1024 * 1024))
             ? (hw_.l2_budget_bytes - full_l2_non_expert)

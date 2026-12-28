@@ -256,6 +256,12 @@ LoomStatus Hy4FlashModel::load(const LoomEngineConfig& cfg) {
       (hy4_ops_->indexer_pool_groups_mrope_bf16 != nullptr) &&
       (hy4_ops_->indexer_pool_groups_mrope_mxfp4 != nullptr);
   const bool want_vision = tc.hy4_vision && cfg_.has_vision && hy4_vision_ops_ready;
+  if (tc.hy4_vision && cfg_.has_vision && !hy4_vision_ops_ready) {
+    std::fprintf(stderr,
+                 "[Loom][Hy4Flash] Native vision requested (LOOM_HY4_VISION=1) but active device backend "
+                 "does not provide CUDA Hy4 vision callbacks; continuing in text-only mode "
+                 "(set LOOM_HY4_VISION=0 to silence)\n");
+  }
   const uint64_t est_vision_host_bytes = want_vision ? (960ULL * 1024 * 1024) : 0ULL;
 
   blocks::LoaderOptions lopts{};
@@ -265,8 +271,8 @@ LoomStatus Hy4FlashModel::load(const LoomEngineConfig& cfg) {
   lopts.allow_partial_pinning = true;
   lopts.max_layers_override = cfg.max_layers_override;
   lopts.pinned_budget_bytes = cfg.pinned_budget_bytes;
-  lopts.expert_ram_budget_bytes =
-      shuttle_.recommended_loader_expert_ram_budget(est_backbone_bytes + est_vision_host_bytes, est_total_expert_bytes);
+  lopts.expert_ram_budget_bytes = shuttle_.recommended_loader_expert_ram_budget(
+      est_backbone_bytes, est_total_expert_bytes, est_vision_host_bytes);
 
   st = loader_.load_directory(cfg.hf_model_dir, lopts);
   if (st != LOOM_OK) {
@@ -294,9 +300,11 @@ LoomStatus Hy4FlashModel::load(const LoomEngineConfig& cfg) {
     const LoomStatus vst = vision_encoder_.load(loader_, cfg_.vision_cfg);
     if (vst != LOOM_OK) {
       std::fprintf(stderr,
-                   "[Loom][Hy4Flash] WARNING: Vision tower load failed (%d); continuing in text-only mode\n",
+                   "[Loom][Hy4Flash] ERROR: Vision tower load failed (%d) with LOOM_HY4_VISION=1 "
+                   "(pass LOOM_HY4_VISION=0 / [hy4] vision = false to start in text-only mode)\n",
                    static_cast<int>(vst));
       vision_encoder_.reset();
+      return vst;
     }
   }
 
@@ -985,23 +993,31 @@ LoomStatus Hy4FlashModel::parse_config_json(const std::string& model_dir) {
     }
     if (vcfg.out_hidden_size <= 0) vcfg.out_hidden_size = cfg_.hidden_size;
 
+    auto read_valid_i32 = [](const JsonVal& obj, const char* key, int32_t& dst) {
+      const auto* v = obj.get(key);
+      if (!v || !v->is_num()) return;
+      const double d = v->num();
+      if (!std::isfinite(d) || std::floor(d) != d) return;
+      if (d < static_cast<double>(std::numeric_limits<int32_t>::min()) ||
+          d > static_cast<double>(std::numeric_limits<int32_t>::max())) return;
+      dst = static_cast<int32_t>(d);
+    };
+
     if (root.get("image_start_token_id")) {
-      root.read_i32("image_start_token_id", vcfg.image_start_token_id);
+      read_valid_i32(root, "image_start_token_id", vcfg.image_start_token_id);
     } else {
-      root.read_i32("vision_start_token_id", vcfg.image_start_token_id);
+      read_valid_i32(root, "vision_start_token_id", vcfg.image_start_token_id);
     }
     if (root.get("image_end_token_id")) {
-      root.read_i32("image_end_token_id", vcfg.image_end_token_id);
+      read_valid_i32(root, "image_end_token_id", vcfg.image_end_token_id);
     } else {
-      root.read_i32("vision_end_token_id", vcfg.image_end_token_id);
+      read_valid_i32(root, "vision_end_token_id", vcfg.image_end_token_id);
     }
-    root.read_i32("image_token_id", vcfg.image_token_id);
-    root.read_i32("image_newline_token_id", vcfg.image_newline_token_id);
-    root.read_i32("video_start_token_id", vcfg.video_start_token_id);
-    root.read_i32("video_end_token_id", vcfg.video_end_token_id);
-    root.read_i32("video_token_id", vcfg.video_token_id);
+    read_valid_i32(root, "image_token_id", vcfg.image_token_id);
+    read_valid_i32(root, "video_token_id", vcfg.video_token_id);
 
-    for (const char* proc_fn : {"processor_config.json", "preprocessor_config.json"}) {
+    /* Load preprocessor_config.json defaults first, then override per valid field from processor_config.json. */
+    for (const char* proc_fn : {"preprocessor_config.json", "processor_config.json"}) {
       const std::filesystem::path pp = std::filesystem::path(model_dir) / proc_fn;
       std::ifstream pifs(pp);
       if (!pifs) continue;
@@ -1013,26 +1029,22 @@ LoomStatus Hy4FlashModel::parse_config_json(const std::string& model_dir) {
       if (!pparser.parse(proot) || !proot.is_obj()) continue;
       const JsonVal* ip = proot.get("image_processor");
       const JsonVal& pj = (ip && ip->is_obj()) ? *ip : proot;
-      bool found_img_proc = false;
       if (const auto* sz = pj.get("size"); sz && sz->is_obj()) {
-        if (sz->get("shortest_edge")) { sz->read_i32("shortest_edge", vcfg.min_pixels); found_img_proc = true; }
-        if (sz->get("longest_edge")) { sz->read_i32("longest_edge", vcfg.max_pixels); found_img_proc = true; }
+        read_valid_i32(*sz, "shortest_edge", vcfg.min_pixels);
+        read_valid_i32(*sz, "longest_edge", vcfg.max_pixels);
       }
-      if (pj.get("min_pixels")) { pj.read_i32("min_pixels", vcfg.min_pixels); found_img_proc = true; }
-      if (pj.get("max_pixels")) { pj.read_i32("max_pixels", vcfg.max_pixels); found_img_proc = true; }
+      read_valid_i32(pj, "min_pixels", vcfg.min_pixels);
+      read_valid_i32(pj, "max_pixels", vcfg.max_pixels);
       if (const auto* arr = pj.get("image_mean"); arr && arr->is_arr() && arr->arr().size() == 3) {
         if (arr->arr()[0].is_num() && arr->arr()[1].is_num() && arr->arr()[2].is_num()) {
           for (size_t i = 0; i < 3; ++i) vcfg.image_mean[i] = static_cast<float>(arr->arr()[i].num());
-          found_img_proc = true;
         }
       }
       if (const auto* arr = pj.get("image_std"); arr && arr->is_arr() && arr->arr().size() == 3) {
         if (arr->arr()[0].is_num() && arr->arr()[1].is_num() && arr->arr()[2].is_num()) {
           for (size_t i = 0; i < 3; ++i) vcfg.image_std[i] = static_cast<float>(arr->arr()[i].num());
-          found_img_proc = true;
         }
       }
-      if (found_img_proc) break;
     }
 
     std::string verr;
