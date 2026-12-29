@@ -157,7 +157,17 @@ void check_experts(const Fixture& f, const SafetensorsLoader& loader, bool tiere
   }
   loom::Hy4Config cfg{};
   cfg.routed_expert_hidden_size = cfg.moe_intermediate_size = 256;
+  cfg.n_routed_experts = 4;
+  cfg.is_dense_mlp_layer.assign(42, false);
+  cfg.is_dense_mlp_layer[0] = true;
   CHECK(cfg.validate_routed_experts(loader) == LOOM_OK);
+  // Missing expert in an active MoE layer or an entire active MoE layer must be rejected.
+  cfg.n_routed_experts = 5;
+  CHECK(cfg.validate_routed_experts(loader) == LOOM_ERR_IO);
+  cfg.n_routed_experts = 4;
+  cfg.is_dense_mlp_layer[0] = false;
+  CHECK(cfg.validate_routed_experts(loader) == LOOM_ERR_IO);
+  cfg.is_dense_mlp_layer[0] = true;
   cfg.moe_intermediate_size = 128;
   CHECK(cfg.validate_routed_experts(loader) == LOOM_ERR_IO);
   if (!tiered) {
