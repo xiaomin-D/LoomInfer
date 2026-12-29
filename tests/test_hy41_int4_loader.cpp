@@ -388,6 +388,15 @@ void check_variants(const fs::path& dir) {
   CHECK(loader.load_directory(dir.string(), opts) == LOOM_OK);
   CHECK(loader.is_experts_l3_tiered() && loader.stats().expert_quant_format == ExpertQuantFormat::kMxfp4);
   CHECK(cfg.validate_routed_experts(loader) == LOOM_ERR_UNSUPPORTED_MODEL);
+
+  // Full MoE checkpoint missing routed experts must be rejected, while dense-only partial loads pass.
+  SafetensorsLoader empty_loader;
+  loom::Hy4Config moe_cfg{};
+  moe_cfg.num_hidden_layers = 2;
+  moe_cfg.n_routed_experts = 4;
+  moe_cfg.is_dense_mlp_layer = {true, false};
+  CHECK(moe_cfg.validate_routed_experts(empty_loader, 2) == LOOM_ERR_IO);
+  CHECK(moe_cfg.validate_routed_experts(empty_loader, 1) == LOOM_OK);
 }
 
 void check_engram(const Fixture& f, const SafetensorsLoader& loader) {

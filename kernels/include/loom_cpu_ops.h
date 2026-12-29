@@ -213,6 +213,9 @@ LOOM_CPU_API int32_t loom_cpu_run_int4_routed_moe_experts(
  * an extra cross-CCD worker barrier per layer); larger batches execute Stage-0 on the worker pool.
  * All expert GEMV, SwiGLU, accumulation, and FP64 reduction stages run asynchronously on the
  * worker pool until `loom_cpu_wait_int4_routed_moe_experts(pool)` returns.
+ * Caller MUST NOT modify or free `tasks` or any buffers referenced by `tasks` / `reduce_opt`
+ * until `loom_cpu_wait_int4_routed_moe_experts(pool)` returns. Returns -1 if an async routed op
+ * is already in flight.
  */
 LOOM_CPU_API int32_t loom_cpu_begin_int4_routed_moe_experts(
     LoomCpuPoolHandle pool,
