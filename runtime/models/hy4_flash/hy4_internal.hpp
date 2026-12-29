@@ -222,7 +222,31 @@ struct Hy4Config {
   int32_t mrope_section[3] = {12, 10, 10};
   bool mrope_interleaved = true;
 
-  LoomStatus validate_routed_experts(const blocks::SafetensorsLoader& loader) const {
+  LoomStatus validate_routed_experts(const blocks::SafetensorsLoader& loader,
+                                     uint32_t active_layers = 0) const {
+    const uint32_t layer_cap =
+        (active_layers > 0 && active_layers < num_hidden_layers) ? active_layers : num_hidden_layers;
+    bool has_active_moe = false;
+    if (n_routed_experts > 0) {
+      for (uint32_t l = 0; l < layer_cap; ++l) {
+        const bool dense = (l < is_dense_mlp_layer.size()) ? is_dense_mlp_layer[l] : false;
+        if (!dense) {
+          has_active_moe = true;
+          break;
+        }
+      }
+    }
+    const auto& sources = loader.expert_l3_sources();
+    if (sources.empty()) {
+      if (has_active_moe) {
+        std::fprintf(stderr,
+                     "[Loom][Hy4Flash] Missing routed experts for active MoE layers "
+                     "(active_layers=%u, n_routed_experts=%d)\n",
+                     layer_cap, n_routed_experts);
+        return LOOM_ERR_IO;
+      }
+      return LOOM_OK;
+    }
     const auto format = loader.stats().expert_quant_format;
     if (format != blocks::ExpertQuantFormat::kNvfp4 && format != blocks::ExpertQuantFormat::kInt4G128) {
       std::fprintf(stderr, "[Loom][Hy4Flash] Routed experts require NVFP4 or INT4-g128 (got format %u)\n",
@@ -230,7 +254,7 @@ struct Hy4Config {
       return LOOM_ERR_UNSUPPORTED_MODEL;
     }
     // Both tiers retain these descriptors. The loader already checked gate/up/down consistency.
-    for (const auto& ex : loader.expert_l3_sources()) {
+    for (const auto& ex : sources) {
       if (ex.gate_proj.in_features != routed_expert_hidden_size ||
           ex.gate_proj.out_features != moe_intermediate_size) {
         std::fprintf(stderr,

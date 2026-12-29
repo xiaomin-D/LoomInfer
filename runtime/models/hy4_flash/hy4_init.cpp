@@ -281,7 +281,7 @@ LoomStatus Hy4FlashModel::load(const LoomEngineConfig& cfg) {
                  static_cast<int>(st), loader_.last_error().c_str());
     return st;
   }
-  st = cfg_.validate_routed_experts(loader_);
+  st = cfg_.validate_routed_experts(loader_, active_num_layers_);
   if (st != LOOM_OK) return st;
   is_int4_moe_ = (loader_.stats().expert_quant_format == blocks::ExpertQuantFormat::kInt4G128);
   if (is_int4_moe_ && (hy4_ops_->struct_size < LOOM_EXT_HY4_V2_INT4_SIZE || !hy4_ops_->int4_g128_gemm_bf16)) {
