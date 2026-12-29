@@ -266,6 +266,12 @@ class SafetensorsLoader {
     return (shard_id < shards_.size()) ? shards_[shard_id].full_path : kEmpty;
   }
 
+  /* Lightweight pre-load check: inspect model.safetensors.index.json (or single model.safetensors header)
+   * without mapping all shards or allocating expert slabs to detect if any tensor starts with `prefix`. */
+  static LoomStatus directory_has_tensor_prefix(const std::string& model_dir,
+                                                std::string_view prefix,
+                                                bool& out_found);
+
   /* Helper predicate exposed for unit tests and model loaders. */
   static bool is_vision_tensor(std::string_view name);
   static bool is_engram_embedding_tensor(std::string_view name);

@@ -32,6 +32,7 @@ auto_warmup = true          # Cold-start 512-1024t prefill self-warmup for tiere
 dflash2 = true              # Auto-discover sibling RadixArk/Qwen4-35B-A3B-Dflash2 drafter
 mtp = true                  # Built-in Qwen4 MTP fallback when DFlash2 is absent
 kv_fp8 = true               # Group-32 FP8 QSA KV (11.26 GiB @ 1M; set false for BF16 KV)
+vision = true               # Enable native BF16 ViT vision tower (0 B permanent VRAM)
 # batch_min_b = 4           # Min batch threshold for batched mode (2..32)
 # dflash2_max_ctx = 1_048_576 # Max context length for DFlash2 drafter (2048..1_048_576)
 # dflash2_min_prob = 0.05   # Minimum draft acceptance confidence threshold

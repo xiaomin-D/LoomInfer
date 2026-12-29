@@ -29,6 +29,11 @@ void MetalStream::release_sync_buffers() {
     qsa_radix_ws = nil;
     qsa_radix_ws_bytes = 0;
   }
+  if (stage_buf) {
+    MetalRuntime::instance().retire_buffer(stage_buf);
+    stage_buf = nil;
+    stage_off = 0;
+  }
 }
 
 id<MTLBuffer> MetalStream::ensure_qsa_radix_ws(id<MTLDevice> dev, size_t bytes) {
@@ -182,6 +187,8 @@ int32_t MetalStream::sync() {
   } else {
     end_compute_encoder();
   }
+  /* All earlier compute/blit commands on this FIFO queue have now completed; safe to rewind staging ring. */
+  stage_off = 0;
   return 0;
 }
 
@@ -208,7 +215,6 @@ MetalRuntime::~MetalRuntime() {
     }
     pipelines_.clear();
     ptr_pipelines_.clear();
-    stage_buf_ = nil;
     library_ = nil;
     default_stream_.release_sync_buffers();
     default_stream_.shared_event = nil;
@@ -292,9 +298,6 @@ bool MetalRuntime::ensure_initialized() {
       return false;
     }
     has_mpp_ = try_metal4;
-
-    stage_buf_ = [device_ newBufferWithLength:kStageBytes options:MTLResourceStorageModeShared];
-    stage_off_ = 0;
 
     /* Parallel Metal PSO pre-warm across all CPU cores (eliminates ~440ms cold PSO stall on step 1 & prefill!). */
     {
@@ -696,16 +699,24 @@ bool MetalRuntime::copy_h2d_staged(MetalStream* s, void* dst, const void* src, s
     std::memcpy(dst, src, bytes);
     return true;
   }
-  /* Fast zero-overhead path when no GPU work is queued on this stream! */
-  if (!s->cmd_buf) {
+  /* Fast zero-overhead path when no GPU work is queued or in-flight on this stream! */
+  const bool async_busy =
+      (s->last_async_cmd != nil && [s->last_async_cmd status] < MTLCommandBufferStatusCompleted);
+  if (!s->cmd_buf && !async_busy) {
+    s->stage_off = 0;
     std::memcpy(dst, src, bytes);
     return true;
+  }
+  if (!s->cmd_buf && async_busy) {
+    s->ensure_cmd_buf();
+    if (!s->cmd_buf) return false;
   }
   /* If src is ALSO a registered Metal buffer, blit directly without CPU stall! */
   BufferBinding src_b{};
   if (resolve_ptr(src, src_b)) {
     s->end_compute_encoder();
     id<MTLBlitCommandEncoder> blit = [s->cmd_buf blitCommandEncoder];
+    if (!blit) return false;
     [blit copyFromBuffer:src_b.buffer
             sourceOffset:src_b.offset
                 toBuffer:dst_b.buffer
@@ -714,28 +725,30 @@ bool MetalRuntime::copy_h2d_staged(MetalStream* s, void* dst, const void* src, s
     [blit endEncoding];
     return true;
   }
-  /* Small async H2D via circular staging ring -> zero pipeline bubble! */
-  if (stage_buf_ && bytes <= kStageBytes / 4) {
-    size_t off = 0;
-    {
-      std::lock_guard<std::mutex> lk(stage_mu_);
-      const size_t al_bytes = (bytes + 15ULL) & ~15ULL;
-      if (stage_off_ + al_bytes > kStageBytes) {
-        stage_off_ = 0;
-      }
-      off = stage_off_;
-      stage_off_ += al_bytes;
+  /* Small async H2D via per-stream 4 MiB staging ring -> zero pipeline bubble!
+   * When the ring would wrap over uncommitted or in-flight blits on this stream, fall through
+   * to sync() (rewinding stage_off = 0) + direct UMA memcpy instead of clobbering live staged bytes. */
+  if (bytes <= kStageBytes / 4) {
+    if (!s->stage_buf && device_) {
+      s->stage_buf = [device_ newBufferWithLength:kStageBytes options:MTLResourceStorageModeShared];
+      s->stage_off = 0;
     }
-    std::memcpy(static_cast<uint8_t*>([stage_buf_ contents]) + off, src, bytes);
-    s->end_compute_encoder();
-    id<MTLBlitCommandEncoder> blit = [s->cmd_buf blitCommandEncoder];
-    [blit copyFromBuffer:stage_buf_
-            sourceOffset:off
-                toBuffer:dst_b.buffer
-       destinationOffset:dst_b.offset
-                    size:bytes];
-    [blit endEncoding];
-    return true;
+    const size_t al_bytes = (bytes + 15ULL) & ~15ULL;
+    if (s->stage_buf && s->stage_off + al_bytes <= kStageBytes) {
+      const size_t off = s->stage_off;
+      s->end_compute_encoder();
+      id<MTLBlitCommandEncoder> blit = [s->cmd_buf blitCommandEncoder];
+      if (!blit) return false;
+      std::memcpy(static_cast<uint8_t*>([s->stage_buf contents]) + off, src, bytes);
+      s->stage_off = off + al_bytes;
+      [blit copyFromBuffer:s->stage_buf
+              sourceOffset:off
+                  toBuffer:dst_b.buffer
+         destinationOffset:dst_b.offset
+                      size:bytes];
+      [blit endEncoding];
+      return true;
+    }
   }
   /* Large H2D while GPU is busy: sync first, then direct UMA memcpy. */
   if (s->sync() != 0) return false;

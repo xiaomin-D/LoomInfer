@@ -130,6 +130,7 @@ add_library(loom_core STATIC
   runtime/speculative/dfly2_drafter.cpp
   runtime/speculative/spec_controller.cpp
   runtime/vision/hy4_vision_encoder.cpp
+  runtime/vision/qwen4_vision_encoder.cpp
 )
 target_include_directories(loom_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/runtime/include>
@@ -290,6 +291,12 @@ if(LOOM_BUILD_TESTS)
   add_test(NAME hy4_vision COMMAND test_hy4_vision)
   set_tests_properties(hy4_vision PROPERTIES LABELS "unit")
 
+  add_executable(test_qwen4_vision tests/test_qwen4_vision.cpp)
+  loom_apply_warnings(test_qwen4_vision)
+  target_link_libraries(test_qwen4_vision PRIVATE loom_runner loom_core)
+  add_test(NAME qwen4_vision COMMAND test_qwen4_vision --unit-only)
+  set_tests_properties(qwen4_vision PROPERTIES LABELS "unit")
+
   add_executable(test_cpu_nvfp4_ops tests/test_cpu_nvfp4_ops.cpp)
   loom_apply_warnings(test_cpu_nvfp4_ops)
   target_link_libraries(test_cpu_nvfp4_ops PRIVATE loom_core)
@@ -401,6 +408,9 @@ if(LOOM_BUILD_TESTS)
   set_tests_properties(spec_step PROPERTIES LABELS "unit")
 
   if(LOOM_CUDA_ENABLED OR LOOM_METAL_ENABLED)
+    add_test(NAME qwen4_vision_gpu COMMAND test_qwen4_vision --gpu-only)
+    set_tests_properties(qwen4_vision_gpu PROPERTIES LABELS "gpu" SKIP_RETURN_CODE 77)
+
     add_executable(test_shuttle_kv_pool tests/test_shuttle_kv_pool.cpp)
     loom_apply_warnings(test_shuttle_kv_pool)
     target_link_libraries(test_shuttle_kv_pool PRIVATE loom_core)

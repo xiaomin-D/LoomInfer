@@ -41,6 +41,10 @@ struct MetalStream {
   id<MTLBuffer> qsa_radix_ws = nil;
   size_t qsa_radix_ws_bytes = 0;
 
+  /* Per-stream lazy 4 MiB staging ring for async small H2D copies while GPU commands are in flight. */
+  id<MTLBuffer> stage_buf = nil;
+  size_t stage_off = 0;
+
   void release_sync_buffers();
   id<MTLBuffer> ensure_qsa_radix_ws(id<MTLDevice> dev, size_t bytes);
   void ensure_cmd_buf();
@@ -123,11 +127,8 @@ class MetalRuntime {
   std::unordered_map<std::string, id<MTLComputePipelineState>> pipelines_;
   std::unordered_map<const char*, id<MTLComputePipelineState>> ptr_pipelines_;
 
-  /* Small circular staging buffer (4 MiB) for async small H2D copies inside active command buffers. */
+  /* Per-stream staging ring capacity (4 MiB) for async small H2D copies inside active command buffers. */
   static constexpr size_t kStageBytes = 4ULL * 1024 * 1024;
-  std::mutex stage_mu_;
-  id<MTLBuffer> stage_buf_ = nil;
-  size_t stage_off_ = 0;
 
   /* Safe deferred retirement of replaced/freed MTLBuffers while unretained command buffers are active. */
   std::mutex retire_mu_;

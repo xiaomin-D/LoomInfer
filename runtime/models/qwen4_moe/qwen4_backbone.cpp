@@ -18,7 +18,8 @@ LoomStatus Qwen4FlashModel::run_v2_backbone_layers(int32_t num_seqs,
                                                    bool has_final_lm,
                                                    bool* out_prev_norm_fused,
                                                    const std::function<LoomStatus()>& before_layer1,
-                                                   bool mixed_sparse_qsa) {
+                                                   bool mixed_sparse_qsa,
+                                                   int32_t rope_pos_offset) {
   const int32_t D = static_cast<int32_t>(cfg_.hidden_size);
   const int32_t HC = static_cast<int32_t>(cfg_.hc_count);
   const int32_t HCD = static_cast<int32_t>(cfg_.hc_hidden_size());
@@ -146,7 +147,8 @@ LoomStatus Qwen4FlashModel::run_v2_backbone_layers(int32_t num_seqs,
     } else {
       st = run_qsa_layer_v2_paged(lg, T, graph_runner_.d_positions(), graph_runner_.d_slot_mapping(),
                                   graph_runner_.d_req_slots(), graph_runner_.d_token_to_seq(),
-                                  sparse_qsa, use_global_idx, attn_sub_in_mxfp8, mixed_sparse_qsa);
+                                  sparse_qsa, use_global_idx, attn_sub_in_mxfp8, mixed_sparse_qsa,
+                                  graph_runner_.d_rope_positions(), rope_pos_offset);
       if (st != LOOM_OK) return st;
     }
 
@@ -269,7 +271,7 @@ LoomStatus Qwen4FlashModel::run_backbone_v2_single(Qwen4SeqState& seq,
       (((start_pos + T) / R > smem_max_groups) ||
        (loom_device_backend_kind() == LOOM_DEVICE_BACKEND_CUDA && scratch_.idx_keys_global.ptr != nullptr));
 
-  /* Plan step metadata into ONE 1.5 KiB LoomStepMeta upload (ZERO per-sequence graph pointers!). */
+  /* Plan step metadata into ONE 1.8 KiB LoomStepMeta upload (ZERO per-sequence graph pointers!). */
   runtime::LoomStepMeta meta{};
   meta.clear_to_sink();
   for (int32_t i = 0; i < T; ++i) {
@@ -278,6 +280,7 @@ LoomStatus Qwen4FlashModel::run_backbone_v2_single(Qwen4SeqState& seq,
     if (phys_p <= 0) return LOOM_ERR_CUDA;
     meta.token_ids[i] = host_token_ids[i];
     meta.positions[i] = pos;
+    meta.rope_positions[i] = pos + seq.mrope_position_delta;
     meta.slot_mapping[i] = phys_p * ps + (pos % ps);
     meta.token_to_seq[i] = 0;
   }
@@ -294,7 +297,7 @@ LoomStatus Qwen4FlashModel::run_backbone_v2_single(Qwen4SeqState& seq,
     LoomStatus st = run_v2_backbone_layers(/*num_seqs=*/1, T, save_verify_inputs, do_dflash2_aux,
                                            sparse_qsa, use_global_idx, include_lm_mode != 0, &prev_norm_fused,
                                            eligible_cuda_graph ? std::function<LoomStatus()>{} : before_layer1,
-                                           mixed_sparse_qsa);
+                                           mixed_sparse_qsa, seq.mrope_position_delta);
     if (st != LOOM_OK) return st;
     return (include_lm_mode != 0)
                ? run_final_lm_head(T, prev_norm_fused, do_dflash2_aux, include_lm_mode, /*d2h_argmax=*/true)
@@ -331,7 +334,9 @@ LoomStatus Qwen4FlashModel::run_backbone_v2_single(Qwen4SeqState& seq,
 
 bool Qwen4FlashModel::will_use_v2_pingpong(const Qwen4SeqState& seq, int32_t T) const noexcept {
   return v2_pools_active_ && seq.uses_v2_kv && seq.state_slot > 0 && verify_scratch_slot_ > 0 &&
-         !embed_l3_ondemand_ && T >= 1 && T <= 8;
+         !embed_l3_ondemand_ && T >= 1 && T <= 8 &&
+         (!seq.has_vision() ||
+          seq.seq_len >= seq.aligned_vision_end(static_cast<int32_t>(cfg_.indexer_compress_ratio)));
 }
 
 LoomStatus Qwen4FlashModel::run_backbone_tokens(Qwen4SeqState& seq,
@@ -366,6 +371,16 @@ LoomStatus Qwen4FlashModel::run_backbone_tokens(Qwen4SeqState& seq,
   std::atomic<bool> local_ple_ok{true};
   std::atomic<bool>* active_ple_ok = ple_async_ok;
   bool waiting_ple_l1 = false;
+  struct PleAsyncDrainGuard {
+    const Qwen4PleWeights* ple = nullptr;
+    bool* waiting = nullptr;
+    ~PleAsyncDrainGuard() {
+      if (waiting && *waiting && ple) {
+        ple->wait_parallel_io();
+        *waiting = false;
+      }
+    }
+  } ple_drain_guard{overlap_ple_l1, &waiting_ple_l1};
   const size_t ple_tok_bytes = static_cast<size_t>(cfg_.ple_embed_dim);
   uint8_t* ple_hbuf = (overlap_ple_l1 != nullptr)
                           ? ensure_host_ple_buf(static_cast<size_t>(T) * ple_tok_bytes)
@@ -419,9 +434,14 @@ LoomStatus Qwen4FlashModel::run_backbone_tokens(Qwen4SeqState& seq,
    * Uses global RecurrentStatePool (O(1) Ping-Pong swap!) + ShuttleKvPool + model-level LoomGraphRunner! */
   if (will_use_v2_pingpong(seq, T)) {
     last_step_used_v2_pingpong_ = true;
+    /* Keep the model-level V2 CUDA graph disabled when seq.has_vision(): qsa_compress_groups_paged_bf16
+     * captures scalar rope_pos_offset = seq.mrope_position_delta by value, so sharing the delta=0 graph
+     * would corrupt compressed QSA group RoPE while keying by arbitrary per-image deltas would proliferate
+     * cached graphs across image resolutions (dynamic device offset requires a LoomQsaCompressPagedDesc ABI
+     * extension left for a follow-up). Post-vision decode still uses V2 fixed-address pools + DFlash2. */
     const bool v2_graph_ok =
         cuda_graph_enabled_ && !unified_memory_ && (!experts_l1_cached_ || experts_l1_indirect_) &&
-        !experts_l3_tiered_ && !profile_step;
+        !experts_l3_tiered_ && !profile_step && !seq.has_vision();
     if (v2_graph_ok) {
       if (LoomStatus pst = finalize_ple_l1(/*kick_stream=*/false); pst != LOOM_OK) return pst;
       return run_backbone_v2_single(seq, host_token_ids, start_pos, T, save_verify_inputs,
@@ -440,7 +460,7 @@ LoomStatus Qwen4FlashModel::run_backbone_tokens(Qwen4SeqState& seq,
   const bool mixed_sparse_step = sparse_qsa_step && (start_pos + 1 <= static_cast<int32_t>(cfg_.indexer_budget));
   const bool eligible_cuda_graph =
       cuda_graph_enabled_ && !unified_memory_ && (!experts_l1_cached_ || experts_l1_indirect_) &&
-      !experts_l3_tiered_ && !embed_l3_ondemand_ && !profile_step && T >= 1 && T <= 8;
+      !experts_l3_tiered_ && !embed_l3_ondemand_ && !profile_step && !seq.has_vision() && T >= 1 && T <= 8;
 
   if (eligible_cuda_graph) {
     /* For sparse QSA (>2048 ctx), ensure all historical groups [0 .. start_pos/R) are compressed once before launch. */
@@ -711,6 +731,12 @@ LoomStatus Qwen4FlashModel::run_backbone_tokens(Qwen4SeqState& seq,
     abort_ple();
     return LOOM_ERR_CUDA;
   }
+  if (seq.has_vision()) {
+    if (LoomStatus ist = inject_vision_embeddings(seq, start_pos, T, HC, scratch_.h.ptr); ist != LOOM_OK) {
+      abort_ple();
+      return ist;
+    }
+  }
 
   /* For V2 paged prefill (T > 8), upload physical KV slot_mapping + req_slot once before the 40-layer loop. */
   const bool eager_v2_paged = (seq.uses_v2_kv && kv_pool_.ready() && seq.kv_req_slot > 0);
@@ -722,6 +748,47 @@ LoomStatus Qwen4FlashModel::run_backbone_tokens(Qwen4SeqState& seq,
       eager_sparse &&
       (((start_pos + T) / eager_R > eager_smem_g) ||
        (loom_device_backend_kind() == LOOM_DEVICE_BACKEND_CUDA && scratch_.idx_keys_global.ptr != nullptr));
+
+  /* Prepare 3D Interleaved MRoPE or shifted 1D RoPE coordinates when sequence contains vision spans. */
+  const bool eager_need_mrope = seq.has_vision() && (start_pos < seq.aligned_vision_end(eager_R));
+  const int32_t eager_rope_offset = seq.has_vision() ? seq.mrope_position_delta : 0;
+  const int32_t* eager_d_mrope = nullptr;
+  const int32_t* eager_d_rope = static_cast<const int32_t*>(scratch_.positions.ptr);
+  int32_t v2_grp_g0 = 0;
+  int32_t v2_grp_ng = 0;
+  const int32_t* v2_d_grp_mrope = nullptr;
+  if (eager_need_mrope) {
+    v2_grp_g0 = start_pos / eager_R;
+    v2_grp_ng = (start_pos + T) / eager_R - v2_grp_g0;
+    if (LoomStatus mst = upload_mrope_positions(seq, start_pos, T, 0, v2_grp_ng, eager_d_mrope); mst != LOOM_OK) {
+      abort_ple();
+      return mst;
+    }
+    if (eager_v2_paged) {
+      if (v2_grp_ng > 0) {
+        host_grp_mrope_positions_.resize(static_cast<size_t>(v2_grp_ng) * 3ULL);
+        for (int32_t i = 0; i < v2_grp_ng; ++i) {
+          seq.mrope_pos_for((v2_grp_g0 + i) * eager_R,
+                            host_grp_mrope_positions_.data() + static_cast<size_t>(i) * 3ULL);
+        }
+        if (loom_cuda_memcpy_h2d(stream_, scratch_.idx_grp_mrope_pos.ptr, host_grp_mrope_positions_.data(),
+                                 host_grp_mrope_positions_.size() * sizeof(int32_t)) != 0) {
+          abort_ple();
+          return LOOM_ERR_CUDA;
+        }
+      }
+      v2_d_grp_mrope = static_cast<const int32_t*>(scratch_.idx_grp_mrope_pos.ptr);
+    }
+  } else if (eager_v2_paged && eager_rope_offset != 0) {
+    host_rope_positions_.resize(static_cast<size_t>(T));
+    for (int32_t i = 0; i < T; ++i) host_rope_positions_[static_cast<size_t>(i)] = start_pos + i + eager_rope_offset;
+    if (loom_cuda_memcpy_h2d(stream_, scratch_.shifted_rope_pos.ptr, host_rope_positions_.data(),
+                             static_cast<size_t>(T) * sizeof(int32_t)) != 0) {
+      abort_ple();
+      return LOOM_ERR_CUDA;
+    }
+    eager_d_rope = static_cast<const int32_t*>(scratch_.shifted_rope_pos.ptr);
+  }
   if (eager_v2_paged) {
     const int32_t ps = kv_pool_.page_size();
     host_slot_mapping_.resize(static_cast<size_t>(T));
@@ -795,11 +862,15 @@ LoomStatus Qwen4FlashModel::run_backbone_tokens(Qwen4SeqState& seq,
                                   static_cast<const int32_t*>(scratch_.v2_slot_mapping.ptr),
                                   static_cast<const int32_t*>(scratch_.v2_req_slots.ptr),
                                   static_cast<const int32_t*>(scratch_.v2_tok_to_seq.ptr),
-                                  eager_sparse, eager_global_idx, /*sub_in_mxfp8_ready=*/false, eager_mixed_sparse);
+                                  eager_sparse, eager_global_idx, /*sub_in_mxfp8_ready=*/false, eager_mixed_sparse,
+                                  eager_d_rope, eager_rope_offset, eager_d_mrope,
+                                  v2_grp_g0, v2_grp_ng, v2_d_grp_mrope);
       if (st != LOOM_OK) { abort_ple(); return st; }
       sync_mark(t_qsa_us, t_mark);
     } else {
-      st = run_qsa_layer(lg, seq.qsa_caches[static_cast<size_t>(lg.full_idx)], start_pos, T, 0);
+      st = run_qsa_layer(lg, seq.qsa_caches[static_cast<size_t>(lg.full_idx)], start_pos, T,
+                         eager_rope_offset, /*graph_mode=*/false, eager_d_mrope,
+                         seq.has_vision() ? &seq : nullptr);
       if (st != LOOM_OK) { abort_ple(); return st; }
       sync_mark(t_qsa_us, t_mark);
     }

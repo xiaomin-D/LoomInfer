@@ -717,7 +717,7 @@ LoomStatus Qwen4FlashModel::run_mtp_step(Qwen4SeqState& seq,
   const bool want_prob = (do_emit && out_draft_prob != nullptr);
   const bool sparse_mtp_qsa = (start_pos + T > static_cast<int32_t>(cfg_.indexer_budget));
   const bool eligible_mtp_graph =
-      cuda_graph_enabled_ && !unified_memory_ && !embed_l3_ondemand_ && T >= 1 && T <= 8;
+      cuda_graph_enabled_ && !unified_memory_ && !embed_l3_ondemand_ && !seq.has_vision() && T >= 1 && T <= 8;
 
   if (T <= 64) {
     int32_t* io_slot = h_main_io_pin_.as<int32_t>() + static_cast<size_t>(main_io_ring_) * 256u;
@@ -735,7 +735,7 @@ LoomStatus Qwen4FlashModel::run_mtp_step(Qwen4SeqState& seq,
     if (eligible_mtp_graph && mtp_pos_offset_ != 0) {
       int32_t* h_rpos = io_slot + 128;
       for (int32_t i = 0; i < T; ++i) h_rpos[i] = start_pos + i + mtp_pos_offset_;
-      if (loom_cuda_memcpy_h2d(stream_, scratch_.mtp_rope_pos.ptr, h_rpos,
+      if (loom_cuda_memcpy_h2d(stream_, scratch_.shifted_rope_pos.ptr, h_rpos,
                                static_cast<size_t>(T) * sizeof(int32_t)) != 0) {
         return LOOM_ERR_CUDA;
       }
@@ -752,15 +752,31 @@ LoomStatus Qwen4FlashModel::run_mtp_step(Qwen4SeqState& seq,
   }
 
   const int32_t R_idx = static_cast<int32_t>(cfg_.indexer_compress_ratio);
+  const int32_t eff_mtp_rope_offset = mtp_pos_offset_ + (seq.has_vision() ? seq.mrope_position_delta : 0);
+  const bool mtp_need_mrope = seq.has_vision() && (start_pos < seq.aligned_vision_end(R_idx));
+  const int32_t* mtp_d_mrope = nullptr;
+  if (mtp_need_mrope) {
+    st = upload_mrope_positions(seq, start_pos, T, mtp_pos_offset_, 1, mtp_d_mrope);
+    if (st != LOOM_OK) return st;
+  }
   if (eligible_mtp_graph && sparse_mtp_qsa && seq.mtp_qsa_cache.num_compressed_groups < start_pos / R_idx) {
-    st = compress_pending_qsa_groups(mtp_.layer, seq.mtp_qsa_cache, start_pos, mtp_pos_offset_);
+    st = compress_pending_qsa_groups(mtp_.layer, seq.mtp_qsa_cache, start_pos, eff_mtp_rope_offset,
+                                     seq.has_vision() ? &seq : nullptr);
     if (st != LOOM_OK) return st;
   }
 
   auto run_mtp_body = [&](bool graph_mode) -> LoomStatus {
     /* 1. Fuse normalized token embedding + normalized 4-stream previous hidden state. */
-    if (embed_lookup_tokens(host_tokens, T, /*hc_mult=*/1, scratch_.mtp_emb_tmp.ptr) != LOOM_OK ||
-        qwen4_ops_->rmsnorm_plus1_bf16(stream_, scratch_.mtp_emb_tmp.ptr, mtp_.pre_fc_norm_embedding.ptr, T, D, 1, cfg_.rms_norm_eps, scratch_.mtp_emb_tmp.ptr) != 0 ||
+    if (embed_lookup_tokens(host_tokens, T, /*hc_mult=*/1, scratch_.mtp_emb_tmp.ptr) != LOOM_OK) {
+      return LOOM_ERR_CUDA;
+    }
+    /* When prefill/sync spans visual placeholder tokens (`host_tokens[i]` is prompt position `start_pos + 1 + i`),
+     * overlay the exact encoded visual embeddings so MTP QSA state stays aligned with the target backbone. */
+    if (LoomStatus ist = inject_vision_embeddings(seq, start_pos + 1, T, /*hc_mult=*/1, scratch_.mtp_emb_tmp.ptr);
+        ist != LOOM_OK) {
+      return ist;
+    }
+    if (qwen4_ops_->rmsnorm_plus1_bf16(stream_, scratch_.mtp_emb_tmp.ptr, mtp_.pre_fc_norm_embedding.ptr, T, D, 1, cfg_.rms_norm_eps, scratch_.mtp_emb_tmp.ptr) != 0 ||
         loom_cuda_gemm_bf16(stream_, scratch_.mtp_emb_tmp.ptr, mtp_.fc_embedding.ptr, nullptr,
                             T, D, D, 1.0f, 0.0f, scratch_.mtp_emb_proj.ptr) != 0 ||
         qwen4_ops_->rmsnorm_plus1_bf16(stream_, d_prev_h_4stream, mtp_.pre_fc_norm_hidden.ptr, T * HC, D, HC, cfg_.rms_norm_eps, scratch_.mtp_h_norm.ptr) != 0 ||
@@ -776,7 +792,8 @@ LoomStatus Qwen4FlashModel::run_mtp_step(Qwen4SeqState& seq,
     LoomStatus lst = run_hc_pre(mtp_.layer.attn_hc, scratch_.mtp_h_in.ptr, T,
                                 scratch_.sub_in.ptr, scratch_.h_norm.ptr, &inj_ptr, &inj_stride);
     if (lst != LOOM_OK) return lst;
-    lst = run_qsa_layer(mtp_.layer, seq.mtp_qsa_cache, start_pos, T, mtp_pos_offset_, graph_mode);
+    lst = run_qsa_layer(mtp_.layer, seq.mtp_qsa_cache, start_pos, T, eff_mtp_rope_offset, graph_mode,
+                        mtp_d_mrope, seq.has_vision() ? &seq : nullptr);
     if (lst != LOOM_OK) return lst;
     if ((lst = run_hc_inject_only(inj_ptr, inj_stride, T, scratch_.mtp_h_in.ptr)) != LOOM_OK) return lst;
 

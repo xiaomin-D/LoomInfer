@@ -121,6 +121,42 @@ struct DflashQkvPrepParams {
   int32_t Hq, Hkv, HD, rot, ring_cap, plus_one;
   float rope_theta, eps;
 };
+struct Qwen4VitPosEmbedParams {
+  int32_t num_grid_per_side, grid_h, grid_w, merge_size, hidden_dim;
+};
+struct Qwen4VitLayerNormParams {
+  int32_t rows, dim, has_bias;
+  float eps;
+};
+struct Qwen4VitGeluParams {
+  int64_t num_elems;
+  int32_t approx_tanh;
+  int32_t pad0;
+};
+struct Qwen4VitQkvSplitRopeParams {
+  int32_t seq_len, num_heads, head_dim;
+};
+struct Qwen4VitAttnParams {
+  int32_t seq_len, num_heads, head_dim, smem_stride;
+  float scale;
+};
+struct Qwen4RopeMropeParams {
+  int32_t T, H, D, rot, mrope_s1, mrope_s2;
+  float theta;
+};
+struct QsaQkvPrepMropeParams {
+  int32_t Hq, Hkv, HD, rot, mrope_s1, mrope_s2, idx_q_dim, idx_d;
+  float rope_theta, eps;
+  int32_t has_slot_map, has_idx_qk_out, has_idx_raw_dst;
+};
+struct QsaCompressMropeParams {
+  int32_t g0, ng, R, D, rot, mrope_s1, mrope_s2, raw_ring_cap;
+  float theta, eps;
+};
+struct QsaCompressPagedMropeParams {
+  int32_t g0, ng, max_pages_per_seq, page_size, R, D, rot, mrope_s1, mrope_s2;
+  float theta, eps;
+};
 
 template <typename HostPtrT>
 struct CachedTableT {
@@ -2487,6 +2523,211 @@ int32_t metal_wrap_moe_partial_hc_inject_shared_rmsnorm_plus1_mxfp8_bf16(
       d->out_hn_bf16, d->out_fp8_u8, d->out_ue8m0_u8);
 }
 
+int32_t metal_qwen4_vit_add_pos_embed_bf16(void* stream, void* inout_patches_bf16,
+                                           const void* pos_embed_table_bf16,
+                                           int32_t num_grid_per_side, int32_t grid_h,
+                                           int32_t grid_w, int32_t merge_size,
+                                           int32_t hidden_dim) {
+  const int64_t num_rows = static_cast<int64_t>(grid_h) * static_cast<int64_t>(grid_w);
+  BufferBinding bio{}, bpos{};
+  MetalStream* s = (num_grid_per_side > 0 && grid_h > 0 && grid_w > 0 && merge_size > 0 &&
+                    (grid_h % merge_size) == 0 && (grid_w % merge_size) == 0 && hidden_dim > 0 &&
+                    num_rows <= static_cast<int64_t>(INT32_MAX))
+                       ? prep_stream(stream, inout_patches_bf16, bio, pos_embed_table_bf16, bpos)
+                       : nullptr;
+  if (!s) return -1;
+  Qwen4VitPosEmbedParams p{num_grid_per_side, grid_h, grid_w, merge_size, hidden_dim};
+  return run_tg(s->ensure_compute_encoder(), "qwen4_vit_add_pos_embed_bf16_k",
+                sz3(num_rows), sz3(256), p, bio, bpos);
+}
+
+int32_t metal_qwen4_vit_layernorm_bf16(void* stream, const void* x_bf16, const void* weight_bf16,
+                                       const void* bias_bf16, int32_t rows, int32_t dim,
+                                       float eps, void* out_bf16) {
+  if (rows < 0 || dim <= 0 || !std::isfinite(eps) || !(eps > 0.0f)) return -1;
+  if (rows == 0) return 0;
+  BufferBinding bx{}, bw{}, bb{}, bo{};
+  MetalStream* s = prep_stream(stream, x_bf16, bx, weight_bf16, bw, out_bf16, bo);
+  if (!s || !resolve_opt(bias_bf16, bw, bb)) return -1;
+  Qwen4VitLayerNormParams p{rows, dim, bias_bf16 ? 1 : 0, eps};
+  return run_tg(s->ensure_compute_encoder(), "qwen4_vit_layernorm_bf16_k",
+                sz3(rows), sz3(256), p, bx, bw, bb, bo);
+}
+
+int32_t metal_qwen4_vit_gelu_bf16(void* stream, void* inout_bf16, int64_t num_elems,
+                                  int32_t approx_tanh) {
+  if (num_elems < 0) return -1;
+  if (num_elems == 0) return 0;
+  BufferBinding bx{};
+  MetalStream* s = prep_stream(stream, inout_bf16, bx);
+  if (!s) return -1;
+  Qwen4VitGeluParams p{num_elems, approx_tanh, 0};
+  return run_1d(s->ensure_compute_encoder(), "qwen4_vit_gelu_bf16_k",
+                std::min<int64_t>(num_elems, 4194304LL), 256u, p, bx);
+}
+
+int32_t metal_qwen4_vit_qkv_split_rope2d_bf16(void* stream, const void* qkv_bf16,
+                                              const float* cos_f32, const float* sin_f32,
+                                              int32_t seq_len, int32_t num_heads, int32_t head_dim,
+                                              void* q_out_bf16, void* k_out_bf16,
+                                              void* v_out_bf16) {
+  if (seq_len < 0 || num_heads <= 0 || head_dim <= 0 || (head_dim & 1) != 0) return -1;
+  if (seq_len == 0) return 0;
+  BufferBinding bqkv{}, bcos{}, bsin{}, bq{}, bk{}, bv{};
+  MetalStream* s = prep_stream(stream, qkv_bf16, bqkv, cos_f32, bcos, sin_f32, bsin,
+                               q_out_bf16, bq, k_out_bf16, bk, v_out_bf16, bv);
+  if (!s) return -1;
+  const int64_t total = static_cast<int64_t>(seq_len) * num_heads * (head_dim >> 1);
+  Qwen4VitQkvSplitRopeParams p{seq_len, num_heads, head_dim};
+  return run_1d(s->ensure_compute_encoder(), "qwen4_vit_qkv_split_rope2d_bf16_k",
+                std::min<int64_t>(total, 4194304LL), 256u, p, bqkv, bcos, bsin, bq, bk, bv);
+}
+
+int32_t metal_qwen4_vit_bidirectional_attn_bf16(void* stream, const void* q_bf16,
+                                                const void* k_bf16, const void* v_bf16,
+                                                int32_t seq_len, int32_t num_heads,
+                                                int32_t head_dim, float scale, void* out_bf16) {
+  if (seq_len < 0 || num_heads <= 0 || num_heads > 65535 || head_dim <= 0 || head_dim > 256 ||
+      !std::isfinite(scale)) {
+    return -1;
+  }
+  if (seq_len == 0) return 0;
+  BufferBinding bq{}, bk{}, bv{}, bo{};
+  MetalStream* s = prep_stream(stream, q_bf16, bq, k_bf16, bk, v_bf16, bv, out_bf16, bo);
+  if (!s) return -1;
+  if (head_dim <= 128) {
+    const int32_t smem_stride = ((head_dim + 7) / 8) * 8;
+    Qwen4VitAttnParams p{seq_len, num_heads, head_dim, smem_stride, scale};
+    return run_tg(s->ensure_compute_encoder(), "qwen4_vit_bidirectional_attn_bf16_k",
+                  sz3((seq_len + 7) / 8, num_heads), sz3(256), p, bq, bk, bv, bo);
+  }
+  Qwen4VitAttnParams p{seq_len, num_heads, head_dim, head_dim, scale};
+  return run_tg(s->ensure_compute_encoder(), "qwen4_vit_bidirectional_attn_generic_bf16_k",
+                sz3(seq_len, num_heads), sz3(256), p, bq, bk, bv, bo);
+}
+
+int32_t metal_qwen4_rope_neox_partial_mrope_bf16(void* stream, void* x_bf16,
+                                                 const int32_t* mrope_pos3_dev,
+                                                 int32_t num_tokens, int32_t num_heads,
+                                                 int32_t head_dim, int32_t rotary_dim,
+                                                 int32_t mrope_s1, int32_t mrope_s2,
+                                                 float rope_theta) {
+  if (num_tokens < 0 || num_heads <= 0 || head_dim <= 0 || rotary_dim <= 0 ||
+      (rotary_dim & 1) != 0 || rotary_dim > head_dim || mrope_s1 < 0 || mrope_s2 < 0) {
+    return -1;
+  }
+  if (num_tokens == 0) return 0;
+  BufferBinding bx{}, bpos{};
+  MetalStream* s = prep_stream(stream, x_bf16, bx, mrope_pos3_dev, bpos);
+  if (!s) return -1;
+  const int64_t total = static_cast<int64_t>(num_tokens) * num_heads * (rotary_dim >> 1);
+  Qwen4RopeMropeParams p{num_tokens, num_heads, head_dim, rotary_dim, mrope_s1, mrope_s2, rope_theta};
+  return run_1d(s->ensure_compute_encoder(), "qwen4_rope_neox_partial_mrope_bf16_k",
+                total, 256u, p, bx, bpos);
+}
+
+int32_t metal_qwen4_qsa_qkv_prep_mrope_bf16(void* stream, const LoomQkvPrepMropeDesc* d) {
+  if (!d || d->num_tokens < 0 || d->num_tokens > 65535 || d->num_q_heads <= 0 || d->num_kv_heads <= 0 ||
+      d->head_dim <= 0 || d->rotary_dim <= 0 || (d->rotary_dim & 1) != 0 || d->rotary_dim > 256 ||
+      d->rotary_dim > d->head_dim || d->mrope_s1 < 0 || d->mrope_s2 < 0 || d->idx_q_dim < 0 || d->idx_d < 0) {
+    return -1;
+  }
+  const uint64_t idx_qk_dim64 = static_cast<uint64_t>(d->idx_q_dim) + static_cast<uint64_t>(d->idx_d);
+  const uint64_t qg_dim64 =
+      2ULL * static_cast<uint64_t>(d->num_q_heads) * static_cast<uint64_t>(d->head_dim);
+  const uint64_t kv2_dim64 =
+      2ULL * static_cast<uint64_t>(d->num_kv_heads) * static_cast<uint64_t>(d->head_dim);
+  if (idx_qk_dim64 > static_cast<uint64_t>(INT32_MAX) ||
+      qg_dim64 > static_cast<uint64_t>(INT32_MAX) ||
+      kv2_dim64 > static_cast<uint64_t>(INT32_MAX) ||
+      qg_dim64 + kv2_dim64 + idx_qk_dim64 > static_cast<uint64_t>(INT32_MAX)) {
+    return -1;
+  }
+  const uint64_t idx_tgs64 = (d->idx_qk_out_opt || (d->idx_k_raw_dst_opt && d->slot_map_opt))
+                                 ? ((idx_qk_dim64 + 255ULL) / 256ULL)
+                                 : 0ULL;
+  const uint64_t grid_x64 = static_cast<uint64_t>(d->num_q_heads) +
+                            2ULL * static_cast<uint64_t>(d->num_kv_heads) + idx_tgs64;
+  if (grid_x64 == 0 || grid_x64 > static_cast<uint64_t>(INT32_MAX)) {
+    return -1;
+  }
+  if (d->num_tokens == 0) return 0;
+  BufferBinding bf{}, bqn{}, bkn{}, bpos{}, bsm{}, bq{}, bg{}, bk{}, bv{}, biq{}, bir{};
+  MetalStream* s = prep_stream(stream, d->fused_bf16, bf, d->q_norm_w_bf16, bqn,
+                               d->k_norm_w_bf16, bkn, d->mrope_pos3_dev, bpos,
+                               d->q_out_bf16, bq, d->gate_out_bf16, bg,
+                               d->k_out_bf16, bk, d->v_out_bf16, bv);
+  if (!s || !resolve_opt(d->slot_map_opt, bpos, bsm) ||
+      !resolve_opt(d->idx_qk_out_opt, bv, biq) ||
+      !resolve_opt(d->idx_k_raw_dst_opt, bv, bir)) {
+    return -1;
+  }
+  QsaQkvPrepMropeParams p{d->num_q_heads, d->num_kv_heads, d->head_dim, d->rotary_dim,
+                          d->mrope_s1, d->mrope_s2, d->idx_q_dim, d->idx_d,
+                          d->rope_theta, d->eps, d->slot_map_opt ? 1 : 0,
+                          d->idx_qk_out_opt ? 1 : 0, d->idx_k_raw_dst_opt ? 1 : 0};
+  return run_tg(s->ensure_compute_encoder(), "qwen4_qsa_qkv_prep_mrope_bf16_k",
+                sz3(grid_x64, d->num_tokens), sz3(256), p,
+                bf, bqn, bkn, bpos, bsm, bq, bg, bk, bv, biq, bir);
+}
+
+int32_t metal_qwen4_qsa_compress_groups_mrope_bf16(
+    void* stream, const void* idx_k_raw_bf16, const void* k_norm_w_bf16,
+    const int32_t* grp_mrope_pos3_dev, int32_t g0, int32_t num_new_groups,
+    int32_t compress_ratio, int32_t head_dim, int32_t rotary_dim,
+    int32_t mrope_s1, int32_t mrope_s2, float rope_theta, float eps,
+    int32_t raw_ring_cap, void* idx_k_grp_bf16) {
+  if (g0 < 0 || num_new_groups < 0 || compress_ratio <= 0 || head_dim <= 0 || head_dim > 256 ||
+      rotary_dim <= 0 || (rotary_dim & 1) != 0 || rotary_dim > head_dim ||
+      mrope_s1 < 0 || mrope_s2 < 0 || raw_ring_cap < 0 ||
+      (raw_ring_cap > 0 && (raw_ring_cap % compress_ratio) != 0)) {
+    return -1;
+  }
+  const int64_t g_end = static_cast<int64_t>(g0) + static_cast<int64_t>(num_new_groups);
+  if (g_end > static_cast<int64_t>(INT32_MAX) ||
+      g_end * static_cast<int64_t>(compress_ratio) > static_cast<int64_t>(INT32_MAX)) {
+    return -1;
+  }
+  if (num_new_groups == 0) return 0;
+  BufferBinding br{}, bw{}, bpos{}, bg{};
+  MetalStream* s = prep_stream(stream, idx_k_raw_bf16, br, k_norm_w_bf16, bw,
+                               grp_mrope_pos3_dev, bpos, idx_k_grp_bf16, bg);
+  if (!s) return -1;
+  QsaCompressMropeParams p{g0, num_new_groups, compress_ratio, head_dim, rotary_dim,
+                           mrope_s1, mrope_s2, raw_ring_cap, rope_theta, eps};
+  return run_tg(s->ensure_compute_encoder(), "qwen4_qsa_compress_groups_mrope_bf16_k",
+                sz3(num_new_groups), sz3(((head_dim + 31) / 32) * 32), p, br, bw, bpos, bg);
+}
+
+int32_t metal_qwen4_qsa_compress_groups_paged_mrope_bf16(
+    void* stream, const LoomQsaCompressPagedMropeDesc* d) {
+  if (!d || d->g0 < 0 || d->num_groups < 0 || d->page_size <= 0 || d->compress_ratio <= 0 ||
+      (d->page_size % d->compress_ratio) != 0 || d->max_pages_per_seq <= 0 ||
+      d->head_dim <= 0 || d->head_dim > 256 || d->rotary_dim <= 0 ||
+      (d->rotary_dim & 1) != 0 || d->rotary_dim > d->head_dim ||
+      d->mrope_s1 < 0 || d->mrope_s2 < 0) {
+    return -1;
+  }
+  const int64_t max_groups =
+      static_cast<int64_t>(d->max_pages_per_seq) * static_cast<int64_t>(d->page_size / d->compress_ratio);
+  const int64_t g_end = static_cast<int64_t>(d->g0) + static_cast<int64_t>(d->num_groups);
+  if (g_end > max_groups || g_end > static_cast<int64_t>(INT32_MAX)) {
+    return -1;
+  }
+  if (d->num_groups == 0) return 0;
+  BufferBinding br{}, bw{}, bpt{}, brs{}, bpos{}, bg{};
+  MetalStream* s = prep_stream(stream, d->idx_k_raw_pool, br, d->k_norm_w_bf16, bw,
+                               d->req_page_table, bpt, d->req_slots, brs,
+                               d->grp_mrope_pos3_dev, bpos, d->idx_k_grp_pool, bg);
+  if (!s) return -1;
+  QsaCompressPagedMropeParams p{d->g0, d->num_groups, d->max_pages_per_seq, d->page_size,
+                                d->compress_ratio, d->head_dim, d->rotary_dim,
+                                d->mrope_s1, d->mrope_s2, d->rope_theta, d->eps};
+  return run_tg(s->ensure_compute_encoder(), "qwen4_qsa_compress_groups_paged_mrope_bf16_k",
+                sz3(d->num_groups), sz3(((d->head_dim + 31) / 32) * 32), p,
+                br, bw, bpt, brs, bpos, bg);
+}
+
 const LoomExtQwen4Ops kMetalQwen4Ops = {
     .struct_size = sizeof(LoomExtQwen4Ops),
     .abi_version = LOOM_KERNEL_ABI_VERSION,
@@ -2583,6 +2824,15 @@ const LoomExtQwen4Ops kMetalQwen4Ops = {
     .swiglu_split_mxfp8 = nullptr,
     .split_gdn_conv1d_k4_bf16 = nullptr,
     .hc_up_mix_fp8_splitk16_prequant_mxfp8_bf16 = nullptr,
+    .vit_add_pos_embed_qwen4_bf16 = metal_qwen4_vit_add_pos_embed_bf16,
+    .vit_layernorm_bf16 = metal_qwen4_vit_layernorm_bf16,
+    .vit_gelu_bf16 = metal_qwen4_vit_gelu_bf16,
+    .vit_qkv_split_rope2d_bf16 = metal_qwen4_vit_qkv_split_rope2d_bf16,
+    .vit_bidirectional_attn_bf16 = metal_qwen4_vit_bidirectional_attn_bf16,
+    .rope_neox_partial_mrope_bf16 = metal_qwen4_rope_neox_partial_mrope_bf16,
+    .qsa_qkv_prep_mrope_bf16 = metal_qwen4_qsa_qkv_prep_mrope_bf16,
+    .qsa_compress_groups_mrope_bf16 = metal_qwen4_qsa_compress_groups_mrope_bf16,
+    .qsa_compress_groups_paged_mrope_bf16 = metal_qwen4_qsa_compress_groups_paged_mrope_bf16,
 };
 
 int32_t metal_muse_nvfp4_embed_lookup_bf16(

@@ -296,6 +296,53 @@ typedef struct LoomHcUpMixSplitkDesc {
   void* out_mxfp8_sc_u8;
 } LoomHcUpMixSplitkDesc;
 
+/* Descriptor for fused QSA QKV norm+3D Interleaved MRoPE+scatter prep. */
+typedef struct LoomQkvPrepMropeDesc {
+  const void* fused_bf16;
+  const void* q_norm_w_bf16;
+  const void* k_norm_w_bf16;
+  const int32_t* mrope_pos3_dev;    /* [num_tokens, 3] */
+  const int32_t* slot_map_opt;
+  int32_t num_tokens;
+  int32_t num_q_heads;
+  int32_t num_kv_heads;
+  int32_t head_dim;
+  int32_t rotary_dim;
+  int32_t mrope_s1;
+  int32_t mrope_s2;
+  int32_t idx_q_dim;
+  int32_t idx_d;
+  float rope_theta;
+  float eps;
+  void* q_out_bf16;
+  void* gate_out_bf16;
+  void* k_out_bf16;
+  void* v_out_bf16;
+  void* idx_qk_out_opt;
+  void* idx_k_raw_dst_opt;
+} LoomQkvPrepMropeDesc;
+
+/* Descriptor for paged QSA group compression with 3D Interleaved MRoPE. */
+typedef struct LoomQsaCompressPagedMropeDesc {
+  const void* idx_k_raw_pool;
+  const void* k_norm_w_bf16;
+  const int32_t* req_page_table;
+  const int32_t* req_slots;         /* [1] single sequence req_slot */
+  const int32_t* grp_mrope_pos3_dev; /* [num_groups, 3] */
+  int32_t g0;
+  int32_t num_groups;
+  int32_t max_pages_per_seq;
+  int32_t page_size;
+  int32_t compress_ratio;
+  int32_t head_dim;
+  int32_t rotary_dim;
+  int32_t mrope_s1;
+  int32_t mrope_s2;
+  float rope_theta;
+  float eps;
+  void* idx_k_grp_pool;
+} LoomQsaCompressPagedMropeDesc;
+
 /* Descriptor for fused MoE partial reduction + HC inject + shared residual + RMSNorm+1. */
 typedef struct LoomMoePartialHcInjectDesc {
   const float* partial_out_f32;
@@ -416,7 +463,23 @@ typedef struct LoomExtQwen4Ops {
   int32_t (*swiglu_split_mxfp8)(void* stream, const void* gu_bf16, int32_t num_tokens, int32_t inter_dim, void* out_fp8_u8, void* out_ue8m0_u8);
   int32_t (*split_gdn_conv1d_k4_bf16)(void* stream, const LoomSplitGdnConvDesc* desc);
   int32_t (*hc_up_mix_fp8_splitk16_prequant_mxfp8_bf16)(void* stream, const LoomHcUpMixSplitkDesc* desc);
+
+  /* Optional Qwen4 multimodal vision & 3D Interleaved MRoPE ops (CUDA SM120 & Apple Metal 4). */
+  int32_t (*vit_add_pos_embed_qwen4_bf16)(void* stream, void* inout_patches_bf16, const void* pos_embed_table_bf16, int32_t num_grid_per_side, int32_t grid_h, int32_t grid_w, int32_t merge_size, int32_t hidden_dim);
+  int32_t (*vit_layernorm_bf16)(void* stream, const void* x_bf16, const void* weight_bf16, const void* bias_bf16, int32_t rows, int32_t dim, float eps, void* out_bf16);
+  int32_t (*vit_gelu_bf16)(void* stream, void* inout_bf16, int64_t num_elems, int32_t approx_tanh);
+  int32_t (*vit_qkv_split_rope2d_bf16)(void* stream, const void* qkv_bf16, const float* cos_f32, const float* sin_f32, int32_t seq_len, int32_t num_heads, int32_t head_dim, void* q_out_bf16, void* k_out_bf16, void* v_out_bf16);
+  int32_t (*vit_bidirectional_attn_bf16)(void* stream, const void* q_bf16, const void* k_bf16, const void* v_bf16, int32_t seq_len, int32_t num_heads, int32_t head_dim, float scale, void* out_bf16);
+  int32_t (*rope_neox_partial_mrope_bf16)(void* stream, void* x_bf16, const int32_t* mrope_pos3_dev, int32_t num_tokens, int32_t num_heads, int32_t head_dim, int32_t rotary_dim, int32_t mrope_s1, int32_t mrope_s2, float rope_theta);
+  int32_t (*qsa_qkv_prep_mrope_bf16)(void* stream, const LoomQkvPrepMropeDesc* desc);
+  int32_t (*qsa_compress_groups_mrope_bf16)(void* stream, const void* idx_k_raw_bf16, const void* k_norm_w_bf16, const int32_t* grp_mrope_pos3_dev, int32_t g0, int32_t num_new_groups, int32_t compress_ratio, int32_t head_dim, int32_t rotary_dim, int32_t mrope_s1, int32_t mrope_s2, float rope_theta, float eps, int32_t raw_ring_cap, void* idx_k_grp_bf16);
+  int32_t (*qsa_compress_groups_paged_mrope_bf16)(void* stream, const LoomQsaCompressPagedMropeDesc* desc);
 } LoomExtQwen4Ops;
+
+#define LOOM_EXT_QWEN4_V1_BASE_SIZE \
+  (offsetof(LoomExtQwen4Ops, hc_up_mix_fp8_splitk16_prequant_mxfp8_bf16) + sizeof(void*))
+#define LOOM_EXT_QWEN4_V2_VISION_SIZE \
+  (offsetof(LoomExtQwen4Ops, qsa_compress_groups_paged_mrope_bf16) + sizeof(void*))
 
 /* Returns static extension table on CUDA and Metal 4, or NULL on CPU-only stub. */
 LOOM_DEVICE_API const LoomExtQwen4Ops* loom_dev_get_ext_qwen4(void);

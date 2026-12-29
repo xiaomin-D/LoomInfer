@@ -18,6 +18,7 @@
 #include "runtime/graph_runner.hpp"
 #include "runtime/mini_json.hpp"
 #include "sampling/sampler.hpp"
+#include "vision/qwen4_vision_encoder.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -92,6 +93,11 @@ struct Qwen4Config {
   bool checkpoint_is_fp8 = false;
   int32_t checkpoint_fp8_block_m = 128;
   int32_t checkpoint_fp8_block_k = 128;
+
+  /* Native multimodal vision + Interleaved 3D MRoPE config */
+  vision::Qwen4VisionConfig vision_cfg{};
+  bool has_vision = false;
+  int32_t mrope_section[3] = {11, 11, 10};
 
   uint32_t hc_hidden_size() const { return hc_count * hidden_size; }
   uint32_t linear_key_dim() const { return linear_num_key_heads * linear_key_head_dim; }
@@ -443,6 +449,64 @@ struct Qwen4SeqState {
   int32_t batch_dflash2_count = 0;
   int32_t batch_dflash2_start_pos = 0;
 
+  /* Per-sequence multimodal visual spans & 3D MRoPE coordinate geometry.
+   * Heavy `embeddings_bf16` host buffers are released as soon as prefill advances past each span,
+   * while lightweight span metadata stays for exact MRoPE & straddling QSA indexer groups. */
+  struct VisionSpan {
+    int32_t token_offset = 0;
+    int32_t num_tokens = 0;
+    int32_t grid_rows = 0;
+    int32_t grid_cols = 0;
+    std::vector<uint16_t> embeddings_bf16;
+  };
+  std::vector<VisionSpan> vision_spans;
+  int32_t mrope_position_delta = 0;
+
+  bool has_vision() const { return !vision_spans.empty(); }
+  int32_t last_vision_end() const {
+    return vision_spans.empty()
+               ? 0
+               : (vision_spans.back().token_offset + vision_spans.back().num_tokens);
+  }
+  int32_t aligned_vision_end(int32_t compress_ratio) const {
+    const int32_t ve = last_vision_end();
+    if (ve <= 0 || compress_ratio <= 1) return ve;
+    return ((ve + compress_ratio - 1) / compress_ratio) * compress_ratio;
+  }
+  void mrope_pos_for(int32_t pos, int32_t out_pos3[3]) const {
+    int32_t shift = 0;
+    for (const auto& sp : vision_spans) {
+      if (pos < sp.token_offset) {
+        const int32_t p = pos + shift;
+        out_pos3[0] = p;
+        out_pos3[1] = p;
+        out_pos3[2] = p;
+        return;
+      }
+      if (pos < sp.token_offset + sp.num_tokens) {
+        const int32_t base = sp.token_offset + shift;
+        const int32_t rel = pos - sp.token_offset;
+        out_pos3[0] = base;
+        out_pos3[1] = base + (rel / sp.grid_cols);
+        out_pos3[2] = base + (rel % sp.grid_cols);
+        return;
+      }
+      shift += std::max(sp.grid_rows, sp.grid_cols) - sp.num_tokens;
+    }
+    const int32_t p = pos + shift;
+    out_pos3[0] = p;
+    out_pos3[1] = p;
+    out_pos3[2] = p;
+  }
+  void release_consumed_vision_embeddings() {
+    for (auto& sp : vision_spans) {
+      if (!sp.embeddings_bf16.empty() && seq_len >= sp.token_offset + sp.num_tokens) {
+        sp.embeddings_bf16.clear();
+        sp.embeddings_bf16.shrink_to_fit();
+      }
+    }
+  }
+
   /* Zero-recapture Split Backbone CUDA Graph caches (L0 + L1..39 so Layer-1 PLE NVMe overlaps L0!). */
   struct BackboneGraphEntry {
     void* exec_l0 = nullptr;
@@ -667,7 +731,7 @@ struct Qwen4Scratch {
   DevBuf mtp_h_in;      /* BF16 [T, 4*D] */
   DevBuf mtp_zero_inj;  /* BF16 [T, 4] all-zeros (2*sigmoid(0)=1.0 broadcast add) */
   DevBuf mtp_step_h;    /* BF16 [1, 4*D] working hidden for autoregressive MTP chain */
-  DevBuf mtp_rope_pos;  /* I32  [T] optional shifted RoPE positions when mtp_pos_offset_ != 0 */
+  DevBuf shifted_rope_pos;  /* I32  [T] shifted 1D RoPE positions (MTP pos_offset and/or vision mrope_position_delta) */
 
   /* Official DFlash2 (+ Candidate Selector) scratch */
   DevBuf dflash2_aux_h;         /* BF16 [T, 5*D] captured target hidden features */
@@ -725,6 +789,12 @@ struct Qwen4Scratch {
   int32_t qsa_stage_topk_elems = 0;
   uint32_t qsa_stage_epoch = 0;
   bool qsa_stage_fp8 = false;
+
+  /* Lazy multimodal 3D MRoPE scratch (0 B allocated for text-only workloads). */
+  DevBuf mrope_positions;   /* I32 [mrope_pos_cap, 3] */
+  int32_t mrope_pos_cap = 0;
+  DevBuf idx_grp_mrope_pos; /* I32 [idx_grp_mrope_cap, 3] */
+  int32_t idx_grp_mrope_cap = 0;
 };
 
 class Qwen4FlashModel final : public ILoomModel {
@@ -735,6 +805,10 @@ class Qwen4FlashModel final : public ILoomModel {
   void set_cpu_pool(LoomCpuPoolHandle pool) override { cpu_pool_ = pool; }
   LoomStatus load(const LoomEngineConfig& cfg) override;
   LoomModelCapabilities capabilities() const override;
+  LoomVisionConfig vision_config() const override;
+  LoomStatus set_sequence_images(uint64_t seq_id,
+                                 const LoomImageInput* images,
+                                 uint32_t num_images) override;
   uint64_t host_pinned_bytes() const override {
     return host_pinned_bytes_ + host_reaper_pending_bytes_.load(std::memory_order_relaxed);
   }
@@ -788,6 +862,24 @@ class Qwen4FlashModel final : public ILoomModel {
   LoomStatus init_dflash2_drafter(const std::string& target_model_dir);
   LoomStatus bind_nvfp4_experts();
   LoomStatus ensure_scratch(int32_t T);
+  LoomStatus ensure_vision_mrope_scratch(int32_t num_tokens, int32_t num_groups);
+  LoomStatus validate_vision_chunk(const Qwen4SeqState& seq,
+                                   const int32_t* toks,
+                                   int32_t pos0,
+                                   int32_t T,
+                                   bool is_prefill,
+                                   bool emit_next) const;
+  LoomStatus inject_vision_embeddings(const Qwen4SeqState& seq,
+                                      int32_t pos0,
+                                      int32_t T,
+                                      int32_t hc_mult,
+                                      void* dst_ptr);
+  LoomStatus upload_mrope_positions(const Qwen4SeqState& seq,
+                                    int32_t start_pos,
+                                    int32_t T,
+                                    int32_t pos_extra,
+                                    int32_t min_grp_cap,
+                                    const int32_t*& out_d_mrope);
   LoomStatus ensure_idx_keys_global(size_t num_u32);
   bool ensure_qsa_l1_stage(int32_t max_groups, int32_t topk_w, bool fp8_kv, int32_t* out_sub_t);
   void release_qsa_l1_stage();
@@ -929,13 +1021,16 @@ class Qwen4FlashModel final : public ILoomModel {
   LoomStatus compress_pending_qsa_groups(const Qwen4LayerGpu& lg,
                                          Qwen4QsaSeqCache& cache,
                                          int32_t total_kv_len,
-                                         int32_t rope_pos_offset = 0);
+                                         int32_t rope_pos_offset = 0,
+                                         const Qwen4SeqState* mrope_seq = nullptr);
   LoomStatus run_qsa_layer(const Qwen4LayerGpu& lg,
                            Qwen4QsaSeqCache& cache,
                            int32_t start_pos,
                            int32_t T,
                            int32_t rope_pos_offset = 0,
-                           bool graph_mode = false);
+                           bool graph_mode = false,
+                           const int32_t* d_mrope_pos3 = nullptr,
+                           const Qwen4SeqState* mrope_seq = nullptr);
   LoomStatus run_qsa_layer_v2_paged(const Qwen4LayerGpu& lg,
                                     int32_t T,
                                     const int32_t* d_pos,
@@ -945,7 +1040,13 @@ class Qwen4FlashModel final : public ILoomModel {
                                     bool sparse_qsa,
                                     bool use_global_idx,
                                     bool sub_in_mxfp8_ready = false,
-                                    bool mixed_sparse_qsa = false);
+                                    bool mixed_sparse_qsa = false,
+                                    const int32_t* d_rope_pos = nullptr,
+                                    int32_t rope_pos_offset = 0,
+                                    const int32_t* d_mrope_pos3 = nullptr,
+                                    int32_t mrope_grp_g0 = 0,
+                                    int32_t mrope_grp_ng = 0,
+                                    const int32_t* d_grp_mrope_pos3 = nullptr);
   LoomStatus copy_dflash2_aux_if_target(uint32_t layer_idx, const void* src_bf16, int32_t T);
   LoomStatus run_hc_inject_only(const void* inj_ptr, int32_t inj_stride, int32_t T, void* h_inout = nullptr);
   LoomStatus run_hc_inject_or_norm(const Qwen4HcWeights& next_hc, const void* inj_ptr,
@@ -994,7 +1095,8 @@ class Qwen4FlashModel final : public ILoomModel {
                                     bool has_final_lm,
                                     bool* out_prev_norm_fused,
                                     const std::function<LoomStatus()>& before_layer1 = {},
-                                    bool mixed_sparse_qsa = false);
+                                    bool mixed_sparse_qsa = false,
+                                    int32_t rope_pos_offset = 0);
   LoomStatus run_backbone_v2_single(Qwen4SeqState& seq,
                                     const int32_t* host_token_ids,
                                     int32_t start_pos,
@@ -1315,6 +1417,9 @@ class Qwen4FlashModel final : public ILoomModel {
   std::vector<int64_t> host_ple_rows_;
   std::vector<int32_t> host_positions_;
   std::vector<int32_t> host_rope_positions_;
+  std::vector<int32_t> host_mrope_positions_;
+  std::vector<int32_t> host_grp_mrope_positions_;
+  vision::Qwen4VisionEncoder vision_encoder_{};
   std::vector<float> host_logits_;
   runtime::PinnedHostBuf h_dflash2_sel_pin_;
   runtime::PinnedHostBuf h_mtp_draft_pin_;

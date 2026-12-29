@@ -89,7 +89,7 @@ inline bool capture_graph_guarded(void* stream, RecordFn&& record_fn, GraphExec&
  *
  * Absorbs FlashInfer's plan()/run() split, SGLang's global CudaGraphRunner, and
  * vLLM V1's FULL_AND_PIECEWISE capture model with 100% original pure-C11 FFI:
- *   - Fixed GPU StepMeta (~1.5 KiB) updated in ONE async H2D copy per step.
+ *   - Fixed GPU StepMeta (~1.8 KiB) updated in ONE async H2D copy per step.
  *   - Model-level graph cache keyed by (bucket_T, mode_flags, piece_id) — ZERO
  *     per-sequence graphs, ZERO recaptures across requests or context lengths!
  *   - Unconditional end_capture() guarantee on every capture path.
@@ -101,6 +101,7 @@ struct alignas(16) LoomStepMeta {
 
   int32_t token_ids[kMaxTokens]{};
   int32_t positions[kMaxTokens]{};
+  int32_t rope_positions[kMaxTokens]{};
   int32_t slot_mapping[kMaxTokens]{};
   int32_t token_to_seq[kMaxTokens]{};
   int32_t req_slots[kMaxBatch]{};
@@ -110,7 +111,10 @@ struct alignas(16) LoomStepMeta {
 
   void clear_to_sink() {
     std::memset(this, 0, sizeof(*this));
-    for (int32_t i = 0; i < kMaxTokens; ++i) positions[i] = -1;
+    for (int32_t i = 0; i < kMaxTokens; ++i) {
+      positions[i] = -1;
+      rope_positions[i] = -1;
+    }
   }
 };
 
@@ -145,6 +149,9 @@ class LoomGraphRunner {
   }
   const int32_t* d_positions() const {
     return reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(d_meta_.ptr) + offsetof(LoomStepMeta, positions));
+  }
+  const int32_t* d_rope_positions() const {
+    return reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(d_meta_.ptr) + offsetof(LoomStepMeta, rope_positions));
   }
   const int32_t* d_slot_mapping() const {
     return reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(d_meta_.ptr) + offsetof(LoomStepMeta, slot_mapping));

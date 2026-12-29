@@ -188,6 +188,7 @@ void Qwen4FlashModel::evict_prefix_cache_to_fit(size_t extra_bytes) {
 }
 
 LoomStatus Qwen4FlashModel::save_prefix_snapshot(Qwen4SeqState& seq, bool radix_only_checkpoint) {
+  if (seq.has_vision()) return LOOM_OK;
   return memory::publish_prefix_status_best_effort(seq.corrupt, /*suppressed=*/false, [&]() -> LoomStatus {
   constexpr int32_t kBlk = static_cast<int32_t>(blocks::KvPrefixCache::kBlockTokens);
   if (prefix_cache_budget_bytes_ == 0 || seq.seq_len < kBlk || (seq.seq_len % kBlk) != 0) {
@@ -884,6 +885,8 @@ LoomStatus Qwen4FlashModel::create_sequence(uint64_t seq_id,
     seq->batch_mtp_start_pos = 0;
     seq->batch_dflash2_count = 0;
     seq->batch_dflash2_start_pos = 0;
+    seq->vision_spans.clear();
+    seq->mrope_position_delta = 0;
     if (!matched_entry) {
       for (auto& c : seq->qsa_caches) c.num_compressed_groups = 0;
       seq->mtp_qsa_cache.num_compressed_groups = 0;
@@ -1066,7 +1069,8 @@ void Qwen4FlashModel::release_sequence(uint64_t seq_id, bool keep_as_prefix) {
   }
   auto it = seqs_.find(seq_id);
   if (it == seqs_.end()) return;
-  const bool allow_prefix = keep_as_prefix && sync_ok && it->second && !it->second->corrupt;
+  const bool allow_prefix = keep_as_prefix && sync_ok && it->second && !it->second->corrupt &&
+                            !it->second->has_vision();
   if (allow_prefix && prefix_cache_budget_bytes_ > 0) {
     (void)save_prefix_snapshot(*it->second);
   }
@@ -1089,6 +1093,9 @@ void Qwen4FlashModel::release_sequence(uint64_t seq_id, bool keep_as_prefix) {
   if (!v2_pools_active_ && !unified_memory_ && cuda_graph_enabled_ && recycled_seqs_.size() < 4u &&
       it->second && sync_ok && !it->second->corrupt && !it->second->qsa_caches.empty() &&
       it->second->qsa_caches[0].cap <= 8192 && !it->second->qsa_caches[0].kv_host_mapped) {
+    it->second->vision_spans.clear();
+    it->second->vision_spans.shrink_to_fit();
+    it->second->mrope_position_delta = 0;
     recycled_seqs_.push_back(std::move(it->second));
   } else if (it->second && !unified_memory_) {
     /* Offload large contiguous host-mapped KV teardown (>= 256 MiB, e.g. 14 GiB at 1M ctx) to the
