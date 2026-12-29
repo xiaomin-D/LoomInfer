@@ -13,7 +13,7 @@ All pull requests must preserve these engineering invariants:
    - Zero OS `#ifdef __APPLE__`/`__linux__`/`_WIN32` and zero CUDA/CUTLASS/Metal/Objective-C headers inside `runtime/` (outside `runtime/memory/pal_posix.cpp`), `runtime/include/`, or `server/`.
    - `kernels/` must remain independently buildable (`cmake -S kernels -B <dir>`) with zero upward dependencies on `runtime/`.
 2. **Curated Rust Control Plane & Zero Production Panics**:
-   - `server/` (`loom-common`, `loom-ffi`, `loom-tokenizer`, `loom-scheduler`, `loom-server`) uses a lean, curated crate set (`axum`, `hyper`, `hyper-util`, `tokio`, `serde`/`serde_json`, `clap`, `tracing`/`tracing-subscriber`) alongside native BPE and JSON-Schema DFA engines.
+   - `server/` (`loom-common`, `loom-ffi`, `loom-tokenizer`, `loom-scheduler`, `loom-server`) uses a lean, curated crate set (`axum`, `hyper`, `hyper-util`, `tokio`, `serde`/`serde_json`, `clap`, `tracing`/`tracing-subscriber`, `image`) alongside native BPE and JSON-Schema DFA engines.
    - No `.unwrap()`, `.expect()`, or `env::set_var` in production Rust code outside `#[cfg(test)]` (enforced by `scripts/perf_lint.py`).
    - Must compile cleanly with `RUSTFLAGS="-D warnings"` and `cargo clippy --workspace --all-targets -- -D warnings`.
 3. **Native Precision & Consistency Discipline**:

@@ -162,6 +162,7 @@ __global__ void hisparse_resolve_kernel(
  * Fused KV-A Split + kv_c RMSNorm + k_pe Interleaved RoPE + Device-Position Cache Write (1 launch vs 3).
  * Bit-exact with rmsnorm_strided_bf16 + copy_strided_bf16 + rope_interleaved_bf16!
  */
+template <bool kMRoPE>
 __global__ void kv_norm_rope_write_devpos_kernel(
     const __nv_bfloat16* __restrict__ kv_a,
     const __nv_bfloat16* __restrict__ kv_norm_w,
@@ -170,6 +171,8 @@ __global__ void kv_norm_rope_write_devpos_kernel(
     int32_t num_tokens,
     int32_t kv_lora_rank,
     int32_t qk_rope_dim,
+    int32_t mrope_s1,
+    int32_t mrope_s2,
     float eps,
     float rope_theta,
     __nv_bfloat16* __restrict__ dst_kv_c,
@@ -179,11 +182,11 @@ __global__ void kv_norm_rope_write_devpos_kernel(
   const int32_t pos0 = d_pos0 ? *d_pos0 : 0;
   if (pos0 < 0) return;
 
-  const int32_t dst_row = pos0 + t;
-  const int32_t kv_stride = kv_lora_rank + qk_rope_dim;
+  const int64_t dst_row = static_cast<int64_t>(pos0) + static_cast<int64_t>(t);
+  const size_t kv_stride = static_cast<size_t>(kv_lora_rank) + static_cast<size_t>(qk_rope_dim);
   const __nv_bfloat16* src_row = kv_a + static_cast<size_t>(t) * kv_stride;
-  __nv_bfloat16* d_kvc = dst_kv_c + static_cast<size_t>(dst_row) * kv_lora_rank;
-  __nv_bfloat16* d_kpe = dst_k_pe + static_cast<size_t>(dst_row) * qk_rope_dim;
+  __nv_bfloat16* d_kvc = dst_kv_c + static_cast<size_t>(dst_row) * static_cast<size_t>(kv_lora_rank);
+  __nv_bfloat16* d_kpe = dst_k_pe + static_cast<size_t>(dst_row) * static_cast<size_t>(qk_rope_dim);
 
   __shared__ float smem[32];
   if (kv_lora_rank == 512) {
@@ -206,10 +209,13 @@ __global__ void kv_norm_rope_write_devpos_kernel(
   }
 
   const int32_t half_rope = qk_rope_dim >> 1;
-  const double pos = static_cast<double>(positions[t]);
+  const int32_t p0 = kMRoPE ? positions[static_cast<size_t>(t) * 3 + 0] : positions[t];
+  const int32_t p1 = kMRoPE ? positions[static_cast<size_t>(t) * 3 + 1] : p0;
+  const int32_t p2 = kMRoPE ? positions[static_cast<size_t>(t) * 3 + 2] : p0;
   for (int32_t pair = threadIdx.x; pair < half_rope; pair += blockDim.x) {
+    const int32_t pos_i = kMRoPE ? mrope_select_pos(p0, p1, p2, pair, mrope_s1, mrope_s2) : p0;
     float s, c;
-    rope_sincos_f64_nospill(pos, rope_theta, pair, qk_rope_dim, &s, &c);
+    rope_sincos_f64_nospill(static_cast<double>(pos_i), rope_theta, pair, qk_rope_dim, &s, &c);
     const __nv_bfloat16* sp = src_row + kv_lora_rank + 2 * pair;
     const float x0 = __bfloat162float(sp[0]);
     const float x1 = __bfloat162float(sp[1]);
@@ -672,6 +678,7 @@ __global__ void hisparse_scatter_kv_kernel(
 
 
 /* Compressed Indexer Group Gated Pooling + Key RMSNorm + Interleaved RoPE (dim=128, rope=64). */
+template <bool kMRoPE>
 __global__ void indexer_pool_groups_bf16_kernel(
     const __nv_bfloat16* __restrict__ raw_token_keys,
     const float* __restrict__ key_val_proj_f32,
@@ -681,6 +688,8 @@ __global__ void indexer_pool_groups_bf16_kernel(
     const int32_t* __restrict__ group_positions,
     int32_t num_groups,
     int32_t ratio,
+    int32_t mrope_s1,
+    int32_t mrope_s2,
     float eps,
     float rope_theta,
     __nv_bfloat16* __restrict__ out_group_keys) {
@@ -744,8 +753,15 @@ __global__ void indexer_pool_groups_bf16_kernel(
     const int32_t rel = d - 64;
     const int32_t pair = rel >> 1;
     const int32_t is_odd = rel & 1;
+    int32_t pos_i = 0;
+    if constexpr (kMRoPE) {
+      const int32_t* p3 = group_positions + static_cast<size_t>(g) * 3;
+      pos_i = mrope_select_pos(p3[0], p3[1], p3[2], pair, mrope_s1, mrope_s2);
+    } else {
+      pos_i = group_positions[g];
+    }
     float s, c;
-    rope_sincos_f64_nospill(static_cast<double>(group_positions[g]), rope_theta, pair, 64, &s, &c);
+    rope_sincos_f64_nospill(static_cast<double>(pos_i), rope_theta, pair, 64, &s, &c);
     const float x0 = s_normed[64 + 2 * pair];
     const float x1 = s_normed[64 + 2 * pair + 1];
     const float rot = is_odd ? (x0 * s + x1 * c) : (x0 * c - x1 * s);
@@ -1088,9 +1104,29 @@ int32_t loom_cuda_kv_norm_rope_write_devpos(
   if (num_tokens < 0 || kv_lora_rank <= 0 || qk_rope_dim <= 0 || (qk_rope_dim & 1) != 0) return -1;
   if (num_tokens == 0) return 0;
   if (!kv_a_bf16 || !kv_norm_w_bf16 || !positions_dev || !dst_kv_c_bf16 || !dst_k_pe_bf16) return -1;
-  kv_norm_rope_write_devpos_kernel<<<static_cast<uint32_t>(num_tokens), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+  kv_norm_rope_write_devpos_kernel<false><<<static_cast<uint32_t>(num_tokens), 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const __nv_bfloat16*>(kv_a_bf16), static_cast<const __nv_bfloat16*>(kv_norm_w_bf16),
-      positions_dev, d_pos0, num_tokens, kv_lora_rank, qk_rope_dim, eps, rope_theta,
+      positions_dev, d_pos0, num_tokens, kv_lora_rank, qk_rope_dim, 0, 0, eps, rope_theta,
+      static_cast<__nv_bfloat16*>(dst_kv_c_bf16), static_cast<__nv_bfloat16*>(dst_k_pe_bf16));
+  return mla_last_err();
+}
+
+int32_t loom_cuda_kv_norm_mrope_write_devpos(
+    void* stream, const void* kv_a_bf16, const void* kv_norm_w_bf16, const int32_t* mrope_pos3_dev,
+    const int32_t* d_pos0, int32_t num_tokens, int32_t kv_lora_rank, int32_t qk_rope_dim,
+    int32_t mrope_s1, int32_t mrope_s2, float eps, float rope_theta,
+    void* dst_kv_c_bf16, void* dst_k_pe_bf16) {
+  if (num_tokens < 0 || kv_lora_rank <= 0 || qk_rope_dim <= 0 || (qk_rope_dim & 1) != 0 ||
+      kv_lora_rank > 8192 || qk_rope_dim > 512 ||
+      mrope_s1 < 0 || mrope_s2 < 0 ||
+      !(eps > 0.0f) || !std::isfinite(eps) ||
+      !(rope_theta > 0.0f) || !std::isfinite(rope_theta)) return -1;
+  if (num_tokens == 0) return 0;
+  if (!kv_a_bf16 || !kv_norm_w_bf16 || !mrope_pos3_dev || !dst_kv_c_bf16 || !dst_k_pe_bf16) return -1;
+  kv_norm_rope_write_devpos_kernel<true><<<static_cast<uint32_t>(num_tokens), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+      static_cast<const __nv_bfloat16*>(kv_a_bf16), static_cast<const __nv_bfloat16*>(kv_norm_w_bf16),
+      mrope_pos3_dev, d_pos0, num_tokens, kv_lora_rank, qk_rope_dim, mrope_s1, mrope_s2,
+      eps, rope_theta,
       static_cast<__nv_bfloat16*>(dst_kv_c_bf16), static_cast<__nv_bfloat16*>(dst_k_pe_bf16));
   return mla_last_err();
 }
@@ -1159,10 +1195,29 @@ int32_t loom_cuda_indexer_pool_groups_bf16(
   if (num_groups == 0) return 0;
   if (!raw_token_keys_bf16 || !key_val_proj_f32 || !key_gate_proj_f32 ||
       !intra_group_ape_f32 || !key_norm_bf16 || !group_positions_dev || !out_group_keys_bf16) return -1;
-  indexer_pool_groups_bf16_kernel<<<static_cast<uint32_t>(num_groups), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+  indexer_pool_groups_bf16_kernel<false><<<static_cast<uint32_t>(num_groups), 128, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const __nv_bfloat16*>(raw_token_keys_bf16), key_val_proj_f32, key_gate_proj_f32,
       intra_group_ape_f32, static_cast<const __nv_bfloat16*>(key_norm_bf16), group_positions_dev,
-      num_groups, ratio, eps, rope_theta, static_cast<__nv_bfloat16*>(out_group_keys_bf16));
+      num_groups, ratio, 0, 0, eps, rope_theta, static_cast<__nv_bfloat16*>(out_group_keys_bf16));
+  return mla_last_err();
+}
+
+int32_t loom_cuda_indexer_pool_groups_mrope_bf16(
+    void* stream, const void* raw_token_keys_bf16, const float* key_val_proj_f32,
+    const float* key_gate_proj_f32, const float* intra_group_ape_f32, const void* key_norm_bf16,
+    const int32_t* group_mrope_pos3_dev, int32_t num_groups, int32_t ratio,
+    int32_t mrope_s1, int32_t mrope_s2, float eps, float rope_theta, void* out_group_keys_bf16) {
+  if (num_groups < 0 || ratio <= 0 || ratio > 16 || mrope_s1 < 0 || mrope_s2 < 0 ||
+      !(eps > 0.0f) || !std::isfinite(eps) ||
+      !(rope_theta > 0.0f) || !std::isfinite(rope_theta)) return -1;
+  if (num_groups == 0) return 0;
+  if (!raw_token_keys_bf16 || !key_val_proj_f32 || !key_gate_proj_f32 ||
+      !intra_group_ape_f32 || !key_norm_bf16 || !group_mrope_pos3_dev || !out_group_keys_bf16) return -1;
+  indexer_pool_groups_bf16_kernel<true><<<static_cast<uint32_t>(num_groups), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+      static_cast<const __nv_bfloat16*>(raw_token_keys_bf16), key_val_proj_f32, key_gate_proj_f32,
+      intra_group_ape_f32, static_cast<const __nv_bfloat16*>(key_norm_bf16), group_mrope_pos3_dev,
+      num_groups, ratio, mrope_s1, mrope_s2, eps, rope_theta,
+      static_cast<__nv_bfloat16*>(out_group_keys_bf16));
   return mla_last_err();
 }
 

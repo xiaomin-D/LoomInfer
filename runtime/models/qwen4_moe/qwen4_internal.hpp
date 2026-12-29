@@ -749,6 +749,10 @@ class Qwen4FlashModel final : public ILoomModel {
   bool has_sequence(uint64_t seq_id) const override {
     return seqs_.find(seq_id) != seqs_.end();
   }
+  bool sequence_is_at_start(uint64_t seq_id) const override {
+    auto it = seqs_.find(seq_id);
+    return it != seqs_.end() && it->second && it->second->seq_len == 0;
+  }
 
   LoomStatus prefill_chunk(const LoomPrefillBatchDesc& batch,
                            const LoomSamplingParams& sampling,

@@ -1015,6 +1015,7 @@ __global__ void ihc_head_kernel(
 /* ============================================================================
  * 5. Interleaved RoPE (is_neox_style=false) & Absorbed MLA Causal/SWA Attention
  * ============================================================================ */
+template <bool kMRoPE>
 __global__ void rope_interleaved_bf16_kernel(
     __nv_bfloat16* __restrict__ x,
     const int32_t* __restrict__ positions,
@@ -1024,6 +1025,8 @@ __global__ void rope_interleaved_bf16_kernel(
     int32_t token_stride,
     int32_t rope_offset,
     int32_t rope_dim,
+    int32_t mrope_s1,
+    int32_t mrope_s2,
     float rope_theta) {
   const int32_t half_dim = rope_dim >> 1;
   const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1035,7 +1038,14 @@ __global__ void rope_interleaved_bf16_kernel(
   const int32_t h = static_cast<int32_t>(th % num_heads);
   const int32_t t = static_cast<int32_t>(th / num_heads);
 
-  const double pos = static_cast<double>(positions[t]);
+  int32_t pos_i = 0;
+  if constexpr (kMRoPE) {
+    const int32_t* p3 = positions + static_cast<size_t>(t) * 3;
+    pos_i = mrope_select_pos(p3[0], p3[1], p3[2], pair, mrope_s1, mrope_s2);
+  } else {
+    pos_i = positions[t];
+  }
+  const double pos = static_cast<double>(pos_i);
   float s, c;
   rope_sincos_f64_nospill(pos, rope_theta, pair, rope_dim, &s, &c);
 
@@ -1643,13 +1653,47 @@ int32_t loom_cuda_ihc_head(
 int32_t loom_cuda_rope_interleaved_bf16(
     void* stream, void* x_bf16, const int32_t* positions_dev, int32_t num_tokens, int32_t num_heads,
     int32_t head_stride, int32_t token_stride, int32_t rope_offset, int32_t rope_dim, float rope_theta) {
-  if (num_tokens < 0 || num_heads <= 0 || rope_dim <= 0 || (rope_dim & 1) != 0) return -1;
+  if (num_tokens < 0 || num_heads <= 0 || rope_dim <= 0 || (rope_dim & 1) != 0 ||
+      head_stride <= 0 || token_stride <= 0 || rope_offset < 0 ||
+      rope_dim > head_stride || rope_offset > head_stride - rope_dim ||
+      static_cast<int64_t>(num_heads) * static_cast<int64_t>(head_stride) > static_cast<int64_t>(token_stride) ||
+      !(rope_theta > 0.0f) || !std::isfinite(rope_theta)) return -1;
   if (num_tokens == 0) return 0;
   if (!x_bf16 || !positions_dev) return -1;
-  const size_t total = static_cast<size_t>(num_tokens) * num_heads * (rope_dim >> 1);
-  rope_interleaved_bf16_kernel<<<static_cast<uint32_t>((total + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+  const uint64_t th = static_cast<uint64_t>(num_tokens) * static_cast<uint64_t>(num_heads);
+  const uint64_t half_dim = static_cast<uint64_t>(rope_dim >> 1);
+  if (th > std::numeric_limits<uint64_t>::max() / half_dim) return -1;
+  const uint64_t total = th * half_dim;
+  const uint64_t blocks = (total + 255ULL) / 256ULL;
+  if (blocks > static_cast<uint64_t>(INT32_MAX)) return -1;
+  rope_interleaved_bf16_kernel<false><<<static_cast<uint32_t>(blocks), 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<__nv_bfloat16*>(x_bf16), positions_dev,
-      num_tokens, num_heads, head_stride, token_stride, rope_offset, rope_dim, rope_theta);
+      num_tokens, num_heads, head_stride, token_stride, rope_offset, rope_dim, 0, 0, rope_theta);
+  return norm_rope_last_err();
+}
+
+int32_t loom_cuda_rope_mrope_interleaved_bf16(
+    void* stream, void* x_bf16, const int32_t* mrope_pos3_dev, int32_t num_tokens, int32_t num_heads,
+    int32_t head_stride, int32_t token_stride, int32_t rope_offset, int32_t rope_dim,
+    int32_t mrope_s1, int32_t mrope_s2, float rope_theta) {
+  if (num_tokens < 0 || num_heads <= 0 || rope_dim <= 0 || (rope_dim & 1) != 0 ||
+      head_stride <= 0 || token_stride <= 0 || rope_offset < 0 ||
+      rope_dim > head_stride || rope_offset > head_stride - rope_dim ||
+      static_cast<int64_t>(num_heads) * static_cast<int64_t>(head_stride) > static_cast<int64_t>(token_stride) ||
+      !(rope_theta > 0.0f) || !std::isfinite(rope_theta) ||
+      mrope_s1 < 0 || mrope_s2 < 0) return -1;
+  if (num_tokens == 0) return 0;
+  if (!x_bf16 || !mrope_pos3_dev) return -1;
+  const uint64_t th = static_cast<uint64_t>(num_tokens) * static_cast<uint64_t>(num_heads);
+  const uint64_t half_dim = static_cast<uint64_t>(rope_dim >> 1);
+  if (th > std::numeric_limits<uint64_t>::max() / half_dim) return -1;
+  const uint64_t total = th * half_dim;
+  const uint64_t blocks = (total + 255ULL) / 256ULL;
+  if (blocks > static_cast<uint64_t>(INT32_MAX)) return -1;
+  rope_interleaved_bf16_kernel<true><<<static_cast<uint32_t>(blocks), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+      static_cast<__nv_bfloat16*>(x_bf16), mrope_pos3_dev,
+      num_tokens, num_heads, head_stride, token_stride, rope_offset, rope_dim,
+      mrope_s1, mrope_s2, rope_theta);
   return norm_rope_last_err();
 }
 

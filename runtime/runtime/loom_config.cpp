@@ -481,6 +481,10 @@ bool LoomTomlConfig::parse_string(const std::string& toml_text, LoomTomlConfig& 
         bool b = false;
         if (!expect_bool(b)) return false;
         record_env(qk, "LOOM_HY4_LOWBIT_KV", b ? "1" : "0", b ? "true" : "false");
+      } else if (key == "vision") {
+        bool b = true;
+        if (!expect_bool(b)) return false;
+        record_env(qk, "LOOM_HY4_VISION", b ? "1" : "0", b ? "true" : "false");
       } else if (key == "enable_step_profiling") {
         bool b = false;
         if (!expect_bool(b)) return false;

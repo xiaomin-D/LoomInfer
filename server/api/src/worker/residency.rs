@@ -3,7 +3,7 @@
 use super::{EngineCmd, PostProcMsg, WorkerError};
 use loom_ffi::{
     EngineInitConfig, LoomEffectiveConfig, LoomEngine, LoomError, LoomModelCapabilities,
-    LoomTelemetrySnapshot,
+    LoomTelemetrySnapshot, LoomVisionConfig,
 };
 use loom_scheduler::SchedulerStats;
 use serde::Serialize;
@@ -121,6 +121,7 @@ pub(super) struct ModelSlot {
     pub config: EngineInitConfig,
     pub caps: LoomModelCapabilities,
     pub effective: LoomEffectiveConfig,
+    pub vision_cfg: LoomVisionConfig,
     pub timeout: Duration,
     // Submits collected while looking for shutdown must retain FIFO order.
     pub pending: VecDeque<EngineCmd>,
@@ -168,15 +169,21 @@ impl ModelSlot {
         &self,
         caps: LoomModelCapabilities,
         effective: LoomEffectiveConfig,
+        vision_cfg: LoomVisionConfig,
     ) -> Result<DrafterCompat, WorkerError> {
-        if core_capabilities(caps) != core_capabilities(self.caps) || effective != self.effective {
+        if core_capabilities(caps) != core_capabilities(self.caps)
+            || effective != self.effective
+            || vision_cfg != self.vision_cfg
+        {
             tracing::error!(
                 error = %WorkerError::RestartRequired,
                 expected_caps = ?self.caps,
                 actual_caps = ?caps,
                 expected_effective = ?self.effective,
                 actual_effective = ?effective,
-                "core model capabilities or effective settings changed during reload"
+                expected_vision = ?self.vision_cfg,
+                actual_vision = ?vision_cfg,
+                "core model capabilities, effective settings, or vision config changed during reload"
             );
             Err(WorkerError::RestartRequired)
         } else {
@@ -209,17 +216,24 @@ impl ModelSlot {
                     return Err(err);
                 }
             };
-            Ok::<_, LoomError>((engine, effective))
+            let vision_cfg = match engine.vision_config() {
+                Ok(vision_cfg) => vision_cfg,
+                Err(err) => {
+                    engine.shutdown();
+                    return Err(err);
+                }
+            };
+            Ok::<_, LoomError>((engine, effective, vision_cfg))
         };
-        let (engine, effective) = match check_contract() {
-            Ok(pair) => pair,
+        let (engine, effective, vision_cfg) = match check_contract() {
+            Ok(triple) => triple,
             Err(err) => {
                 tracing::error!(error = %err, "model reload failed");
                 return Err(WorkerError::ReloadFailed);
             }
         };
         let caps = engine.capabilities();
-        match self.validate_reload(caps, effective) {
+        match self.validate_reload(caps, effective, vision_cfg) {
             Ok(compat) => {
                 if compat == DrafterCompat::Upgraded {
                     tracing::info!(
@@ -418,7 +432,7 @@ mod tests {
         let (reply, rx) = oneshot::channel();
         (
             EngineCmd::Submit {
-                params: RequestParams::new(vec![1, 2], 1),
+                params: Box::new(RequestParams::new(vec![1, 2], 1)),
                 skip_special_tokens: true,
                 preserve_chat_markup: false,
                 compiled_schema: None,
@@ -434,12 +448,14 @@ mod tests {
         let engine = LoomEngine::init(config.clone()).unwrap();
         let caps = engine.capabilities();
         let effective = engine.effective_config().unwrap();
+        let vision_cfg = engine.vision_config().unwrap();
         engine.shutdown();
         ModelSlot {
             live: None,
             config,
             caps,
             effective,
+            vision_cfg,
             timeout: Duration::from_secs(1),
             pending: VecDeque::new(),
         }
@@ -570,6 +586,7 @@ mod tests {
         let mut slot = unloaded_slot();
         let base_caps = slot.caps;
         let effective = slot.effective;
+        let vision_cfg = slot.vision_cfg;
         let make_caps = |kind, max_draft_k| LoomModelCapabilities {
             drafter_kind: kind,
             max_draft_k,
@@ -577,7 +594,7 @@ mod tests {
         };
         let mut check = |startup: (u32, u32), reloaded: (u32, u32)| {
             slot.caps = make_caps(startup.0, startup.1);
-            slot.validate_reload(make_caps(reloaded.0, reloaded.1), effective)
+            slot.validate_reload(make_caps(reloaded.0, reloaded.1), effective, vision_cfg)
         };
 
         // (1, 5) -> (2, 3) is lexicographically larger as a tuple, yet degrades max_draft_k
@@ -596,6 +613,13 @@ mod tests {
         // Unchanged drafter capabilities are allowed.
         assert_eq!(check((1, 5), (1, 5)), Ok(DrafterCompat::Unchanged));
         assert_eq!(check((0, 0), (0, 0)), Ok(DrafterCompat::Unchanged));
+        // Any change in vision capabilities during reload requires a server restart.
+        let mut changed_vision = vision_cfg;
+        changed_vision.enabled = u32::from(vision_cfg.enabled == 0);
+        assert_eq!(
+            slot.validate_reload(slot.caps, effective, changed_vision),
+            Err(WorkerError::RestartRequired)
+        );
     }
 
     #[test]

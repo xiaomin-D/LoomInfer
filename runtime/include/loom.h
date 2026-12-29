@@ -11,10 +11,11 @@ extern "C" {
 
 #define LOOM_API __attribute__((visibility("default")))
 
-#define LOOM_ABI_VERSION 3u
+#define LOOM_ABI_VERSION 4u
 #define LOOM_PREFIX_BLOCK_TOKENS 16u
 #define LOOM_MAX_TOP_LOGPROBS 20u
 #define LOOM_EFFECTIVE_CONFIG_V1_SIZE 64u
+#define LOOM_VISION_CONFIG_V1_SIZE 40u
 
 typedef struct LoomEngine* LoomEngineHandle;
 
@@ -212,7 +213,32 @@ typedef struct LoomEffectiveConfig {
   char dense_quant[16];         /* NUL-terminated effective dense quant ("auto", "bf16", "fp8") */
 } LoomEffectiveConfig;
 
-/* === Step-Granularity Lifecycle & Execution Entry Points (10 LOOM_API symbols) ===
+/* Versioned read-only multimodal vision capabilities reported by a live engine (40 bytes).
+ * Callers set struct_size >= LOOM_VISION_CONFIG_V1_SIZE; the engine copies
+ * min(struct_size, sizeof(LoomVisionConfig)) bytes and writes back the copied size. */
+typedef struct LoomVisionConfig {
+  uint32_t struct_size;          /* In: caller buffer size (>= 40); Out: copied byte count */
+  uint32_t enabled;              /* 1 if active model supports native image vision, 0 otherwise */
+  uint32_t patch_size;           /* ViT patch size in pixels (e.g. 16) */
+  uint32_t merge_size;           /* Spatial merge factor (e.g. 2) */
+  uint32_t min_pixels;           /* smart_resize minimum pixel budget (e.g. 4096) */
+  uint32_t max_pixels;           /* smart_resize maximum pixel budget (e.g. 4194304) */
+  uint32_t use_image_newline;    /* 1 if per-row image_newline token is appended */
+  int32_t image_start_token_id;  /* Special <image_start> token ID (e.g. 120118) */
+  int32_t image_end_token_id;    /* Special <image_end> token ID (e.g. 120119) */
+  int32_t image_token_id;        /* Special <image_pad> token ID (e.g. 120120) */
+} LoomVisionConfig;
+
+/* Single decoded RGB8 image span bound to a sequence before its first prefill step (24 bytes). */
+typedef struct LoomImageInput {
+  const uint8_t* rgb_bytes;      /* Packed RGB8 [height * width * 3] bytes (borrowed for call duration) */
+  uint32_t width;                /* Source image width in pixels (> 0) */
+  uint32_t height;               /* Source image height in pixels (> 0) */
+  uint32_t token_offset;         /* Starting token offset of image_token_id span in prompt */
+  uint32_t num_tokens;           /* Expected vision token count for this image (> 0) */
+} LoomImageInput;
+
+/* === Step-Granularity Lifecycle & Execution Entry Points (12 LOOM_API symbols) ===
  *
  * Process, Threading & Exception Firewall Contract:
  *   - Single-Engine-Per-Process: at most ONE live LoomEngineHandle may exist
@@ -306,6 +332,24 @@ LOOM_API LoomStatus loom_get_telemetry(LoomEngineHandle handle,
 /* 10. Query the effective resolved engine configuration (versioned via out_cfg->struct_size). */
 LOOM_API LoomStatus loom_engine_get_effective_config(LoomEngineHandle handle,
                                                      LoomEffectiveConfig* out_cfg);
+
+/* 11. Query multimodal vision capabilities of the loaded model (versioned via out_cfg->struct_size). */
+LOOM_API LoomStatus loom_engine_get_vision_config(LoomEngineHandle handle,
+                                                  LoomVisionConfig* out_cfg);
+
+/* 12. Attach RGB8 images to a live sequence before its first prefill step.
+ *   Encodes each image through the model's native vision tower (with zero permanent VRAM retention)
+ *   and stores per-span visual embeddings and 3D MRoPE geometry on the sequence.
+ *   Preconditions:
+ *     - seq_id MUST identify a live sequence at committed pos == 0 (otherwise returns
+ *       LOOM_ERR_NOT_FOUND or LOOM_ERR_INVALID_ARG).
+ *     - images MUST be sorted by strictly non-overlapping ascending token_offset.
+ *     - Every image's smart_resize vision token count MUST equal image.num_tokens.
+ *   Passing images == NULL and num_images == 0 clears any pending images on the sequence. */
+LOOM_API LoomStatus loom_seq_set_images(LoomEngineHandle handle,
+                                        uint64_t seq_id,
+                                        const LoomImageInput* images,
+                                        uint32_t num_images);
 
 #ifdef __cplusplus
 }

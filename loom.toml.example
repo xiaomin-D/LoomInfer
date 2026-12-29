@@ -46,7 +46,8 @@ tier_spec = true            # Tier-aware speculative controller for L3 cold-to-w
 enable_step_profiling = false
 
 [hy4]
-# Hy4-Flash-NVFP4 (220B + 63.5B NVMe Engram + 5L DFly2 dynamic tree)
+# Hy4-Flash-NVFP4 & Hy4.1-Flash-INT4 (MoE + NVMe Engram + 5L DFly2 + native BF16 ViT vision)
 dfly2 = true                # Keep 5-layer DFly2 speculative drafter enabled
 lowbit_kv = true            # Native OCP MXFP8 SWA/DSA KV + OCP MXFP4 Indexer
+vision = true               # Enable native BF16 ViT vision tower (0 B permanent VRAM)
 enable_step_profiling = false

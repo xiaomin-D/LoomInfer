@@ -1,4 +1,4 @@
-//! Safe RAII wrapper (`LoomEngine`) around the pure-C11 `libloom_runner` ABI v3.
+//! Safe RAII wrapper (`LoomEngine`) around the pure-C11 `libloom_runner` ABI v4.
 
 use std::ffi::{CStr, CString};
 use std::ptr;
@@ -6,12 +6,13 @@ use std::ptr;
 use loom_common::SamplingParams;
 
 use crate::abi::{
-    loom_abi_version, loom_engine_get_effective_config, loom_engine_init, loom_engine_shutdown,
-    loom_get_telemetry, loom_last_error, loom_seq_create, loom_seq_release,
-    loom_seq_set_logit_mask, loom_step_unified, LoomConfigOverride, LoomEffectiveConfig,
-    LoomEngineConfig, LoomEngineOpaque, LoomModelCapabilities, LoomSamplingParams, LoomStepOutput,
-    LoomTelemetrySnapshot, LoomTokenLogprob, LoomUnifiedBatchDesc, LoomUnifiedSeqDesc,
-    LOOM_ABI_VERSION, LOOM_CFG_HAS_AUTO_WARMUP, LOOM_CFG_HAS_CPU_CORES, LOOM_CFG_HAS_DENSE_QUANT,
+    loom_abi_version, loom_engine_get_effective_config, loom_engine_get_vision_config,
+    loom_engine_init, loom_engine_shutdown, loom_get_telemetry, loom_last_error, loom_seq_create,
+    loom_seq_release, loom_seq_set_images, loom_seq_set_logit_mask, loom_step_unified,
+    LoomConfigOverride, LoomEffectiveConfig, LoomEngineConfig, LoomEngineOpaque, LoomImageInput,
+    LoomModelCapabilities, LoomSamplingParams, LoomStepOutput, LoomTelemetrySnapshot,
+    LoomTokenLogprob, LoomUnifiedBatchDesc, LoomUnifiedSeqDesc, LoomVisionConfig, LOOM_ABI_VERSION,
+    LOOM_CFG_HAS_AUTO_WARMUP, LOOM_CFG_HAS_CPU_CORES, LOOM_CFG_HAS_DENSE_QUANT,
     LOOM_CFG_HAS_DEVICE_ID, LOOM_CFG_HAS_DRAFT_DIR, LOOM_CFG_HAS_MAX_LAYERS,
     LOOM_CFG_HAS_PINNED_BUD, LOOM_CFG_HAS_RAM_BUDGET, LOOM_CFG_HAS_VRAM_BUDGET, LOOM_CFG_NONE,
 };
@@ -47,6 +48,16 @@ pub struct UnifiedSeqInput<'a> {
     pub is_prefill_chunk: bool,
     pub emit_next_token: bool,
     pub sampling: SamplingParams,
+}
+
+/// Safe borrowed RGB8 image input for [`LoomEngine::set_seq_images`].
+#[derive(Debug, Copy, Clone)]
+pub struct ImageInputRef<'a> {
+    pub rgb_bytes: &'a [u8],
+    pub width: u32,
+    pub height: u32,
+    pub token_offset: u32,
+    pub num_tokens: u32,
 }
 
 /// Whether to retain a released sequence's KV blocks in the Radix prefix cache.
@@ -484,6 +495,75 @@ impl LoomEngine {
             Err(LoomError::from_ffi(st, "loom_engine_get_effective_config"))
         } else {
             Ok(cfg)
+        }
+    }
+
+    /// Query multimodal vision capabilities for the active model.
+    pub fn vision_config(&self) -> Result<LoomVisionConfig, LoomError> {
+        let mut cfg = LoomVisionConfig::default();
+        // SAFETY: `vision_config` is a read-only capability query initialized once at engine startup.
+        let st = unsafe { loom_engine_get_vision_config(self.handle, &mut cfg) };
+        if st != 0 {
+            Err(LoomError::from_ffi(st, "loom_engine_get_vision_config"))
+        } else {
+            Ok(cfg)
+        }
+    }
+
+    /// Attach or clear (`&[]`) decoded RGB8 images on a live sequence before its first prefill step.
+    pub fn set_seq_images(
+        &mut self,
+        seq_id: u64,
+        images: &[ImageInputRef<'_>],
+    ) -> Result<(), LoomError> {
+        if images.is_empty() {
+            // SAFETY: `&mut self` guarantees exclusive engine access; NULL + 0 clears sequence images.
+            let st = unsafe { loom_seq_set_images(self.handle, seq_id, ptr::null(), 0) };
+            return if st != 0 {
+                Err(LoomError::from_ffi(st, "loom_seq_set_images"))
+            } else {
+                Ok(())
+            };
+        }
+        let num_images = u32::try_from(images.len())
+            .map_err(|_| LoomError::invalid_arg("images length exceeds u32::MAX"))?;
+        let mut raw_images: Vec<LoomImageInput> = Vec::with_capacity(images.len());
+        for (idx, img) in images.iter().enumerate() {
+            if img.width == 0 || img.height == 0 || img.num_tokens == 0 {
+                return Err(LoomError::invalid_arg(format!(
+                    "image[{idx}] dimensions and num_tokens must be non-zero"
+                )));
+            }
+            let expected_bytes = (img.width as usize)
+                .checked_mul(img.height as usize)
+                .and_then(|px| px.checked_mul(3))
+                .ok_or_else(|| {
+                    LoomError::invalid_arg(format!("image[{idx}] RGB byte size overflow"))
+                })?;
+            if img.rgb_bytes.len() != expected_bytes {
+                return Err(LoomError::invalid_arg(format!(
+                    "image[{idx}] rgb_bytes length {} does not match {}x{}x3 ({expected_bytes})",
+                    img.rgb_bytes.len(),
+                    img.width,
+                    img.height
+                )));
+            }
+            raw_images.push(LoomImageInput {
+                rgb_bytes: img.rgb_bytes.as_ptr(),
+                width: img.width,
+                height: img.height,
+                token_offset: img.token_offset,
+                num_tokens: img.num_tokens,
+            });
+        }
+        // SAFETY: `&mut self` guarantees exclusive engine access; `raw_images` and every borrowed
+        // `rgb_bytes` slice stay alive for the entire duration of `loom_seq_set_images`.
+        let st =
+            unsafe { loom_seq_set_images(self.handle, seq_id, raw_images.as_ptr(), num_images) };
+        if st != 0 {
+            Err(LoomError::from_ffi(st, "loom_seq_set_images"))
+        } else {
+            Ok(())
         }
     }
 }

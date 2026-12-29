@@ -7,6 +7,7 @@ use crate::protocol::wire::{
     ObjectContentPolicy, ProtocolError, ReasoningControlsWire, ResponseFormatWire, SamplingWire,
     StopWire, StreamOptionsWire, ToolChoice, ToolChoiceWire, ToolNamespaceWire,
 };
+use crate::vision::RawImageInput;
 use crate::worker::TokenLogprobInfo;
 use loom_common::{SamplingParams, MAX_TOP_LOGPROBS};
 use loom_ffi::LoomModelCapabilities;
@@ -42,6 +43,8 @@ pub(crate) struct CompletionRequest {
 pub(crate) struct ChatCompletionRequest {
     pub model: String,
     pub messages: Vec<ChatMessage>,
+    pub images: Vec<RawImageInput>,
+    pub image_sentinel_prefix: String,
     pub tools: Vec<ToolDefinition>,
     pub max_tokens: usize,
     pub sampling: SamplingParams,
@@ -383,6 +386,8 @@ pub(crate) fn parse_chat_completion_request(
     }
 
     let mut messages = Vec::with_capacity(raw.messages.len());
+    let mut images = Vec::new();
+    let mut image_sentinel_prefix = String::new();
     for m in raw.messages {
         let role = ChatRole::parse(&m.role);
         let object_policy = if role == ChatRole::Tool {
@@ -391,6 +396,9 @@ pub(crate) fn parse_chat_completion_request(
             ObjectContentPolicy::Reject
         };
         let content = match m.content {
+            Some(c) if role == ChatRole::User => {
+                c.into_text_and_images(object_policy, "", &mut images, &mut image_sentinel_prefix)?
+            }
             Some(c) => c.into_text(object_policy, "")?,
             None => String::new(),
         };
@@ -483,6 +491,8 @@ pub(crate) fn parse_chat_completion_request(
     Ok(ChatCompletionRequest {
         model,
         messages,
+        images,
+        image_sentinel_prefix,
         tools,
         max_tokens,
         sampling,

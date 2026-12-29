@@ -128,7 +128,10 @@ class HiSparseKvPool {
                              float eps,
                              float rope_theta,
                              void* d_raw_groups_scratch,
-                             void* d_group_pos_scratch);
+                             void* d_group_pos_scratch,
+                             const int32_t* h_grp_mrope_pos3_opt = nullptr,
+                             int32_t mrope_s1 = 0,
+                             int32_t mrope_s2 = 0);
 
   /* Sparse MLA attention (streaming prefill + batched LRU / zero-sync identity decode) */
   bool attend_sparse_full_streaming(void* stream,

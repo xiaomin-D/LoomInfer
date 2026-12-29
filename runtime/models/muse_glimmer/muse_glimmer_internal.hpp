@@ -289,6 +289,7 @@ class MuseGlimmerModel final : public ILoomModel {
                              uint32_t* out_matched_prefix_tokens) override;
   void release_sequence(uint64_t seq_id, bool keep_as_prefix = false) override;
   bool has_sequence(uint64_t seq_id) const override;
+  bool sequence_is_at_start(uint64_t seq_id) const override;
 
   LoomStatus prefill_chunk(const LoomPrefillBatchDesc& batch,
                            const LoomSamplingParams& sampling,

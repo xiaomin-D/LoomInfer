@@ -13,6 +13,8 @@ pub use stop::{StopCheck, StopSequenceMatcher};
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 /// Typed submission error returned by [`Scheduler::submit`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +75,66 @@ pub enum RequestState {
     Cancelled,
 }
 
+/// RAII resource lease backed by a process-wide atomic counter (reused for retained image RGB8
+/// byte budgets and unified pending+queued request slots).
+///
+/// Dropping the final owner automatically subtracts `bytes` from `counter`, guaranteeing release
+/// on normal completion, admission, cancellation, or early error.
+#[derive(Debug)]
+pub struct ByteLease {
+    counter: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl ByteLease {
+    /// Wrap `bytes` that have already been added to `counter`.
+    pub fn new(counter: Arc<AtomicUsize>, bytes: usize) -> Self {
+        Self { counter, bytes }
+    }
+
+    /// Reserved byte count owned by this lease.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl Drop for ByteLease {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.counter.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Decoded RGB8 image span scheduled with a multimodal request.
+#[derive(Debug, Clone)]
+pub struct ScheduledImage {
+    /// Packed RGB8 bytes (`width * height * 3`).
+    pub rgb_bytes: Vec<u8>,
+    /// Source image width in pixels.
+    pub width: u32,
+    /// Source image height in pixels.
+    pub height: u32,
+    /// Starting token index of the `<image_pad>` span inside `prompt_tokens`.
+    pub token_offset: u32,
+    /// Number of visual tokens expected for this image.
+    pub num_tokens: u32,
+    /// Optional process-wide RGB memory-budget lease released automatically on drop.
+    pub rgb_lease: Option<Arc<ByteLease>>,
+}
+
+impl PartialEq for ScheduledImage {
+    fn eq(&self, other: &Self) -> bool {
+        self.rgb_bytes == other.rgb_bytes
+            && self.width == other.width
+            && self.height == other.height
+            && self.token_offset == other.token_offset
+            && self.num_tokens == other.num_tokens
+    }
+}
+
+impl Eq for ScheduledImage {}
+
 /// Input specification for scheduling a generation request.
 #[derive(Debug, Clone)]
 pub struct RequestParams {
@@ -80,6 +142,8 @@ pub struct RequestParams {
     pub prompt_tokens: Vec<i32>,
     /// Precomputed Radix prefix block hashes for KV cache reuse.
     pub prefix_hashes: Vec<u64>,
+    /// Optional decoded RGB8 images bound to this sequence before prefill.
+    pub images: Vec<ScheduledImage>,
     /// Maximum number of output tokens to generate.
     pub max_tokens: usize,
     /// Sampling and logprob controls.
@@ -92,6 +156,8 @@ pub struct RequestParams {
     pub draft_k_override: Option<u32>,
     /// Retain sequence KV blocks in the prefix cache on normal completion.
     pub keep_as_prefix: bool,
+    /// Optional unified queue-slot permit held while pending in channel/scheduler until admission or cancel.
+    pub queue_permit: Option<Arc<ByteLease>>,
 }
 
 impl RequestParams {
@@ -99,12 +165,14 @@ impl RequestParams {
         Self {
             prompt_tokens,
             prefix_hashes: Vec::new(),
+            images: Vec::new(),
             max_tokens,
             sampling: SamplingParams::greedy(),
             eos_token_ids: Vec::new(),
             stop_sequences: Vec::new(),
             draft_k_override: None,
             keep_as_prefix: false,
+            queue_permit: None,
         }
     }
 }
@@ -113,6 +181,7 @@ impl RequestParams {
 pub struct AdmittedSeq {
     pub seq_id: u64,
     pub prefix_hashes: Vec<u64>,
+    pub images: Vec<ScheduledImage>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -243,9 +312,15 @@ impl Scheduler {
     /// Submit a new request into the `Queued` state and return its unique `seq_id`.
     ///
     /// Rejects empty `prompt_tokens` upfront so no unadmitted entry can ever leak.
-    pub fn submit(&mut self, params: RequestParams) -> Result<u64, SchedulerError> {
+    pub fn submit(&mut self, mut params: RequestParams) -> Result<u64, SchedulerError> {
         if params.prompt_tokens.is_empty() {
             return Err(SchedulerError::EmptyPrompt);
+        }
+        // Vision sequences embed unique pixel features and 3D MRoPE coordinates; never reuse or
+        // publish token-ID-keyed prefix KV blocks for them.
+        if !params.images.is_empty() {
+            params.prefix_hashes.clear();
+            params.keep_as_prefix = false;
         }
         let seq_id = self.next_seq_id;
         self.next_seq_id += 1;
@@ -312,16 +387,16 @@ impl Scheduler {
         }
     }
 
-    /// Admit queued requests into `Prefilling` up to `max_active_seqs`.
+    /// Admit a single queued request into `Prefilling` if `active_count() < max_active_seqs`.
     ///
+    /// Releases `queue_permit` upon admission so unified queue bounds track pending + queued entries only.
     /// Callers MUST invoke [`Self::mark_created`] once `loom_seq_create` succeeds so failed
     /// creations never schedule a spurious `loom_seq_release`.
-    pub fn admit_pending(&mut self) -> Vec<AdmittedSeq> {
-        let mut admitted = Vec::new();
-        while self.active_count() < self.max_active_seqs {
-            let Some(seq_id) = self.queue.pop_front() else {
-                break;
-            };
+    pub fn admit_next_pending(&mut self) -> Option<AdmittedSeq> {
+        if self.active_count() >= self.max_active_seqs {
+            return None;
+        }
+        while let Some(seq_id) = self.queue.pop_front() {
             let Some(entry) = self.entries.get_mut(&seq_id) else {
                 continue;
             };
@@ -330,12 +405,15 @@ impl Scheduler {
             }
             let total = entry.params.prompt_tokens.len();
             entry.state = RequestState::Prefilling { offset: 0, total };
-            admitted.push(AdmittedSeq {
+            entry.params.queue_permit = None;
+            let images = std::mem::take(&mut entry.params.images);
+            return Some(AdmittedSeq {
                 seq_id,
                 prefix_hashes: entry.params.prefix_hashes.clone(),
+                images,
             });
         }
-        admitted
+        None
     }
 
     /// Record that `loom_seq_create` succeeded for `seq_id` so subsequent terminal transitions
@@ -803,9 +881,10 @@ mod tests {
     use super::*;
 
     fn admit_and_mark(sched: &mut Scheduler) -> Vec<AdmittedSeq> {
-        let admitted = sched.admit_pending();
-        for a in &admitted {
+        let mut admitted = Vec::new();
+        while let Some(a) = sched.admit_next_pending() {
             sched.mark_created(a.seq_id);
+            admitted.push(a);
         }
         admitted
     }
@@ -895,8 +974,8 @@ mod tests {
     fn fail_before_mark_created_does_not_schedule_release_and_counts_failed() {
         let mut sched = Scheduler::new(2, 16, 0);
         let id = sched.submit(RequestParams::new(vec![1, 2], 4)).unwrap();
-        let admitted = sched.admit_pending();
-        assert_eq!(admitted.len(), 1);
+        let admitted = sched.admit_next_pending();
+        assert!(admitted.is_some());
         // Simulate create_seq failure before mark_created.
         sched.fail_seq(id);
         assert!(sched.drain_releases().is_empty());

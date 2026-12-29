@@ -7,6 +7,7 @@ use crate::protocol::wire::{
     ReasoningControlsWire, ResponseFormatWire, SamplingWire, StopWire, ToolArgumentsWire,
     ToolChoice, ToolChoiceWire, ToolNamespaceWire,
 };
+use crate::vision::{format_image_sentinel, new_image_sentinel_prefix, RawImageInput};
 use loom_common::{SamplingParams, PREFIX_BLOCK_TOKENS};
 use loom_ffi::PrefixRetention;
 use loom_scheduler::FinishReason;
@@ -22,6 +23,8 @@ use serde_json::{Map, Value};
 pub(crate) struct AnthropicMessagesRequest {
     pub model: String,
     pub messages: Vec<ChatMessage>,
+    pub images: Vec<RawImageInput>,
+    pub image_sentinel_prefix: String,
     pub tools: Vec<ToolDefinition>,
     pub max_tokens: usize,
     pub sampling: SamplingParams,
@@ -70,9 +73,19 @@ impl AnthropicUsage {
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+enum AnthropicImageSourceWire {
+    Base64 { media_type: String, data: String },
+    Url { url: String },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 enum AnthropicTypedBlockWire {
     Text {
         text: String,
+    },
+    Image {
+        source: AnthropicImageSourceWire,
     },
     Thinking {
         thinking: String,
@@ -198,6 +211,8 @@ pub(crate) fn parse_anthropic_messages_request(
         .to_string();
 
     let mut messages: Vec<ChatMessage> = Vec::new();
+    let mut images: Vec<RawImageInput> = Vec::new();
+    let mut image_sentinel_prefix = String::new();
     if let Some(sys_wire) = raw.system {
         let sys = sys_wire.into_text(ObjectContentPolicy::Reject, "\n\n")?;
         if !sys.is_empty() {
@@ -258,6 +273,11 @@ pub(crate) fn parse_anthropic_messages_request(
                                         "tool_result block is not allowed in assistant messages",
                                     ));
                                 }
+                                AnthropicTypedBlockWire::Image { .. } => {
+                                    return Err(ProtocolError::invalid(
+                                        "image block is not allowed in assistant messages",
+                                    ));
+                                }
                             },
                         }
                     }
@@ -271,27 +291,75 @@ pub(crate) fn parse_anthropic_messages_request(
                         tool_call_id: None,
                     });
                 } else {
-                    let mut text_parts = Vec::new();
+                    let mut content_buf = String::new();
+                    let mut prev_was_text = false;
                     let mut emitted_any = false;
+                    let push_text_part = |buf: &mut String, prev_text: &mut bool, s: &str| {
+                        if s.is_empty() {
+                            return;
+                        }
+                        if *prev_text {
+                            buf.push('\n');
+                        }
+                        buf.push_str(s);
+                        *prev_text = true;
+                    };
                     for b in blocks {
                         match b {
-                            AnthropicContentBlockWire::Text(s) => text_parts.push(s),
+                            AnthropicContentBlockWire::Text(s) => {
+                                push_text_part(&mut content_buf, &mut prev_was_text, &s);
+                            }
                             AnthropicContentBlockWire::Typed(blk) => match *blk {
-                                AnthropicTypedBlockWire::Text { text } => text_parts.push(text),
+                                AnthropicTypedBlockWire::Text { text } => {
+                                    push_text_part(&mut content_buf, &mut prev_was_text, &text);
+                                }
+                                AnthropicTypedBlockWire::Image { source } => {
+                                    if role != ChatRole::User {
+                                        return Err(ProtocolError::invalid(
+                                            "image content blocks are only supported in user messages",
+                                        ));
+                                    }
+                                    if images.len() >= crate::vision::MAX_IMAGES_PER_REQUEST {
+                                        return Err(ProtocolError::invalid(format!(
+                                            "request exceeds maximum of {} images",
+                                            crate::vision::MAX_IMAGES_PER_REQUEST
+                                        )));
+                                    }
+                                    if image_sentinel_prefix.is_empty() {
+                                        image_sentinel_prefix = new_image_sentinel_prefix();
+                                    }
+                                    let idx = images.len();
+                                    let raw_img = match source {
+                                        AnthropicImageSourceWire::Base64 { media_type, data } => {
+                                            RawImageInput::Base64 { media_type, data }
+                                        }
+                                        AnthropicImageSourceWire::Url { url } => {
+                                            RawImageInput::DataUrl(url)
+                                        }
+                                    };
+                                    images.push(raw_img);
+                                    // Match OpenAI Chat/Responses: never insert synthetic '\n' around image sentinels.
+                                    content_buf.push_str(&format_image_sentinel(
+                                        &image_sentinel_prefix,
+                                        idx,
+                                    ));
+                                    prev_was_text = false;
+                                }
                                 AnthropicTypedBlockWire::ToolResult {
                                     tool_use_id,
                                     is_error,
                                     content,
                                 } => {
-                                    if !text_parts.is_empty() {
+                                    if !content_buf.is_empty() {
                                         messages.push(ChatMessage {
                                             role: role.clone(),
-                                            content: std::mem::take(&mut text_parts).join("\n"),
+                                            content: std::mem::take(&mut content_buf),
                                             reasoning_content: None,
                                             tool_calls: Vec::new(),
                                             tool_call_id: None,
                                         });
                                     }
+                                    prev_was_text = false;
                                     let raw_content = match content {
                                         Some(c) => {
                                             c.into_text(ObjectContentPolicy::Stringify, "\n")?
@@ -326,10 +394,10 @@ pub(crate) fn parse_anthropic_messages_request(
                             },
                         }
                     }
-                    if !text_parts.is_empty() || !emitted_any {
+                    if !content_buf.is_empty() || !emitted_any {
                         messages.push(ChatMessage {
                             role,
-                            content: text_parts.join("\n"),
+                            content: content_buf,
                             reasoning_content: None,
                             tool_calls: Vec::new(),
                             tool_call_id: None,
@@ -392,6 +460,8 @@ pub(crate) fn parse_anthropic_messages_request(
     Ok(AnthropicMessagesRequest {
         model,
         messages,
+        images,
+        image_sentinel_prefix,
         tools,
         max_tokens,
         sampling,
@@ -1038,5 +1108,101 @@ mod tests {
         assert_eq!(req.messages[1].content, "ok");
         assert_eq!(req.messages[2].role, ChatRole::User);
         assert_eq!(req.messages[2].content, "after");
+    }
+
+    #[test]
+    fn anthropic_image_blocks_do_not_insert_extra_newlines_around_sentinels() {
+        let req = parse_anthropic_messages_request(
+            r#"{
+                "max_tokens": 32,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Look:"},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
+                        {"type": "text", "text": "and"},
+                        {"type": "text", "text": "describe"}
+                    ]
+                }]
+            }"#,
+            "m",
+            MaxTokensRequirement::Required,
+        )
+        .unwrap();
+        assert_eq!(req.images.len(), 1);
+        let marker = crate::vision::format_image_sentinel(&req.image_sentinel_prefix, 0);
+        assert_eq!(req.messages.len(), 1);
+        assert_eq!(
+            req.messages[0].content,
+            format!("Look:{marker}and\ndescribe"),
+            "newlines must only separate adjacent text blocks, never surround image sentinels"
+        );
+
+        // Empty text block before tool_result does NOT inject an empty User turn, and still
+        // resets prev_was_text so subsequent text never gains a spurious leading newline.
+        let req2 = parse_anthropic_messages_request(
+            r#"{
+                "max_tokens": 32,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": ""},
+                        {"type": "tool_result", "tool_use_id": "t1", "content": "ok"},
+                        {"type": "text", "text": "after"}
+                    ]
+                }]
+            }"#,
+            "m",
+            MaxTokensRequirement::Required,
+        )
+        .unwrap();
+        assert_eq!(req2.messages.len(), 2);
+        assert_eq!(req2.messages[0].role, ChatRole::Tool);
+        assert_eq!(req2.messages[0].content, "ok");
+        assert_eq!(req2.messages[1].role, ChatRole::User);
+        assert_eq!(req2.messages[1].content, "after");
+
+        // Trailing empty text block after tool_result also does not inject an empty User turn.
+        let req3 = parse_anthropic_messages_request(
+            r#"{
+                "max_tokens": 32,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "t1", "content": "ok"},
+                        {"type": "text", "text": ""}
+                    ]
+                }]
+            }"#,
+            "m",
+            MaxTokensRequirement::Required,
+        )
+        .unwrap();
+        assert_eq!(req3.messages.len(), 1);
+        assert_eq!(req3.messages[0].role, ChatRole::Tool);
+
+        // Consecutive empty text blocks before AND after tool_result must NOT accumulate "\n"
+        // separators into spurious User turns.
+        let req4 = parse_anthropic_messages_request(
+            r#"{
+                "max_tokens": 32,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": ""},
+                        {"type": "text", "text": ""},
+                        {"type": "tool_result", "tool_use_id": "t1", "content": "ok"},
+                        {"type": "text", "text": ""},
+                        {"type": "text", "text": ""}
+                    ]
+                }]
+            }"#,
+            "m",
+            MaxTokensRequirement::Required,
+        )
+        .unwrap();
+        assert_eq!(req4.messages.len(), 1);
+        assert_eq!(req4.messages[0].role, ChatRole::Tool);
+        assert_eq!(req4.messages[0].content, "ok");
     }
 }

@@ -496,6 +496,17 @@ const LoomExtHy4Ops kCudaHy4Ops = {
     .int4_g128_decode_moe_set_f64 = loom_cuda_int4_g128_decode_moe_set_f64,
     .dfly_confidence_sigmoid_bf16 = loom_cuda_dfly_confidence_sigmoid_bf16,
     .int4_g128_decode_layer_f64 = loom_cuda_int4_g128_decode_layer_f64,
+    .vit_add_pos_embed_bilinear_bf16 = loom_cuda_vit_add_pos_embed_bilinear_bf16,
+    .vit_layernorm_bf16 = loom_cuda_vit_layernorm_bf16,
+    .vit_gelu_exact_bf16 = loom_cuda_vit_gelu_exact_bf16,
+    .vit_bidirectional_attn_bf16 = loom_cuda_vit_bidirectional_attn_bf16,
+    .vit_patch_merge_2x2_bf16 = loom_cuda_vit_patch_merge_2x2_bf16,
+    .vit_append_image_newline_bf16 = loom_cuda_vit_append_image_newline_bf16,
+    .rope_mrope_interleaved_bf16 = loom_cuda_rope_mrope_interleaved_bf16,
+    .kv_norm_mrope_write_devpos = loom_cuda_kv_norm_mrope_write_devpos,
+    .kv_norm_mrope_write_mxfp8_devpos = loom_cuda_kv_norm_mrope_write_mxfp8_devpos,
+    .indexer_pool_groups_mrope_bf16 = loom_cuda_indexer_pool_groups_mrope_bf16,
+    .indexer_pool_groups_mrope_mxfp4 = loom_cuda_indexer_pool_groups_mrope_mxfp4,
 };
 
 const LoomExtDsv41Ops kCudaDsv41Ops = {

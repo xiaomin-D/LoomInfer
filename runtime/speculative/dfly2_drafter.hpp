@@ -105,7 +105,8 @@ class DFly2Drafter {
                           const void* d_lm_head_bf16 = nullptr,
                           const void* lm_head_fp8_u8 = nullptr,
                           const float* lm_head_fp8_scales = nullptr,
-                          float* out_draft_probs = nullptr);
+                          float* out_draft_probs = nullptr,
+                          int32_t rope_pos_delta = 0);
 
   LoomStatus draft_tree(void* stream,
                         int32_t anchor_pos,
@@ -119,7 +120,8 @@ class DFly2Drafter {
                         DFly2TreeCandidates& out_tree,
                         const void* d_lm_head_bf16 = nullptr,
                         const void* lm_head_fp8_u8 = nullptr,
-                        const float* lm_head_fp8_scales = nullptr);
+                        const float* lm_head_fp8_scales = nullptr,
+                        int32_t rope_pos_delta = 0);
 
   bool uses_logit_correction() const { return loaded_ && cfg_.enable_logit_correction; }
   bool has_own_lm_head() const { return own_lm_head_.bf16.ptr || own_lm_head_.is_fp8_block128; }
@@ -248,7 +250,8 @@ class DFly2Drafter {
                                 std::vector<HiSparseKvPool>& target_hisparse,
                                 const std::vector<const int32_t*>& sparse_hist_topk_dev,
                                 int32_t K,
-                                bool tree_mode);
+                                bool tree_mode,
+                                int32_t rope_pos_delta);
 
   LoomStatus enqueue_drafter_body(void* stream,
                                   int32_t K,

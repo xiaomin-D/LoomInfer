@@ -37,6 +37,8 @@ LoomStatus Hy4FlashModel::create_sequence(uint64_t seq_id,
   seq.cached_prefix_blocks = 0;
   seq.swa_valid_from_block = 0;
   seq.corrupt = false;
+  seq.vision_spans.clear();
+  seq.mrope_position_delta = 0;
   for (auto& hp : seq.hisparse) {
     if (hp.initialized()) hp.reset_sequence_state(compute_stream_);
   }
@@ -230,6 +232,7 @@ void Hy4FlashModel::release_sequence(uint64_t seq_id, bool keep_as_prefix) {
 }
 
 void Hy4FlashModel::publish_seq_prefix_blocks(SeqState& seq) {
+  if (seq.has_vision()) return;
   (void)memory::publish_prefix_best_effort(seq.corrupt, /*suppressed=*/false, [&]() {
   constexpr uint32_t kBlk = blocks::KvPrefixCache::kBlockTokens;
   const uint32_t avail_toks = static_cast<uint32_t>(

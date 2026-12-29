@@ -48,6 +48,29 @@ class ILoomModel {
   virtual void set_cpu_pool(LoomCpuPoolHandle pool) { (void)pool; }
   virtual LoomStatus load(const LoomEngineConfig& cfg) = 0;
   virtual LoomModelCapabilities capabilities() const = 0;
+  virtual LoomVisionConfig vision_config() const {
+    LoomVisionConfig cfg{};
+    cfg.struct_size = static_cast<uint32_t>(sizeof(LoomVisionConfig));
+    cfg.enabled = 0u;
+    return cfg;
+  }
+  virtual bool sequence_is_at_start(uint64_t seq_id) const = 0;
+  virtual LoomStatus set_sequence_images(uint64_t seq_id,
+                                         const LoomImageInput* images,
+                                         uint32_t num_images) {
+    (void)images;
+    if (!has_sequence(seq_id)) {
+      set_last_error_detail("unknown seq_id for set_sequence_images");
+      return LOOM_ERR_NOT_FOUND;
+    }
+    if (!sequence_is_at_start(seq_id)) {
+      set_last_error_detail("set_sequence_images requires sequence at pos == 0");
+      return LOOM_ERR_INVALID_ARG;
+    }
+    if (num_images == 0u) return LOOM_OK;
+    set_last_error_detail("active model does not support native image vision");
+    return LOOM_ERR_UNSUPPORTED_MODEL;
+  }
   virtual uint64_t host_pinned_bytes() const { return 0; }
   virtual uint64_t vram_used_bytes() const { return 0; }
   virtual void fill_telemetry(LoomTelemetrySnapshot& out) const {

@@ -129,6 +129,7 @@ l1_lookahead = 0
 [hy4]
 dfly2 = true
 lowbit_kv = true
+vision = true
 ```
 
 ---
@@ -140,16 +141,26 @@ lowbit_kv = true
 | `/` | `GET`, `HEAD` | Public | Service info JSON (`{"name":"LoomInfer","version":...,"status":"ok","endpoints":[...]}`) |
 | `/health` | `GET` | Public | Readiness probe & model capabilities (see residency semantics above) |
 | `/v1/models`, `/v1/models/{id}` | `GET` | Required | OpenAI-compatible model listing & ID lookup (`404` on unknown ID) |
-| `/v1/chat/completions` | `POST` | Required | OpenAI-compatible Chat Completions (SSE, `developer` role, reasoning, parallel tools, `allowed_tools`, `logprobs`, `response_format` JSON Schema) |
+| `/v1/chat/completions` | `POST` | Required | OpenAI-compatible Chat Completions (SSE, `developer` role, inline base64 images, reasoning, parallel tools, `allowed_tools`, `logprobs`, `response_format` JSON Schema) |
 | `/v1/completions` | `POST` | Required | OpenAI-compatible Legacy Completions (SSE + `logprobs`) |
-| `/v1/responses`, `/v1/responses/{id}` | `POST`, `GET`, `DELETE` | Required | OpenAI-compatible Responses API (`previous_response_id`, `store`, reasoning summaries, custom tools, monotonic SSE `sequence_number`, `text.format` JSON Schema) |
-| `/v1/messages` | `POST` | Required | Anthropic-compatible Messages API (`x-api-key`, `anthropic-version`, `thinking`, `tool_use` / `tool_result`, prompt caching `cache_read_input_tokens`) |
-| `/v1/messages/count_tokens` | `POST` | Required | Anthropic-compatible exact token counting |
+| `/v1/responses`, `/v1/responses/{id}` | `POST`, `GET`, `DELETE` | Required | OpenAI-compatible Responses API (`previous_response_id`, `store`, inline `input_image`, reasoning summaries, custom tools, monotonic SSE `sequence_number`, `text.format` JSON Schema) |
+| `/v1/messages` | `POST` | Required | Anthropic-compatible Messages API (`x-api-key`, `anthropic-version`, inline `image` blocks, `thinking`, `tool_use` / `tool_result`, prompt caching `cache_read_input_tokens`) |
+| `/v1/messages/count_tokens` | `POST` | Required | Anthropic-compatible exact token counting (including image token expansion) |
 | `/metrics` | `GET` | Required | Engine & hardware metrics (JSON default, or Prometheus via `?format=prometheus` / `Accept: text/plain`) |
 | `/system`, `/v1/system` | `GET` | Required | Live runtime telemetry, Shuttle hit rates, rolling histories & recent requests |
 | `/hardware`, `/v1/hardware` | `GET` | Required | Host CPU, RAM, GPU/Metal hardware telemetry |
 
 > **Single-model server note**: `GET /v1/models/{id}` validates the model ID and returns `404` if it does not match the served model name. Generation endpoints (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`) route directly to the single loaded model regardless of the requested `model` string.
+
+### Multimodal Image Inputs (Hy4 / Hy4.1-Flash, CUDA Backend)
+
+When serving a vision-capable model on CUDA (such as `Hy4.1-Flash-INT4` or `Hy4-Flash-NVFP4`, enabled by default via `LOOM_HY4_VISION=1`), user messages accept inline base64 images across all three chat protocols. Non-CUDA backends automatically continue in text-only mode (image inference remains unavailable); set `LOOM_HY4_VISION=0` to force text-only mode or suppress the unsupported-vision warning.
+
+- **OpenAI `/v1/chat/completions`**: `{"type": "image_url", "image_url": {"url": "data:image/png;base64,...", "detail": "auto"}}` (also accepts string shorthand `"image_url": "data:..."`). Optional `detail` is validated against `"auto" | "low" | "high" | "original"` (unknown values return `400`); resolution always follows the model's native `smart_resize` pixel budget.
+- **OpenAI `/v1/responses`**: `{"type": "input_image", "image_url": "data:image/jpeg;base64,...", "detail": "auto"}` (where `image_url` also accepts `{"url": "data:...", "detail": "auto"}`).
+- **Anthropic `/v1/messages` & `/v1/messages/count_tokens`**: `{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "..."}}` (or `source.type = "url"` with a `data:` URL). `/v1/messages/count_tokens` inspects image headers + EXIF orientation only (zero pixel decoding and zero retained-RGB reservation), guarded by an isolated header-inspection concurrency limit (`4` concurrent jobs, returning HTTP `503` if the wait times out).
+
+Supported image formats & limits: **PNG, JPEG, WebP, GIF, BMP** with automatic EXIF orientation handling, up to **16 images per request**, **64 MiB** total HTTP request body cap, **32 MiB** encoded payload per image, **16,384 px** max dimension, **128 MiB** native-pixel decoder allocation limit per image (for example, >16.7 MP 16-bit RGBA PNGs return HTTP `400` even when their converted RGB8 size is below 128 MiB), **128 MiB** decoded RGB8 per request (**256 MiB** global retained RGB8 pool across concurrent requests), and a cumulative quadratic ViT attention work cap of **`2 × 16,384²` patch²** (`sum((grid_h * grid_w)²)` — equivalent to two full 2048×2048 images, or more lower-resolution images). For security (zero SSRF), remote `http(s)://` and local `file://` URLs are rejected with HTTP `400 Bad Request`. Text-only models return HTTP `400` when an image block is supplied.
 
 ### Example `curl` Invocations
 
