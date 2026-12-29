@@ -117,7 +117,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 # 3. Verify token-level speculative parity (K>0 vs K=0):
 ./bin/loom-verify --model-dir /path/to/Qwen4-35B-A3B-NVFP4 --draft-k 7 --steps 64 --verify-spec-exact
 ./bin/loom-verify --model-dir /path/to/Muse-Glimmer-1.5-30B-NVFP4 --draft-k 15 --steps 128 --verify-spec-exact --check-logits
-./scripts/bench.sh /path/to/Hy4.1-flash-INT4 --steps 128 --verify-spec-exact --check-logits
+./scripts/bench.sh /path/to/Hy4.1-flash-INT4 --steps 128 --verify-spec-exact -- --check-logits
 ./scripts/bench.sh /path/to/Hy4-flash-NVFP4 --vram-budget 16 --ram-budget 64 --steps 48 --verify-spec-exact
 ./scripts/bench.sh /path/to/DeepSeek-V4.1-Flash-1214 --steps 48 --verify-spec-exact
 ```

@@ -886,14 +886,11 @@ LoomStatus Hy4FlashModel::run_latent_moe_layer(uint32_t layer_idx,
     // batch waves when the backend also preserves their FP64 boundaries.
     const bool layer_w4a8 = can_use_int4_layer_w4a8() && T > 0 && T <= 8;
     const int32_t layer_tokens = layer_w4a8 ? T : 0;
+    const bool allow_dualbus = has_l2_hits && moe_l2_hit_idxs_.size() >= 2u && dualbus_pct_ > 0;
     const bool wide_wave =
-        layer_w4a8 && expert_cache_.slot_bytes() > 0 &&
+        allow_dualbus && layer_w4a8 &&
         d_l2_dualbus_buf_.bytes >= 2u * static_cast<size_t>(kHy4Int4Wave) * expert_cache_.slot_bytes();
     const size_t k_wave = wide_wave ? kHy4Int4Wave : kHy4DualBusWave;
-    const bool allow_dualbus =
-        has_l2_hits && moe_l2_hit_idxs_.size() >= 2u && dualbus_pct_ > 0 &&
-        d_l2_dualbus_buf_.ptr != nullptr && expert_cache_.slot_bytes() > 0 &&
-        d_l2_dualbus_buf_.bytes >= 2u * static_cast<size_t>(kHy4DualBusWave) * expert_cache_.slot_bytes();
     if (allow_dualbus) {
       const size_t n_l2 = moe_l2_hit_idxs_.size();
       auto& order = moe_dualbus_order_;

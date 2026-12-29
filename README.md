@@ -31,9 +31,9 @@
 
 **LoomInfer** is a Rust and C++20 inference engine (with zero Python runtime dependency) built to run large mixture-of-experts (MoE) models locally—even when checkpoints far exceed GPU memory.
 
-- **Up to 748B MoE & 30B Dense on Consumer Hardware** — Runs **DeepSeek-V4.1-Flash (748B, with 48–128 GB RAM + NVMe)**, **Hy4.1-Flash-INT4 / Hy4-Flash (220B)**, **Qwen4-35B**, and **Muse Glimmer 1.5 (30B dense)** directly from unmodified safetensors (zero conversion), with built-in speculative decoding.
+- **Up to 748B MoE & 30B Dense on Consumer Hardware** — Runs **DeepSeek-V4.1-Flash (748B, 48–128 GB RAM + NVMe)**, **Hy4.1-Flash-INT4 (110–128 GB RAM + NVMe)**, **Hy4-Flash-NVFP4 (220B, 32–128 GB RAM)**, **Qwen4-35B**, and **Muse Glimmer 1.5 (30B dense)** directly from unmodified safetensors (zero conversion), with built-in speculative decoding.
 - **3-Tier Memory Paging (`ShuttlePaging`)** — Streams MoE experts, KV cache, and large lookup tables across VRAM, RAM, and NVMe (or Apple UMA + NVMe).
-- **Long Context (Qwen4 up to 1M Tokens)** — Tested to **1,048,576 tokens** on Qwen4 (525K on Hy4, 64K on DeepSeek); Direct I/O (`O_DIRECT` / `F_NOCACHE`) avoids OS page-cache bloat while streaming weights.
+- **Long Context (Qwen4 up to 1M Tokens)** — Tested to **1,048,576 tokens** on Qwen4 (525K on Hy4-Flash-NVFP4, 64K on DeepSeek); Direct I/O (`O_DIRECT` / `F_NOCACHE`) avoids OS page-cache bloat while streaming weights.
 - **Custom CUDA SM120 & Metal 4 Kernels** — Hand-tuned Blackwell Tensor Core kernels (with CUDA Graphs) and zero-copy Metal 4 shaders behind a pure-C11 ABI.
 - **Prebuilt Agent Server** — Relocatable Rust server exposing compatible OpenAI (`Chat`, `Responses`) and Anthropic (`Messages`) endpoints with tool calling and JSON Schema decoding.
 

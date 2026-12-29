@@ -381,27 +381,33 @@ uint64_t GpuExpertCache::shrink_by_bytes(uint64_t need_bytes, void* stream) {
 
 uint32_t GpuExpertCache::grow_by_bytes(uint64_t avail_bytes, uint32_t max_total_slots) {
   if (slot_bytes_ == 0 || num_layers_ == 0 || experts_per_layer_ == 0) return 0;
-  const uint64_t chunk_bytes = static_cast<uint64_t>(slots_per_chunk_) * slot_bytes_;
-  if (avail_bytes < chunk_bytes) return 0;
   if (!chunks_.empty() && chunks_.back().slots != slots_per_chunk_) return 0;
 
+  const uint32_t total_model_slots = num_layers_ * experts_per_layer_;
   const uint32_t hard_cap = (max_total_slots > 0)
-                                ? max_total_slots
-                                : (num_layers_ * experts_per_layer_);
+                                ? std::min(max_total_slots, total_model_slots)
+                                : total_model_slots;
   if (capacity_slots_ >= hard_cap) return 0;
+  const uint32_t first_slots = std::min(hard_cap - capacity_slots_, slots_per_chunk_);
+  if (avail_bytes < static_cast<uint64_t>(first_slots) * slot_bytes_) return 0;
   if (!ensure_promote_tmp()) return 0;
 
   uint32_t added_slots = 0;
   uint64_t rem = avail_bytes;
-  while (rem >= chunk_bytes && capacity_slots_ + slots_per_chunk_ <= hard_cap) {
+  while (capacity_slots_ < hard_cap) {
+    /* Only emit a partial tail chunk when finishing the exact hard_cap ceiling so every
+     * preceding chunk remains full (preserving slot_dev_ptr's fixed slots_per_chunk_ stride). */
+    const uint32_t want_slots = std::min(hard_cap - capacity_slots_, slots_per_chunk_);
+    const uint64_t want_bytes = static_cast<uint64_t>(want_slots) * slot_bytes_;
+    if (rem < want_bytes) break;
     void* p = nullptr;
-    if (loom_cuda_malloc(&p, static_cast<size_t>(chunk_bytes)) != 0 || !p) break;
-    chunks_.push_back({p, slots_per_chunk_, chunk_bytes});
-    capacity_slots_ += slots_per_chunk_;
-    slab_bytes_ += chunk_bytes;
-    if (vram_tracker_) *vram_tracker_ += chunk_bytes;
-    added_slots += slots_per_chunk_;
-    rem -= chunk_bytes;
+    if (loom_cuda_malloc(&p, static_cast<size_t>(want_bytes)) != 0 || !p) break;
+    chunks_.push_back({p, want_slots, want_bytes});
+    capacity_slots_ += want_slots;
+    slab_bytes_ += want_bytes;
+    if (vram_tracker_) *vram_tracker_ += want_bytes;
+    added_slots += want_slots;
+    rem -= want_bytes;
   }
   if (added_slots > 0) {
     slot_to_gid_.resize(capacity_slots_, -1);

@@ -1334,9 +1334,11 @@ LoomStatus Hy4FlashModel::run_engram_layer(const Hy4LayerGpu& lg,
   }
   s.h_eng_fp8.resize(static_cast<size_t>(T) * cols * hd);
   s.h_eng_scale.resize(static_cast<size_t>(T) * cols);
-  blocks::EngramHasher::gather_fp8_rows_pread(*lg.engram.host_view, s.h_buckets.data(), T, cols,
-                                              s.h_eng_fp8.data(), s.h_eng_scale.data(),
-                                              s.h_eng_lmask.data(), s.h_eng_tlive.data());
+  if (!blocks::EngramHasher::gather_fp8_rows_pread(*lg.engram.host_view, s.h_buckets.data(), T, cols,
+                                                   s.h_eng_fp8.data(), s.h_eng_scale.data(),
+                                                   s.h_eng_lmask.data(), s.h_eng_tlive.data())) {
+    return LOOM_ERR_IO;
+  }
   return run_engram_gpu_update(lg, T, s.h_eng_fp8.data(), s.h_eng_fp8.size(),
                                s.h_eng_scale.data(), s.h_eng_scale.size() * 2,
                                s.h_eng_lmask.data(), s.h_eng_lmask.size(),
@@ -1384,9 +1386,11 @@ LoomStatus Hy4FlashModel::run_engram_layer_unified(const Hy4LayerGpu& lg,
   }
   s.h_eng_fp8.resize(static_cast<size_t>(T_total) * cols * hd);
   s.h_eng_scale.resize(static_cast<size_t>(T_total) * cols);
-  blocks::EngramHasher::gather_fp8_rows_pread(*lg.engram.host_view, s.h_buckets.data(), T_total, cols,
-                                              s.h_eng_fp8.data(), s.h_eng_scale.data(),
-                                              s.h_eng_lmask.data(), s.h_eng_tlive.data());
+  if (!blocks::EngramHasher::gather_fp8_rows_pread(*lg.engram.host_view, s.h_buckets.data(), T_total, cols,
+                                                   s.h_eng_fp8.data(), s.h_eng_scale.data(),
+                                                   s.h_eng_lmask.data(), s.h_eng_tlive.data())) {
+    return LOOM_ERR_IO;
+  }
   return run_engram_gpu_update(lg, T_total, s.h_eng_fp8.data(), s.h_eng_fp8.size(),
                                s.h_eng_scale.data(), s.h_eng_scale.size() * 2,
                                s.h_eng_lmask.data(), s.h_eng_lmask.size(),

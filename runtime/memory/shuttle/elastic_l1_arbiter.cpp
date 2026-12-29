@@ -113,7 +113,10 @@ uint32_t ShuttlePager::reclaim_idle_l1_to_experts(blocks::GpuExpertCache& expert
                                                   uint32_t max_total_experts,
                                                   bool active_decode) {
   if (expert_cache.slot_bytes() == 0 || max_total_experts == 0) return 0;
-  const uint64_t chunk_b = static_cast<uint64_t>(expert_cache.slots_per_chunk()) * expert_cache.slot_bytes();
+  if (expert_cache.capacity_slots() >= max_total_experts) return 0;
+  const uint32_t next_slots = std::min(max_total_experts - expert_cache.capacity_slots(),
+                                       expert_cache.slots_per_chunk());
+  const uint64_t min_grow_b = static_cast<uint64_t>(next_slots) * expert_cache.slot_bytes();
 
   // Keep the next KV allocation from immediately evicting the chunks we restore.
   const uint64_t reserve = active_decode
@@ -132,7 +135,7 @@ uint32_t ShuttlePager::reclaim_idle_l1_to_experts(blocks::GpuExpertCache& expert
   } else if (active_decode) {
     return 0;
   }
-  if (surplus < chunk_b) return 0;
+  if (surplus < min_grow_b) return 0;
 
   const uint32_t added = expert_cache.grow_by_bytes(surplus, max_total_experts);
   if (added > 0) {

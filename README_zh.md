@@ -31,9 +31,9 @@
 
 **LoomInfer** 是使用 Rust 与 C++20 构建的本地推理引擎（运行时无 Python 依赖），专为在消费级显卡与 Apple Silicon 上运行超大混合专家（MoE）模型而设计。
 
-- **消费级硬件直跑 30B 稠密至 748B MoE** — 消费级单卡搭配 **48–128 GB 内存与 NVMe** 即可免转换直跑 **DeepSeek-V4.1-Flash（748B）**、**Hy4.1-Flash-INT4 / Hy4-Flash（220B）**、**Qwen4-35B** 与 **Muse Glimmer 1.5（30B 稠密）** 等未改动 safetensors 权重，内置投机解码加速。
+- **消费级硬件直跑 30B 稠密至 748B MoE** — 消费级单卡搭配 **48–128 GB 内存与 NVMe** 即可免转换直跑 **DeepSeek-V4.1-Flash（748B）**，搭配 **110–128 GB 内存与 NVMe** 可运行 **Hy4.1-Flash-INT4**，搭配 **32–128 GB 内存** 可运行 **Hy4-Flash-NVFP4（220B）**，另支持 **Qwen4-35B** 与 **Muse Glimmer 1.5（30B 稠密）** 等未改动 safetensors 权重，内置投机解码加速。
 - **三级异构内存调度（`ShuttlePaging`）** — 在显存、内存与 NVMe（或 Apple 统一内存与 NVMe）间动态编排专家权重、KV Cache 与查找表。
-- **长上下文支持（Qwen4 最高 1M Tokens）** — Qwen4 已测至 **1,048,576 tokens**（Hy4 测至 525K、DeepSeek 测至 64K）；直读 I/O（`O_DIRECT` / `F_NOCACHE`）避免大权重流式加载挤占系统页缓存。
+- **长上下文支持（Qwen4 最高 1M Tokens）** — Qwen4 已测至 **1,048,576 tokens**（Hy4-Flash-NVFP4 测至 525K、DeepSeek 测至 64K）；直读 I/O（`O_DIRECT` / `F_NOCACHE`）避免大权重流式加载挤占系统页缓存。
 - **手写 CUDA SM120 与 Metal 4 算子** — 定制 Blackwell Tensor Core 算子（含 CUDA Graph）与 Apple 零拷贝着色器，纯 C11 接口隔离。
 - **开箱即用 Agent 服务** — 可整体搬移的预构建 Rust 服务，提供兼容 OpenAI（`Chat` / `Responses`）与 Anthropic（`Messages`）的接口，支持工具调用与 JSON Schema 约束解码。
 
