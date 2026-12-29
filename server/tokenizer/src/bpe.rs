@@ -1557,8 +1557,9 @@ impl Tokenizer {
         &self,
         text: &str,
         add_bos: bool,
-        excluded_special: Option<u32>,
+        excluded_special_id: i32,
     ) -> Vec<i32> {
+        let excluded_special = u32::try_from(excluded_special_id).ok();
         self.encode_with_excluded(text, add_bos, excluded_special)
             .into_iter()
             .map(|id| id as i32)
@@ -2123,7 +2124,7 @@ mod tests {
         let text = "<|im_start|>Explain <|image_pad|><|im_end|>";
         let raw = tok.encode_i32(text, false);
         assert!(raw.contains(&1002));
-        let safe = tok.encode_i32_excluding_special(text, false, Some(1002));
+        let safe = tok.encode_i32_excluding_special(text, false, 1002);
         assert_eq!(safe.first().copied(), Some(1000));
         assert_eq!(safe.last().copied(), Some(1001));
         assert!(!safe.contains(&1002));

@@ -25,6 +25,7 @@ using JsonObj = std::map<std::string, JsonVal>;
 struct JsonVal {
   std::variant<std::nullptr_t, bool, int64_t, uint64_t, double, std::string, JsonArr, JsonObj> v;
 
+  bool is_null() const { return std::holds_alternative<std::nullptr_t>(v); }
   bool is_obj() const { return std::holds_alternative<JsonObj>(v); }
   bool is_arr() const { return std::holds_alternative<JsonArr>(v); }
   bool is_num() const {

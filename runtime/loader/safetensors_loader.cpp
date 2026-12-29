@@ -82,6 +82,86 @@ bool parse_u32_strict(std::string_view sv, uint32_t& out) {
 
 using loom::runtime::JsonCursor;
 
+struct MmapReadonlyGuard {
+  loom::pal::MmapRegion& r;
+  ~MmapReadonlyGuard() { loom::pal::munmap_readonly(r); }
+};
+
+bool extract_safetensors_header_view(const loom::pal::MmapRegion& region,
+                                     std::string_view& out_hdr_view,
+                                     uint64_t& out_hdr_len,
+                                     const char*& out_err_kind) {
+  out_hdr_view = {};
+  out_hdr_len = 0;
+  out_err_kind = nullptr;
+  if (!region.ptr || region.size < 8) {
+    out_err_kind = "too_small";
+    return false;
+  }
+  const auto* base = static_cast<const uint8_t*>(region.ptr);
+  const uint64_t hdr_len = read_le_u64(base);
+  if (hdr_len == 0 || hdr_len > kMaxSafetensorsHeaderBytes || hdr_len > region.size - 8ULL) {
+    out_err_kind = "corrupt_len";
+    return false;
+  }
+  out_hdr_len = hdr_len;
+  out_hdr_view = std::string_view(reinterpret_cast<const char*>(base + 8), static_cast<size_t>(hdr_len));
+  return true;
+}
+
+template <typename EntryFn>
+LoomStatus walk_index_weight_map(const std::string& index_path,
+                                 std::string* out_error,
+                                 EntryFn&& on_entry) {
+  loom::pal::MmapRegion region{};
+  if (!loom::pal::mmap_readonly(index_path, /*random_access=*/false, region)) {
+    if (out_error) *out_error = "Failed to mmap index file: " + index_path;
+    return LOOM_ERR_IO;
+  }
+  MmapReadonlyGuard mg{region};
+
+  JsonCursor cur(std::string_view(static_cast<const char*>(region.ptr), region.size));
+  bool found_weight_map = false;
+  LoomStatus err_st = LOOM_ERR_IO;
+  std::string key, tensor_name, shard_name;
+
+  const bool ok = cur.parse_delimited('{', '}', [&]() {
+    if (!cur.parse_string(key) || !cur.consume(':')) {
+      if (out_error) *out_error = "Invalid index JSON: expected root key ':'";
+      return false;
+    }
+    if (key != "weight_map") {
+      if (!cur.skip_value()) {
+        if (out_error) *out_error = "Invalid index JSON: failed to skip key " + key;
+        return false;
+      }
+      return true;
+    }
+    found_weight_map = true;
+    return cur.parse_delimited('{', '}', [&]() {
+      if (!cur.parse_string(tensor_name) || !cur.consume(':') || !cur.parse_string(shard_name)) {
+        if (out_error) *out_error = "Invalid index JSON: malformed weight_map entry";
+        return false;
+      }
+      return on_entry(tensor_name, shard_name, err_st);
+    });
+  });
+  if (!ok) {
+    if (out_error && out_error->empty()) *out_error = "Invalid index JSON syntax";
+    return err_st;
+  }
+  cur.skip_ws();
+  if (!cur.eof()) {
+    if (out_error) *out_error = "Invalid index JSON: trailing data after root object";
+    return LOOM_ERR_IO;
+  }
+  if (!found_weight_map) {
+    if (out_error) *out_error = "Invalid index JSON: missing weight_map field";
+    return LOOM_ERR_IO;
+  }
+  return LOOM_OK;
+}
+
 enum class ExpertProjKind : uint8_t { kNone = 0, kGate, kUp, kDown };
 enum class ExpertLeafKind : uint8_t { kNone = 0, kWeight, kWeightScale, kWeightScale2, kInputScale, kWeightShape };
 
@@ -285,32 +365,12 @@ LoomStatus SafetensorsLoader::directory_has_tensor_prefix(
   const fs::path single_path = dir / "model.safetensors";
 
   if (fs::exists(index_path, ec) && !ec) {
-    loom::pal::MmapRegion region{};
-    if (!loom::pal::mmap_readonly(index_path.string(), /*random_access=*/false, region)) {
-      return LOOM_ERR_IO;
-    }
-    struct MmapGuard {
-      loom::pal::MmapRegion& r;
-      ~MmapGuard() { loom::pal::munmap_readonly(r); }
-    } mg{region};
-    JsonCursor cur(std::string_view(static_cast<const char*>(region.ptr), region.size));
-    bool found_weight_map = false;
-    std::string key, tensor_name, shard_name;
-    const bool ok = cur.parse_delimited('{', '}', [&]() {
-      if (!cur.parse_string(key) || !cur.consume(':')) return false;
-      if (key != "weight_map") return cur.skip_value();
-      found_weight_map = true;
-      return cur.parse_delimited('{', '}', [&]() {
-        if (!cur.parse_string(tensor_name) || !cur.consume(':') || !cur.parse_string(shard_name)) {
-          return false;
-        }
-        if (!out_found && tensor_name.starts_with(prefix)) out_found = true;
-        return true;
-      });
-    });
-    if (!ok) return LOOM_ERR_IO;
-    cur.skip_ws();
-    return (cur.eof() && found_weight_map) ? LOOM_OK : LOOM_ERR_IO;
+    return walk_index_weight_map(
+        index_path.string(), nullptr,
+        [&](const std::string& tensor_name, const std::string&, LoomStatus&) {
+          if (!out_found && tensor_name.starts_with(prefix)) out_found = true;
+          return true;
+        });
   }
 
   ec.clear();
@@ -319,17 +379,14 @@ LoomStatus SafetensorsLoader::directory_has_tensor_prefix(
     if (!loom::pal::mmap_readonly(single_path.string(), /*random_access=*/false, region)) {
       return LOOM_ERR_IO;
     }
-    struct MmapGuard {
-      loom::pal::MmapRegion& r;
-      ~MmapGuard() { loom::pal::munmap_readonly(r); }
-    } mg{region};
-    if (!region.ptr || region.size < 8) return LOOM_ERR_IO;
-    const auto* base = static_cast<const uint8_t*>(region.ptr);
-    const uint64_t hdr_len = read_le_u64(base);
-    if (hdr_len == 0 || hdr_len > kMaxSafetensorsHeaderBytes || hdr_len > region.size - 8ULL) {
+    MmapReadonlyGuard mg{region};
+    std::string_view hdr_view;
+    uint64_t hdr_len = 0;
+    const char* err_kind = nullptr;
+    if (!extract_safetensors_header_view(region, hdr_view, hdr_len, err_kind)) {
       return LOOM_ERR_IO;
     }
-    JsonCursor cur(std::string_view(reinterpret_cast<const char*>(base + 8), static_cast<size_t>(hdr_len)));
+    JsonCursor cur(hdr_view);
     std::string tname;
     const bool ok = cur.parse_delimited('{', '}', [&]() {
       if (!cur.parse_string(tname) || !cur.consume(':')) return false;
@@ -425,68 +482,35 @@ LoomStatus SafetensorsLoader::parse_index_json(
     const std::string& index_path,
     const LoaderOptions& opts,
     std::vector<std::pair<std::string, std::string>>& out_weight_map) {
-  loom::pal::MmapRegion region{};
-  if (!loom::pal::mmap_readonly(index_path, /*random_access=*/false, region)) {
-    last_error_ = "Failed to mmap index file: " + index_path;
-    return LOOM_ERR_IO;
-  }
-  struct MmapGuard { loom::pal::MmapRegion& r; ~MmapGuard() { loom::pal::munmap_readonly(r); } } mg{region};
-
-  JsonCursor cur(std::string_view(static_cast<const char*>(region.ptr), region.size));
-  bool found_weight_map = false;
-  LoomStatus err_st = LOOM_ERR_IO;
-  std::string key, tensor_name, shard_name;
-
-  const bool ok = cur.parse_delimited('{', '}', [&]() {
-    if (!cur.parse_string(key) || !cur.consume(':')) {
-      last_error_ = "Invalid index JSON: expected root key ':'";
-      return false;
-    }
-    if (key != "weight_map") {
-      if (!cur.skip_value()) { last_error_ = "Invalid index JSON: failed to skip key " + key; return false; }
-      return true;
-    }
-    found_weight_map = true;
-    return cur.parse_delimited('{', '}', [&]() {
-      if (!cur.parse_string(tensor_name) || !cur.consume(':') || !cur.parse_string(shard_name)) {
-        last_error_ = "Invalid index JSON: malformed weight_map entry";
-        return false;
-      }
-      ++stats_.total_tensors_in_index;
-      if (!should_skip_tensor_by_opts(tensor_name, opts, stats_)) {
-        if (!is_safe_relative_filename(shard_name)) {
-          last_error_ = "Unsafe shard filename in weight_map: " + shard_name;
-          err_st = LOOM_ERR_INVALID_ARG;
-          return false;
+  return walk_index_weight_map(
+      index_path, &last_error_,
+      [&](const std::string& tensor_name, const std::string& shard_name, LoomStatus& err_st) {
+        ++stats_.total_tensors_in_index;
+        if (!should_skip_tensor_by_opts(tensor_name, opts, stats_)) {
+          if (!is_safe_relative_filename(shard_name)) {
+            last_error_ = "Unsafe shard filename in weight_map: " + shard_name;
+            err_st = LOOM_ERR_INVALID_ARG;
+            return false;
+          }
+          out_weight_map.emplace_back(tensor_name, shard_name);
         }
-        out_weight_map.emplace_back(tensor_name, shard_name);
-      }
-      return true;
-    });
-  });
-  if (!ok) {
-    if (last_error_.empty()) last_error_ = "Invalid index JSON syntax";
-    return err_st;
-  }
-  cur.skip_ws();
-  if (!cur.eof()) { last_error_ = "Invalid index JSON: trailing data after root object"; return LOOM_ERR_IO; }
-  if (!found_weight_map) { last_error_ = "Invalid index JSON: missing weight_map field"; return LOOM_ERR_IO; }
-  return LOOM_OK;
+        return true;
+      });
 }
 
 LoomStatus SafetensorsLoader::parse_shard_header(
     ShardFile& shard,
     const LoaderOptions& opts,
     const std::unordered_map<std::string, uint32_t>* allowed_tensors) {
-  if (!shard.mmap.ptr || shard.mmap.size < 8) {
-    last_error_ = "Safetensors file too small (<8 bytes): " + shard.filename;
-    return LOOM_ERR_IO;
-  }
-
-  const auto* base = static_cast<const uint8_t*>(shard.mmap.ptr);
-  const uint64_t hdr_len = read_le_u64(base);
-  if (hdr_len == 0 || hdr_len > kMaxSafetensorsHeaderBytes || hdr_len > shard.mmap.size - 8ULL) {
-    last_error_ = "Corrupt safetensors header length in " + shard.filename;
+  std::string_view hdr_view;
+  uint64_t hdr_len = 0;
+  const char* err_kind = nullptr;
+  if (!extract_safetensors_header_view(shard.mmap, hdr_view, hdr_len, err_kind)) {
+    if (err_kind && std::strcmp(err_kind, "too_small") == 0) {
+      last_error_ = "Safetensors file too small (<8 bytes): " + shard.filename;
+    } else {
+      last_error_ = "Corrupt safetensors header length in " + shard.filename;
+    }
     return LOOM_ERR_IO;
   }
 
@@ -494,7 +518,6 @@ LoomStatus SafetensorsLoader::parse_shard_header(
   shard.data_base = 8ULL + hdr_len;
   const uint64_t data_region_bytes = shard.mmap.size - shard.data_base;
 
-  std::string_view hdr_view(reinterpret_cast<const char*>(base + 8), static_cast<size_t>(hdr_len));
   JsonCursor cur(hdr_view);
   std::string tname, field_key, dtype_str;
 

@@ -773,6 +773,77 @@ void test_dsv41_mxfp4_and_engram() {
   std::printf("  OK: DSV4.1 MXFP4 + MXFP8 Engram + MTP + vision skip verified!\n");
 }
 
+void test_directory_has_tensor_prefix() {
+  std::printf("[Test 6] SafetensorsLoader::directory_has_tensor_prefix (index, single, corrupt)...\n");
+  TempDir base("loom_test_prefix_probe");
+  const auto dummy = make_pattern(4, 1);
+
+  /* 1. Sharded index.json with and without model.visual.* */
+  const auto idx_vis = base.path / "idx_vis";
+  const auto idx_text = base.path / "idx_text";
+  std::filesystem::create_directories(idx_vis);
+  std::filesystem::create_directories(idx_text);
+  write_index_json(idx_vis / "model.safetensors.index.json",
+                   {{"model.language_model.embed_tokens.weight", "a.safetensors"},
+                    {"model.visual.patch_embed.proj.weight", "b.safetensors"}});
+  write_index_json(idx_text / "model.safetensors.index.json",
+                   {{"model.language_model.embed_tokens.weight", "a.safetensors"}});
+
+  bool found = false;
+  EXPECT_EQ(SafetensorsLoader::directory_has_tensor_prefix(idx_vis.string(), "model.visual.", found), LOOM_OK);
+  EXPECT_TRUE(found);
+  found = true;
+  EXPECT_EQ(SafetensorsLoader::directory_has_tensor_prefix(idx_text.string(), "model.visual.", found), LOOM_OK);
+  EXPECT_TRUE(!found);
+
+  /* 2. Single model.safetensors with and without model.visual.* */
+  const auto st_vis = base.path / "st_vis";
+  const auto st_text = base.path / "st_text";
+  std::filesystem::create_directories(st_vis);
+  std::filesystem::create_directories(st_text);
+  write_safetensors_file(st_vis / "model.safetensors",
+                         {{"model.visual.patch_embed.proj.weight", "BF16", {2}, dummy}});
+  write_safetensors_file(st_text / "model.safetensors",
+                         {{"model.language_model.embed_tokens.weight", "BF16", {2}, dummy}});
+
+  found = false;
+  EXPECT_EQ(SafetensorsLoader::directory_has_tensor_prefix(st_vis.string(), "model.visual.", found), LOOM_OK);
+  EXPECT_TRUE(found);
+  found = true;
+  EXPECT_EQ(SafetensorsLoader::directory_has_tensor_prefix(st_text.string(), "model.visual.", found), LOOM_OK);
+  EXPECT_TRUE(!found);
+
+  /* 3. Error paths: missing dir, empty prefix, corrupt index JSON, missing weight_map, corrupt header */
+  EXPECT_TRUE(SafetensorsLoader::directory_has_tensor_prefix((base.path / "missing").string(), "model.visual.", found) !=
+              LOOM_OK);
+  EXPECT_EQ(SafetensorsLoader::directory_has_tensor_prefix(idx_vis.string(), "", found), LOOM_ERR_INVALID_ARG);
+
+  const auto bad_idx = base.path / "bad_idx";
+  const auto no_wm = base.path / "no_wm";
+  const auto bad_st = base.path / "bad_st";
+  std::filesystem::create_directories(bad_idx);
+  std::filesystem::create_directories(no_wm);
+  std::filesystem::create_directories(bad_st);
+  {
+    std::ofstream f(bad_idx / "model.safetensors.index.json", std::ios::binary);
+    f << "{not valid json";
+  }
+  {
+    std::ofstream f(no_wm / "model.safetensors.index.json", std::ios::binary);
+    f << R"({"metadata":{"total_size":0}})";
+  }
+  {
+    std::ofstream f(bad_st / "model.safetensors", std::ios::binary);
+    const uint64_t bogus_len = 999999ULL;
+    f.write(reinterpret_cast<const char*>(&bogus_len), sizeof(bogus_len));
+    f << "{}";
+  }
+  EXPECT_EQ(SafetensorsLoader::directory_has_tensor_prefix(bad_idx.string(), "model.visual.", found), LOOM_ERR_IO);
+  EXPECT_EQ(SafetensorsLoader::directory_has_tensor_prefix(no_wm.string(), "model.visual.", found), LOOM_ERR_IO);
+  EXPECT_EQ(SafetensorsLoader::directory_has_tensor_prefix(bad_st.string(), "model.visual.", found), LOOM_ERR_IO);
+  std::printf("  OK: directory_has_tensor_prefix verified across valid & error layouts!\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -781,6 +852,7 @@ int main(int argc, char** argv) {
   test_error_paths();
   test_parallel_nvfp4_packing();
   test_dsv41_mxfp4_and_engram();
+  test_directory_has_tensor_prefix();
 
   std::string real_dir;
   uint32_t max_layers = 2;

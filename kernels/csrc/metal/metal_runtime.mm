@@ -726,20 +726,15 @@ bool MetalRuntime::copy_h2d_staged(MetalStream* s, void* dst, const void* src, s
     return true;
   }
   /* Small async H2D via per-stream 4 MiB staging ring -> zero pipeline bubble!
-   * When the ring would wrap over uncommitted or in-flight blits on this stream, sync first
-   * (rewinding stage_off = 0) and write directly to UMA instead of clobbering live staged bytes. */
+   * When the ring would wrap over uncommitted or in-flight blits on this stream, fall through
+   * to sync() (rewinding stage_off = 0) + direct UMA memcpy instead of clobbering live staged bytes. */
   if (bytes <= kStageBytes / 4) {
     if (!s->stage_buf && device_) {
       s->stage_buf = [device_ newBufferWithLength:kStageBytes options:MTLResourceStorageModeShared];
       s->stage_off = 0;
     }
-    if (s->stage_buf) {
-      const size_t al_bytes = (bytes + 15ULL) & ~15ULL;
-      if (s->stage_off + al_bytes > kStageBytes) {
-        if (s->sync() != 0) return false;
-        std::memcpy(dst, src, bytes);
-        return true;
-      }
+    const size_t al_bytes = (bytes + 15ULL) & ~15ULL;
+    if (s->stage_buf && s->stage_off + al_bytes <= kStageBytes) {
       const size_t off = s->stage_off;
       s->end_compute_encoder();
       id<MTLBlitCommandEncoder> blit = [s->cmd_buf blitCommandEncoder];

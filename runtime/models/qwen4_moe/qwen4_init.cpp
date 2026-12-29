@@ -693,10 +693,7 @@ LoomStatus Qwen4FlashModel::parse_config(const std::string& model_dir) {
     auto& vcfg = cfg_.vision_cfg;
     auto read_i32_opt = [](const runtime::JsonVal& obj, const char* k, int32_t& dst) -> bool {
       const auto* v = obj.get(k);
-      int32_t val = 0;
-      if (!v || !v->as_i32(val)) return false;
-      dst = val;
-      return true;
+      return v != nullptr && v->as_i32(dst);
     };
     vc->read_i32("hidden_size", vcfg.hidden_size);
     vc->read_i32("intermediate_size", vcfg.intermediate_size);
@@ -739,19 +736,19 @@ LoomStatus Qwen4FlashModel::parse_config(const std::string& model_dir) {
     std::string proc_cfg_err;
     auto parse_rgb_f32 = [&](const runtime::JsonVal& obj, const char* key, float dst[3]) -> bool {
       const auto* arr = obj.get(key);
-      if (!arr) return true;
+      if (!arr || arr->is_null()) return true;
       if (!arr->is_arr() || arr->arr().size() != 3) {
         proc_cfg_err = std::string(key) + " must be a 3-element numeric array";
         return false;
       }
       for (size_t i = 0; i < 3; ++i) {
-        if (!arr->arr()[i].is_num() || !std::isfinite(arr->arr()[i].num())) {
-          proc_cfg_err = std::string(key) + " contains non-numeric or non-finite element";
+        if (!arr->arr()[i].is_num()) {
+          proc_cfg_err = std::string(key) + " contains non-numeric element";
           return false;
         }
         const float f = static_cast<float>(arr->arr()[i].num());
         if (!std::isfinite(f)) {
-          proc_cfg_err = std::string(key) + " element overflows float32";
+          proc_cfg_err = std::string(key) + " contains non-finite or overflowing float32 element";
           return false;
         }
         dst[i] = f;
@@ -760,13 +757,29 @@ LoomStatus Qwen4FlashModel::parse_config(const std::string& model_dir) {
     };
     auto parse_opt_i32 = [&](const runtime::JsonVal& obj, const char* key, int32_t& dst) -> bool {
       const auto* v = obj.get(key);
-      if (!v) return true;
-      int32_t val = 0;
-      if (!v->as_i32(val)) {
+      if (!v || v->is_null()) return true;
+      if (!v->as_i32(dst)) {
         proc_cfg_err = std::string(key) + " must be a finite integer in int32 range";
         return false;
       }
-      dst = val;
+      return true;
+    };
+    auto parse_opt_max_pixels = [&](const runtime::JsonVal& obj, const char* key, int32_t& dst) -> bool {
+      const auto* v = obj.get(key);
+      if (!v || v->is_null()) return true;
+      int64_t val = 0;
+      if (!v->as_i64(val)) {
+        proc_cfg_err = std::string(key) + " must be a finite integer";
+        return false;
+      }
+      if (val > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+        dst = std::numeric_limits<int32_t>::max();
+      } else if (val < static_cast<int64_t>(std::numeric_limits<int32_t>::min())) {
+        proc_cfg_err = std::string(key) + " must be a finite integer in int32 range";
+        return false;
+      } else {
+        dst = static_cast<int32_t>(val);
+      }
       return true;
     };
     for (const char* proc_fn : {"preprocessor_config.json", "processor_config.json"}) {
@@ -787,16 +800,16 @@ LoomStatus Qwen4FlashModel::parse_config(const std::string& model_dir) {
         break;
       }
       const runtime::JsonVal* ip = proot.get("image_processor");
-      if (ip && !ip->is_obj()) {
+      if (ip && !ip->is_null() && !ip->is_obj()) {
         proc_cfg_valid = false;
         proc_cfg_err = std::string("image_processor must be an object in ") + proc_fn;
         break;
       }
-      const runtime::JsonVal& pj = ip ? *ip : proot;
-      if (const auto* sz = pj.get("size")) {
+      const runtime::JsonVal& pj = (ip && !ip->is_null()) ? *ip : proot;
+      if (const auto* sz = pj.get("size"); sz && !sz->is_null()) {
         if (!sz->is_obj() ||
             !parse_opt_i32(*sz, "shortest_edge", vcfg.min_pixels) ||
-            !parse_opt_i32(*sz, "longest_edge", vcfg.max_pixels)) {
+            !parse_opt_max_pixels(*sz, "longest_edge", vcfg.max_pixels)) {
           proc_cfg_valid = false;
           if (proc_cfg_err.empty()) {
             proc_cfg_err = std::string("size must be an object in ") + proc_fn;
@@ -807,7 +820,7 @@ LoomStatus Qwen4FlashModel::parse_config(const std::string& model_dir) {
         }
       }
       if (!parse_opt_i32(pj, "min_pixels", vcfg.min_pixels) ||
-          !parse_opt_i32(pj, "max_pixels", vcfg.max_pixels) ||
+          !parse_opt_max_pixels(pj, "max_pixels", vcfg.max_pixels) ||
           !parse_rgb_f32(pj, "image_mean", vcfg.image_mean) ||
           !parse_rgb_f32(pj, "image_std", vcfg.image_std)) {
         proc_cfg_valid = false;

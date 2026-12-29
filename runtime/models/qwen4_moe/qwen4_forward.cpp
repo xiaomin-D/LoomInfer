@@ -606,7 +606,6 @@ LoomStatus Qwen4FlashModel::run_batched_decode_v2(const std::vector<Qwen4SeqStat
   bool all_greedy = true;
   for (int32_t b = 0; b < B_actual; ++b) {
     auto& seq = *batch_seqs[static_cast<size_t>(b)];
-    if (seq.has_vision()) return LOOM_ERR_INVALID_ARG;
     const int32_t pos = seq.seq_len;
     const int32_t phys_p = kv_pool_.logical_to_phys_page(seq.kv_req_slot, pos / ps);
     if (phys_p <= 0) return LOOM_ERR_CUDA;

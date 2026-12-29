@@ -900,7 +900,7 @@ pub(crate) fn splice_vision_token_counts(
             prompt_tokens.extend(tok.encode_i32_excluding_special(
                 text_before,
                 false,
-                u32::try_from(cfg.image_token_id).ok(),
+                cfg.image_token_id,
             ));
         }
         prompt_tokens.push(cfg.image_start_token_id);
@@ -922,11 +922,7 @@ pub(crate) fn splice_vision_token_counts(
         ));
     }
     if !rest.is_empty() {
-        prompt_tokens.extend(tok.encode_i32_excluding_special(
-            rest,
-            false,
-            u32::try_from(cfg.image_token_id).ok(),
-        ));
+        prompt_tokens.extend(tok.encode_i32_excluding_special(rest, false, cfg.image_token_id));
     }
 
     Ok((prompt_tokens, token_offsets))
