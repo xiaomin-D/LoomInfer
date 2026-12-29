@@ -605,6 +605,41 @@ void test_cuda_layer_pager_elastic_and_3tier_prewarm() {
     cache.reset();
     CHECK(vram_used == 0);
 
+    /* Non-chunk-aligned capacity (20 = 16 + 4) must regrow its partial tail chunk after elastic shrink! */
+    {
+      GpuExpertCache tail_cache;
+      uint64_t tail_vram = 0;
+      CHECK(tail_cache.init(2, 20, 128, 128, 40, &tail_vram, /*explicit_slots=*/20));
+      CHECK(tail_cache.capacity_slots() == 20 && tail_cache.num_chunks() == 2);
+      const uint64_t sb = tail_cache.slot_bytes();
+      const uint64_t tail_freed = tail_cache.shrink_by_bytes(sb * 2, comp_s);
+      CHECK(tail_freed == sb * 4 && tail_cache.capacity_slots() == 16 && tail_cache.num_chunks() == 1);
+
+      ShuttleProfile tail_hw{};
+      tail_hw.unified_memory = true;
+      tail_hw.l1_safety_reserve = 0;
+      tail_hw.l1_budget_bytes = tail_vram + sb * 4;
+      ShuttlePager tail_vm;
+      tail_vm.init(tail_hw);
+      /* Surplus of 3 slots (< 4-slot tail) does not grow; exact 4-slot surplus regrows back to 20! */
+      CHECK(tail_vm.reclaim_idle_l1_to_experts(tail_cache, tail_vram + sb, 20, false) == 0);
+      CHECK(tail_vm.reclaim_idle_l1_to_experts(tail_cache, tail_vram, 20, false) == 4);
+      CHECK(tail_cache.capacity_slots() == 20 && tail_cache.num_chunks() == 2);
+
+      /* Full shrink to 0 and full regrowth back to 20 (16 + 4) preserves slot 19 usability. */
+      CHECK(tail_cache.shrink_by_bytes(sb * 20, comp_s) == sb * 20);
+      CHECK(tail_cache.capacity_slots() == 0 && tail_cache.num_chunks() == 0);
+      CHECK(tail_cache.grow_by_bytes(sb * 20, 20) == 20);
+      CHECK(tail_cache.capacity_slots() == 20 && tail_cache.num_chunks() == 2);
+      tail_cache.begin_step();
+      for (uint32_t e = 0; e < 20; ++e) CHECK(tail_cache.promote_explicit(0, e, loader, comp_s));
+      CHECK(loom_cuda_stream_sync(comp_s) == 0);
+      GpuExpertView v19{};
+      CHECK(tail_cache.lookup_readonly(0, 19, &v19, false) && v19.slot_id == 19);
+      tail_cache.reset();
+      CHECK(tail_vram == 0);
+    }
+
     /* 5C. Verify 3-Tier Dual Startup Prewarm (L1 VRAM + L2 RAM Exclusive split from profile!) */
     SafetensorsLoader l3_loader;
     LoaderOptions l3_opts{};

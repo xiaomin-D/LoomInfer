@@ -1603,7 +1603,8 @@ int32_t int4_g128_decode_moe_f64_impl(
     return -1;
   }
   if (desc->num_experts == 0 && desc->total_rows == 0) {
-    if (zero_init && desc->num_tokens > 0 && desc->out_acc_f64) {
+    if (zero_init && desc->num_tokens > 0) {
+      if (!desc->out_acc_f64) return -1;
       cudaError_t err = cudaMemsetAsync(
           desc->out_acc_f64, 0,
           static_cast<size_t>(desc->num_tokens) * desc->hidden_dim * sizeof(double),

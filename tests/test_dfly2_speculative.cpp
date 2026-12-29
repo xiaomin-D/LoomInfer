@@ -850,7 +850,9 @@ void test_dfly2_drafter_end_to_end() {
   drafter.reset();
   EXPECT_EQ(vram, 0ULL);
 
-  /* Load-time 2D shape checks: transposed BF16 linear (dfly2_fp8=0) & transposed kv_b_proj (same byte count). */
+  /* Load-time 2D & 1D shape checks: transposed BF16 linear (dfly2_fp8=0), transposed kv_b_proj,
+   * and malformed 1D norm / sink shapes (written into fresh subdirectories to avoid mutating loader's mmap). */
+  int bad_case_idx = 0;
   auto check_bad_shape = [&](const std::string& target_name, std::vector<int64_t> bad_shape, bool fp8_mode) {
     auto bad_recs = recs;
     bool found = false;
@@ -862,9 +864,11 @@ void test_dfly2_drafter_end_to_end() {
       }
     }
     EXPECT_TRUE(found);
-    write_recs(dir, bad_recs);
+    const std::string bad_dir = dir + "/bad_" + std::to_string(bad_case_idx++);
+    fs::create_directories(bad_dir);
+    write_recs(bad_dir, bad_recs);
     loom::blocks::SafetensorsLoader bad_loader;
-    EXPECT_EQ(bad_loader.load_directory(dir, lopts), LOOM_OK);
+    EXPECT_EQ(bad_loader.load_directory(bad_dir, lopts), LOOM_OK);
     auto tc = loom::runtime::current_tuning_config();
     tc.dfly2_fp8 = fp8_mode;
     loom::runtime::ScopedTuningConfig scoped_tc(tc);
@@ -876,6 +880,8 @@ void test_dfly2_drafter_end_to_end() {
   check_bad_shape("model.dfly_layers.mtp_fusion.eh_proj.weight", {2 * D, D}, false);
   check_bad_shape("model.dfly_layers.0.self_attn.kv_b_proj.weight", {KV_RANK, H * (NOPE + VDIM)}, false);
   check_bad_shape("model.dfly_layers.0.self_attn.kv_b_proj.weight", {KV_RANK, H * (NOPE + VDIM)}, true);
+  check_bad_shape("model.dfly_layers.final_norm.weight", {1, D}, false);
+  check_bad_shape("model.dfly_layers.0.self_attn.learnable_sink_param", {1, H}, false);
 
   loom_cuda_stream_destroy(stream);
   fs::remove_all(dir);

@@ -150,8 +150,12 @@ target_link_libraries(loom_core PUBLIC
   Threads::Threads
 )
 
-# Hy4-Flash model objects (compiled once, shared by loom_runner and Hy4 loader unit tests)
-add_library(loom_hy4_objs OBJECT
+# ==============================================================================
+# Core Runtime: libloom_runner.{so,dylib} (1-2s incremental build, pure-C11 boundary)
+# ==============================================================================
+add_library(loom_runner SHARED
+  runtime/models/registry.cpp
+  runtime/models/mock_model.cpp
   runtime/models/hy4_flash/hy4_init.cpp
   runtime/models/hy4_flash/hy4_weights.cpp
   runtime/models/hy4_flash/hy4_ops.cpp
@@ -160,22 +164,6 @@ add_library(loom_hy4_objs OBJECT
   runtime/models/hy4_flash/hy4_prefill_lm.cpp
   runtime/models/hy4_flash/hy4_unified.cpp
   runtime/models/hy4_flash/hy4_prefix.cpp
-)
-loom_apply_warnings(loom_hy4_objs)
-set_target_properties(loom_hy4_objs PROPERTIES
-  C_VISIBILITY_PRESET hidden
-  CXX_VISIBILITY_PRESET hidden
-  VISIBILITY_INLINES_HIDDEN ON
-)
-target_link_libraries(loom_hy4_objs PRIVATE loom_core)
-
-# ==============================================================================
-# Core Runtime: libloom_runner.{so,dylib} (1-2s incremental build, pure-C11 boundary)
-# ==============================================================================
-add_library(loom_runner SHARED
-  runtime/models/registry.cpp
-  runtime/models/mock_model.cpp
-  $<TARGET_OBJECTS:loom_hy4_objs>
   runtime/models/qwen4_moe/qwen4_init.cpp
   runtime/models/qwen4_moe/qwen4_ple.cpp
   runtime/models/qwen4_moe/qwen4_seq.cpp
@@ -290,10 +278,7 @@ if(LOOM_BUILD_TESTS)
   add_test(NAME safetensors_loader COMMAND test_safetensors_loader)
   set_tests_properties(safetensors_loader PROPERTIES LABELS "unit")
 
-  add_executable(test_hy41_int4_loader
-    tests/test_hy41_int4_loader.cpp
-    $<TARGET_OBJECTS:loom_hy4_objs>
-  )
+  add_executable(test_hy41_int4_loader tests/test_hy41_int4_loader.cpp)
   loom_apply_warnings(test_hy41_int4_loader)
   target_link_libraries(test_hy41_int4_loader PRIVATE loom_core)
   add_test(NAME hy41_int4_loader COMMAND test_hy41_int4_loader)
