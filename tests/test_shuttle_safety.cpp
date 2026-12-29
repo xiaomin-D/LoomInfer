@@ -553,13 +553,25 @@ void test_bounded_engram_row_cache_and_full_l2() {
       EngramShardView trunc_s = pv1;
       trunc_s.scale_inv_bytes = sizeof(uint16_t);
       trunc_s.scale_inv_ptr = nullptr;
+      std::fill(wout.begin(), wout.end(), 0xAAu);
+      std::fill(sout.begin(), sout.end(), 0x5555u);
+      std::fill(lmout.begin(), lmout.end(), 0xFFu);
       CHECK(!EngramHasher::gather_fp8_rows_range(trunc_s, bkts_fail, 0, 16u,
                                                  wout.data(), sout.data(), lmout.data(), bounce, 16384ULL));
+      for (uint8_t v : wout) CHECK(v == 0u);
+      for (uint16_t v : sout) CHECK(v == 0u);
       for (uint8_t v : lmout) CHECK(v == 0u);
       trunc_s.weight_ptr = pf_raw.data() + pv1.emb_file_offset;
       trunc_s.scale_inv_ptr = pf_raw.data() + pv1.scale_file_offset;
+      std::fill(wout.begin(), wout.end(), 0xAAu);
+      std::fill(sout.begin(), sout.end(), 0x5555u);
+      std::fill(lmout.begin(), lmout.end(), 0xFFu);
+      std::fill(tlout.begin(), tlout.end(), 0xFFu);
       CHECK(!EngramHasher::gather_fp8_rows(trunc_s, bkts_fail, 4, 4,
                                            wout.data(), sout.data(), lmout.data(), tlout.data()));
+      for (uint8_t v : wout) CHECK(v == 0u);
+      for (uint16_t v : sout) CHECK(v == 0u);
+      for (uint8_t v : lmout) CHECK(v == 0u);
       for (uint8_t v : tlout) CHECK(v == 0u);
 
       /* Case D: gather_fp8_rows with weight_ptr != nullptr and scale_inv_ptr == nullptr (while
@@ -567,6 +579,10 @@ void test_bounded_engram_row_cache_and_full_l2() {
       EngramShardView split_mmap = pv1;
       split_mmap.weight_ptr = pf_raw.data() + pv1.emb_file_offset;
       split_mmap.scale_inv_ptr = nullptr;
+      std::fill(wout.begin(), wout.end(), 0xAAu);
+      std::fill(sout.begin(), sout.end(), 0x5555u);
+      std::fill(lmout.begin(), lmout.end(), 0xFFu);
+      std::fill(tlout.begin(), tlout.end(), 0xFFu);
       CHECK(EngramHasher::gather_fp8_rows(split_mmap, bkts_fail, 4, 4,
                                           wout.data(), sout.data(), lmout.data(), tlout.data()));
       std::vector<uint8_t> ref_w(16u * kPfDim);
@@ -574,10 +590,21 @@ void test_bounded_engram_row_cache_and_full_l2() {
       std::vector<uint8_t> ref_lm(16u), ref_tl(4u);
       CHECK(EngramHasher::gather_fp8_rows_pread(pv1, bkts_fail, 4, 4,
                                                 ref_w.data(), ref_s.data(), ref_lm.data(), ref_tl.data()));
+      CHECK(std::memcmp(wout.data(), ref_w.data(), wout.size()) == 0);
       CHECK(std::memcmp(sout.data(), ref_s.data(), sout.size() * sizeof(uint16_t)) == 0);
+      CHECK(std::memcmp(lmout.data(), ref_lm.data(), lmout.size()) == 0);
+      CHECK(std::memcmp(tlout.data(), ref_tl.data(), tlout.size()) == 0);
       split_mmap.scale_file_offset = static_cast<uint64_t>(pf_raw.size()) + 4096ULL;
+      std::fill(wout.begin(), wout.end(), 0xAAu);
+      std::fill(sout.begin(), sout.end(), 0x5555u);
+      std::fill(lmout.begin(), lmout.end(), 0xFFu);
+      std::fill(tlout.begin(), tlout.end(), 0xFFu);
       CHECK(!EngramHasher::gather_fp8_rows(split_mmap, bkts_fail, 4, 4,
                                            wout.data(), sout.data(), lmout.data(), tlout.data()));
+      for (uint8_t v : wout) CHECK(v == 0u);
+      for (uint16_t v : sout) CHECK(v == 0u);
+      for (uint8_t v : lmout) CHECK(v == 0u);
+      for (uint8_t v : tlout) CHECK(v == 0u);
     }
     ::unsetenv("LOOM_ENGRAM_CACHE_MB");
     pal::close_file(pf_dir);

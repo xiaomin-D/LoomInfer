@@ -592,19 +592,32 @@ LoomStatus Hy4FlashModel::upload_backbone_weights(bool reserve_for_dfly) {
                        l, static_cast<long long>(eview->embed_dim), expected_hd);
           return LOOM_ERR_IO;
         }
+        if (eview->num_rows <= 0) {
+          std::fprintf(stderr, "[Loom][Hy4Flash] Layer %u Engram has non-positive num_rows=%lld\n",
+                       l, static_cast<long long>(eview->num_rows));
+          return LOOM_ERR_IO;
+        }
         if (eview->weight_dtype == blocks::SafetensorDType::kBF16 &&
             (hy4_ops_->struct_size < LOOM_EXT_HY4_V2_INT4_SIZE || !hy4_ops_->engram_lookup_norm_bf16)) {
           std::fprintf(stderr, "[Loom][Hy4Flash] Missing BF16 Engram lookup for layer %u\n", l);
           return LOOM_ERR_UNSUPPORTED_MODEL;
         }
-        if (eview->weight_dtype == blocks::SafetensorDType::kF8_E4M3 && eview->scale_inv_bytes > 0 &&
-            (eview->num_rows <= 0 ||
-             eview->scale_inv_bytes < static_cast<uint64_t>(eview->num_rows) * sizeof(uint16_t))) {
-          std::fprintf(stderr,
-                       "[Loom][Hy4Flash] Layer %u FP8 Engram truncated scale_inv: got %llu B for %lld rows\n",
-                       l, static_cast<unsigned long long>(eview->scale_inv_bytes),
-                       static_cast<long long>(eview->num_rows));
-          return LOOM_ERR_IO;
+        if (eview->weight_dtype == blocks::SafetensorDType::kF8_E4M3 && eview->scale_inv_bytes > 0) {
+          if (eview->scale_inv_dtype != blocks::SafetensorDType::kBF16 || eview->scale_inv_cols != 1) {
+            std::fprintf(stderr,
+                         "[Loom][Hy4Flash] Layer %u FP8 Engram invalid scale_inv layout: dtype=%s cols=%lld "
+                         "(expected 1-column BF16)\n",
+                         l, blocks::safetensor_dtype_name(eview->scale_inv_dtype),
+                         static_cast<long long>(eview->scale_inv_cols));
+            return LOOM_ERR_IO;
+          }
+          if (eview->scale_inv_bytes < static_cast<uint64_t>(eview->num_rows) * sizeof(uint16_t)) {
+            std::fprintf(stderr,
+                         "[Loom][Hy4Flash] Layer %u FP8 Engram truncated scale_inv: got %llu B for %lld rows\n",
+                         l, static_cast<unsigned long long>(eview->scale_inv_bytes),
+                         static_cast<long long>(eview->num_rows));
+            return LOOM_ERR_IO;
+          }
         }
         lg.engram.present = true;
         lg.engram.host_view = eview;

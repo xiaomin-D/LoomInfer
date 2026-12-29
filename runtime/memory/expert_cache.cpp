@@ -63,7 +63,7 @@ bool build_expert_slot_layout(int32_t hidden_dim, int32_t inter_dim, ExpertQuant
   if (!int4 && quant_format != ExpertQuantFormat::kNvfp4 && quant_format != ExpertQuantFormat::kMxfp4) return false;
   if (int4 && (hidden_dim % 128 != 0 || inter_dim % 128 != 0)) return false;
 
-  const bool needs_swiz = (quant_format == ExpertQuantFormat::kNvfp4) && !loom_device_nvfp4_scales_are_linear();
+  const bool needs_swiz = (quant_format == ExpertQuantFormat::kNvfp4);
   const uint64_t scale_grp = int4 ? 128 : (quant_format == ExpertQuantFormat::kMxfp4 ? 32 : 16);
   const uint64_t scale_bytes = int4 ? sizeof(uint16_t) : 1;
 
