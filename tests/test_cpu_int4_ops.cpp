@@ -318,10 +318,10 @@ int main() {
   ok &= run_case(pool, 8, 1536, 1536, true, true);
   ok &= run_case(pool, 12, 256, 256, true, false);
 
-  /* Validate error handling on invalid K (not divisible by 128) */
+  /* Validate error handling on invalid hidden_dim / inter_dim (not divisible by 128) */
   SyntheticExpert bad_e = make_expert(256, 256, 1u);
-  std::vector<uint16_t> bad_x(192, 0);
-  std::vector<float> bad_y(192, 0.0f);
+  std::vector<uint16_t> bad_x(256, 0);
+  std::vector<float> bad_y(256, 0.0f);
   LoomCpuInt4RoutedExpertTask bad_t{};
   bad_t.gate_w = bad_e.gate_w.data();
   bad_t.gate_s = bad_e.gate_s.data();
@@ -336,6 +336,12 @@ int main() {
   bad_t.inter_dim = 256;
   if (loom_cpu_run_int4_routed_moe_experts(pool, &bad_t, 1) != -2) {
     std::fprintf(stderr, "FAIL: expected -2 for hidden_dim not divisible by 128\n");
+    ok = false;
+  }
+  bad_t.hidden_dim = 256;
+  bad_t.inter_dim = 192;
+  if (loom_cpu_run_int4_routed_moe_experts(pool, &bad_t, 1) != -2) {
+    std::fprintf(stderr, "FAIL: expected -2 for inter_dim not divisible by 128\n");
     ok = false;
   }
 

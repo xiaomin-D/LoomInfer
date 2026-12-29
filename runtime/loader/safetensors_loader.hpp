@@ -37,6 +37,16 @@ size_t safetensor_dtype_size(SafetensorDType dtype);
 SafetensorDType parse_safetensor_dtype(std::string_view s);
 const char* safetensor_dtype_name(SafetensorDType dtype);
 
+inline std::string format_tensor_shape(const std::vector<int64_t>& shape) {
+  std::string out = "[";
+  for (size_t i = 0; i < shape.size(); ++i) {
+    if (i > 0) out += ", ";
+    out += std::to_string(shape[i]);
+  }
+  out += "]";
+  return out;
+}
+
 enum class ExpertQuantFormat : uint8_t {
   kNvfp4 = 0,    /* ModelOpt NVFP4: U8 E2M1 + F8_E4M3 block-16 + F32 weight_scale_2 / input_scale */
   kMxfp4 = 1,    /* OCP MXFP4 (DeepSeek-V4.1): I8/U8 E2M1 + F8_E8M0 block-32 (power-of-2 scale) */

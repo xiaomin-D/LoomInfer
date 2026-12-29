@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -572,6 +573,17 @@ bool test_int4_gemm_and_moe_parity(const LoomExtHy4Ops* hy4) {
     bad_desc = desc1;
     bad_desc.h_row_to_tok = bad_tok;
     if (hy4->int4_g128_decode_moe_set_f64(nullptr, &bad_desc) == 0) validation_ok = false;
+
+    /* Empty-set fast path must still reject null out_acc_f64 when zero_init && num_tokens > 0. */
+    LoomInt4DecodeMoeDesc empty_desc = desc1;
+    empty_desc.num_experts = 0;
+    empty_desc.total_rows = 0;
+    empty_desc.num_tokens = 1;
+    empty_desc.out_acc_f64 = nullptr;
+    if (hy4->int4_g128_decode_moe_set_f64(nullptr, &empty_desc) == 0) validation_ok = false;
+    if (hy4->int4_g128_decode_moe_f64(nullptr, &empty_desc) != 0) validation_ok = false;
+    empty_desc.num_tokens = 0;
+    if (hy4->int4_g128_decode_moe_set_f64(nullptr, &empty_desc) != 0) validation_ok = false;
   }
 
   /* Validate concurrent non-blocking streams for Int4ActScratch (zero cross-stream scratch race). */
@@ -640,6 +652,16 @@ bool test_int4_gemm_and_moe_parity(const LoomExtHy4Ops* hy4) {
 }  // namespace
 
 int main() {
+  LoomCudaDeviceInfo info{};
+  if (loom_cuda_probe_device(0, &info) != 0 || info.sm_major == 0) {
+    const char* req = std::getenv("LOOM_REQUIRE_GPU");
+    if (req && std::strcmp(req, "1") == 0) {
+      std::fprintf(stderr, "[FAIL] test_cuda_int4_fp8block: No CUDA GPU available (LOOM_REQUIRE_GPU=1)\n");
+      return 1;
+    }
+    std::printf("[SKIP] test_cuda_int4_fp8block: No CUDA GPU available; skipping INT4/FP8 GPU tests.\n");
+    return 0;
+  }
   const LoomExtHy4Ops* hy4 = loom_dev_get_ext_hy4();
   if (!hy4 || hy4->struct_size < sizeof(LoomExtHy4Ops) ||
       !hy4->engram_lookup_norm_bf16 || !hy4->gemm_fp8_block128_bf16 || !hy4->gemm_fp8_block128_f32out ||

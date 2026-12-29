@@ -206,7 +206,18 @@ LOOM_CPU_API int32_t loom_cpu_run_int4_routed_moe_experts(
     const LoomCpuInt4RoutedExpertTask* tasks,
     uint32_t num_tasks);
 
-/* Async non-blocking INT4-g128 routed experts with optional deterministic FP64 reduction. */
+/*
+ * Asynchronous launch of INT4-g128 routed experts with optional deterministic FP64 reduction.
+ * Small W4A8 input batches (total unique quantized elements <= 65536) run Stage-0 per-token
+ * FP8 activation quantization synchronously on the caller thread before waking workers (avoiding
+ * an extra cross-CCD worker barrier per layer); larger batches execute Stage-0 on the worker pool.
+ * All expert GEMV, SwiGLU, accumulation, and FP64 reduction stages run asynchronously on the
+ * worker pool until `loom_cpu_wait_int4_routed_moe_experts(pool)` returns.
+ * Caller MUST NOT modify/free `tasks` or any buffers referenced by `tasks` / `reduce_opt`, nor
+ * read `out_fp32` / `reduce_opt` outputs, until `loom_cpu_wait_int4_routed_moe_experts(pool)`
+ * returns. Returns 0 on success, -1 for null pool/task pointers or if an async routed op is
+ * already in flight, -2 for invalid dimensions, or -3 on internal allocation failure.
+ */
 LOOM_CPU_API int32_t loom_cpu_begin_int4_routed_moe_experts(
     LoomCpuPoolHandle pool,
     const LoomCpuInt4RoutedExpertTask* tasks,

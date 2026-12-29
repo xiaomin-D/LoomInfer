@@ -15,8 +15,8 @@ use crate::protocol::openai::{
     format_chat_sse_role_chunk, format_chat_sse_tool_call_delta_chunk, format_chat_sse_usage_chunk,
     format_completion_response_with_logprobs, format_completion_sse_chunk_with_logprobs,
     format_completion_sse_usage_chunk, parse_chat_completion_request, parse_completion_request,
-    ChatReplyContent, CompletionPrompt, HealthResponse, ModelInfoResponse, ModelsListResponse,
-    OpenAiReplyMeta, OpenAiUsageCounts,
+    ChatReplyContent, CompletionPrompt, HealthResponse, HealthStatus, ModelInfoResponse,
+    ModelsListResponse, OpenAiReplyMeta, OpenAiUsageCounts,
 };
 use crate::protocol::responses::{
     build_responses_payload, parse_responses_request, ResponsesReplyContent, ResponsesSseEmitter,
@@ -142,7 +142,9 @@ fn map_submit_error(path: &str, err: WorkerError) -> Response {
         WorkerError::ShutDown
         | WorkerError::ClosedBeforeAccept
         | WorkerError::NotRunning
-        | WorkerError::Overloaded => service_unavailable(path, &err.to_string()),
+        | WorkerError::Overloaded
+        | WorkerError::ReloadFailed
+        | WorkerError::RestartRequired => service_unavailable(path, &err.to_string()),
     }
 }
 
@@ -401,6 +403,7 @@ pub fn clamp_max_tokens_to_context(
 /// and current tracing span inside the blocking closure so dropping the HTTP future never
 /// releases capacity before the blocking thread exits.
 async fn run_blocking_with_leases<F, T>(
+    op_name: &'static str,
     concurrency_permit: tokio::sync::OwnedSemaphorePermit,
     queue_permit: Option<Arc<ByteLease>>,
     work: F,
@@ -418,8 +421,8 @@ where
     })
     .await
     .map_err(|e| {
-        tracing::error!(error = %e, "image blocking worker failed");
-        VisionError::Internal("image worker failed unexpectedly".to_string())
+        tracing::error!(op = op_name, error = %e, "blocking image worker failed");
+        VisionError::Internal(format!("{op_name} worker failed unexpectedly"))
     })
 }
 
@@ -445,11 +448,13 @@ async fn encode_multimodal_chat_prompt(
         }
         let decode_permit = ctx.vision_pool.acquire_decode_permit().await?;
         let pool = ctx.vision_pool.clone();
-        let decoded =
-            run_blocking_with_leases(decode_permit, Some(Arc::clone(queue_permit)), move || {
-                decode_all_images_with_pool(&raw_images, &vision_cfg, Some(&pool))
-            })
-            .await??;
+        let decoded = run_blocking_with_leases(
+            "image decode",
+            decode_permit,
+            Some(Arc::clone(queue_permit)),
+            move || decode_all_images_with_pool(&raw_images, &vision_cfg, Some(&pool)),
+        )
+        .await??;
         splice_vision_prompt_tokens(&formatted, tok, decoded, &vision_cfg, sentinel_prefix)?
     };
     validate_prompt_tokens(&tokens, &ctx.worker.capabilities())?;
@@ -474,10 +479,11 @@ async fn count_chat_prompt_tokens_header_only(
         return Err(ProtocolError::invalid("active model does not support image inputs").into());
     }
     let inspect_permit = ctx.vision_pool.acquire_header_inspect_permit().await?;
-    let token_counts = run_blocking_with_leases(inspect_permit, None, move || {
-        inspect_all_image_token_counts(&raw_images, &vision_cfg)
-    })
-    .await??;
+    let token_counts =
+        run_blocking_with_leases("image header inspection", inspect_permit, None, move || {
+            inspect_all_image_token_counts(&raw_images, &vision_cfg)
+        })
+        .await??;
     let (tokens, _) =
         splice_vision_token_counts(&formatted, tok, &token_counts, &vision_cfg, sentinel_prefix)?;
     Ok(tokens.len())
@@ -756,7 +762,7 @@ struct RootInfoResponse {
 
 #[derive(Serialize)]
 struct UnhealthyResponse {
-    status: &'static str,
+    status: HealthStatus,
     error: &'static str,
 }
 
@@ -798,16 +804,19 @@ async fn handle_root() -> Response {
 }
 
 async fn handle_health(State(ctx): State<ServerContext>) -> Response {
-    if !ctx.worker.is_alive() {
+    let residency = ctx.worker.residency();
+    let status = HealthStatus::from_worker(ctx.worker.is_alive(), residency);
+    if matches!(status, HealthStatus::Unhealthy) {
         let dto = UnhealthyResponse {
-            status: "unhealthy",
+            status,
             error: "engine worker thread is not running",
         };
-        return serialize_json_response("/health", StatusCode::SERVICE_UNAVAILABLE, &dto);
+        return serialize_json_response("/health", status.http_status(), &dto);
     }
     let caps = ctx.worker.capabilities();
     let dto = HealthResponse {
-        status: "ok",
+        residency,
+        status,
         model: &ctx.model_id,
         layers: caps.num_layers,
         hidden_size: caps.hidden_size,
@@ -816,7 +825,7 @@ async fn handle_health(State(ctx): State<ServerContext>) -> Response {
         max_draft_k: caps.max_draft_k,
         dummy_weights: ctx.worker.is_dummy_weights(),
     };
-    serialize_json_response("/health", StatusCode::OK, &dto)
+    serialize_json_response("/health", status.http_status(), &dto)
 }
 
 async fn handle_models(State(ctx): State<ServerContext>) -> Response {
@@ -873,10 +882,11 @@ async fn handle_metrics(
 }
 
 async fn handle_system(State(ctx): State<ServerContext>) -> Response {
-    let (telem, stats) = match ctx.worker.metrics() {
-        Ok(m) => m,
-        Err(err) => return service_unavailable("/system", &err.to_string()),
-    };
+    if !ctx.worker.is_alive() {
+        return service_unavailable("/system", &WorkerError::NotRunning.to_string());
+    }
+    let snapshot = ctx.worker.snapshot();
+    let (telem, stats) = (snapshot.telem, snapshot.stats);
     let caps = ctx.worker.capabilities();
     let rt = ctx.runtime_stats.snapshot_and_sample(
         stats.total_tokens_generated,
@@ -885,6 +895,7 @@ async fn handle_system(State(ctx): State<ServerContext>) -> Response {
     );
     let hw = ctx.hardware.sample(Some(&telem));
     let dto = build_system_response(SystemResponseInput {
+        residency: snapshot.residency,
         model_id: &ctx.model_id,
         caps: &caps,
         dummy_weights: ctx.worker.is_dummy_weights(),
@@ -2320,6 +2331,124 @@ mod tests {
             .unwrap()
     }
 
+    #[tokio::test]
+    async fn health_and_system_flatten_residency_and_report_readiness() {
+        use crate::worker::{ModelResidency, ModelState};
+        let (ctx, _commands, _shutdown) = mock_server_context();
+        let app = build_router(ctx.clone());
+        for (state, restart_required) in [
+            (ModelState::Ready, false),
+            (ModelState::Unloaded, false),
+            (ModelState::Loading, false),
+            (ModelState::Unloading, false),
+            (ModelState::LoadFailed, false),
+            (ModelState::RestartRequired, true),
+        ] {
+            let residency = ModelResidency {
+                model_state: state,
+                idle_timeout_secs: 2,
+                load_count: 3,
+                last_load_ms: 17,
+            };
+            ctx.worker.set_residency_for_test(residency);
+            for path in ["/health", "/system"] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(path)
+                            .header(header::HOST, "127.0.0.1:8080")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let failed_health = path == "/health"
+                    && matches!(state, ModelState::LoadFailed | ModelState::RestartRequired);
+                assert_eq!(
+                    response.status(),
+                    if path == "/health" && restart_required {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    } else {
+                        StatusCode::OK
+                    }
+                );
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let fields = if path == "/health" {
+                    assert_eq!(
+                        json["status"],
+                        if failed_health { "degraded" } else { "ok" }
+                    );
+                    &json
+                } else {
+                    &json["framework"]
+                };
+                assert!(fields.get("residency").is_none());
+                assert_eq!(fields["restart_required"], restart_required);
+                if matches!(state, ModelState::LoadFailed | ModelState::RestartRequired) {
+                    assert_eq!(fields["model_state"], "load_failed");
+                }
+                for (key, value) in serde_json::to_value(residency)
+                    .unwrap()
+                    .as_object()
+                    .unwrap()
+                {
+                    assert_eq!(&fields[key], value, "{path}: {key}");
+                }
+            }
+        }
+        ctx.worker.mark_exited_for_test();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .header(header::HOST, "127.0.0.1:8080")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["status"], "unhealthy");
+        assert_eq!(json["error"], "engine worker thread is not running");
+        ctx.hardware.shutdown();
+    }
+
+    #[tokio::test]
+    async fn reload_errors_return_http_503_before_json_or_sse() {
+        for error in [WorkerError::ReloadFailed, WorkerError::RestartRequired] {
+            let (ctx, commands, _shutdown) = mock_server_context();
+            let app = build_router(ctx.clone());
+            let expected = error.to_string();
+            let responder = std::thread::spawn(move || {
+                for _ in 0..2 {
+                    let EngineCmd::Submit { reply, .. } = commands.recv().unwrap() else {
+                        panic!("expected submit");
+                    };
+                    let _ = reply.send(Err(error.clone()));
+                }
+            });
+            for stream in [false, true] {
+                let body =
+                    serde_json::json!({"prompt": "Hello", "max_tokens": 1, "stream": stream});
+                let response = app
+                    .clone()
+                    .oneshot(json_post("/v1/completions", &body.to_string()))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(json["error"]["message"], expected);
+            }
+            responder.join().unwrap();
+            ctx.hardware.shutdown();
+        }
+    }
+
     #[test]
     fn clamp_max_tokens_and_random_response_ids() {
         assert_eq!(clamp_max_tokens_to_context(usize::MAX, 100, 128), 28);
@@ -2871,7 +3000,12 @@ mod tests {
         //   Turn 2: previous_response_id + text only -> MUST replay Turn 1's image (1 image)!
         //   Turn 3: previous_response_id + 1 new image -> MUST carry BOTH images (2 images)!
         let responder = std::thread::spawn(move || {
-            for (seq_id, expected_imgs) in [(20u64, 1usize), (21u64, 1usize), (22u64, 2usize)] {
+            for (seq_id, expected_imgs) in [
+                (20u64, 1usize),
+                (21u64, 1usize),
+                (22u64, 2usize),
+                (23u64, 1usize),
+            ] {
                 let EngineCmd::Submit { params, reply, .. } = cmd_rx.recv().unwrap() else {
                     panic!("expected Submit");
                 };
@@ -2956,12 +3090,25 @@ mod tests {
             .oneshot(json_post(
                 "/v1/responses",
                 &format!(
-                    r#"{{"model":"loom-test","store":true,"previous_response_id":"{resp2_id}","input":[{{"role":"user","content":[{{"type":"input_text","text":"compare with this"}},{{"type":"input_image","image_url":"{data_url}"}}]}}]}}"#
+                    r#"{{"model":"loom-test","store":true,"previous_response_id":"{resp2_id}","input":[{{"role":"user","content":[{{"type":"input_text","text":"compare with this"}},{{"type":"input_image","image_url":"{data_url}","detail":"original"}}]}}]}}"#
                 ),
             ))
             .await
             .unwrap();
         assert_eq!(r3.status(), StatusCode::OK);
+
+        // Wire validation: accept `"original"` on `/v1/chat/completions` too!
+        let r_orig_detail = app
+            .clone()
+            .oneshot(json_post(
+                "/v1/chat/completions",
+                &format!(
+                    r#"{{"model":"loom-test","messages":[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"{data_url}","detail":"original"}}}}]}}]}}"#
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r_orig_detail.status(), StatusCode::OK);
 
         responder.join().unwrap();
         assert_eq!(ctx.vision_pool.active_rgb_bytes(), 0);
@@ -3037,6 +3184,7 @@ mod tests {
             let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
 
             let task = tokio::spawn(run_blocking_with_leases(
+                "image decode",
                 d_permit,
                 Some(Arc::clone(&q_lease)),
                 move || {
@@ -3057,25 +3205,20 @@ mod tests {
             assert_eq!(worker_cancel.pending_queue_len(), 1);
             assert_eq!(pool_cancel.available_decode_permits(), 0);
 
-            // Releasing the blocking closure frees both leases cleanly.
+            // Releasing the blocking closure frees `_queue_permit` before `_concurrency_permit`
+            // (reverse local drop order), so re-acquiring the decode permit deterministically
+            // synchronizes with both leases being released.
             release_tx.send(()).unwrap();
             tokio::task::spawn_blocking(move || done_rx.recv().unwrap())
                 .await
                 .unwrap();
-            // Wait briefly for the closure frame's drop glue after `done_tx.send(())`.
-            for _ in 0..50 {
-                if worker_cancel.pending_queue_len() == 0
-                    && pool_cancel.available_decode_permits() == 1
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            let reacquired = pool_cancel.acquire_decode_permit().await.unwrap();
             assert_eq!(worker_cancel.pending_queue_len(), 0);
+            drop(reacquired);
             assert_eq!(pool_cancel.available_decode_permits(), 1);
         }
 
-        // Wire validation: accept `"original"`, reject invalid `detail` values and non-standard `InputImage.url` alias.
+        // Wire validation: reject invalid `detail` values and non-standard `InputImage.url` alias.
         let r_bad_detail = app
             .clone()
             .oneshot(json_post(

@@ -31,9 +31,9 @@
 
 **LoomInfer** 是使用 Rust 与 C++20 构建的本地推理引擎（运行时无 Python 依赖），专为在消费级显卡与 Apple Silicon 上运行超大混合专家（MoE）模型而设计。
 
-- **消费级硬件直跑 30B 稠密至 748B MoE** — 消费级单卡搭配 **48–128 GB 内存与 NVMe** 即可免转换直跑 **DeepSeek-V4.1-Flash（748B）**、**Hy4.1-Flash-INT4 / Hy4-Flash（220B）**、**Qwen4-35B** 与 **Muse Glimmer 1.5（30B 稠密）** 等未改动 safetensors 权重，内置投机解码加速。
+- **消费级硬件直跑 30B 稠密至 748B MoE** — 消费级单卡搭配 **48–128 GB 内存与 NVMe** 即可免转换直跑 **DeepSeek-V4.1-Flash（748B）**，搭配 **110–128 GB 内存与 NVMe** 可运行 **Hy4.1-Flash-INT4**，搭配 **32–128 GB 内存与 NVMe** 可运行 **Hy4-Flash-NVFP4（220B）**，另支持 **Qwen4-35B** 与 **Muse Glimmer 1.5（30B 稠密）** 等未改动 safetensors 权重，内置投机解码加速。
 - **三级异构内存调度（`ShuttlePaging`）** — 在显存、内存与 NVMe（或 Apple 统一内存与 NVMe）间动态编排专家权重、KV Cache 与查找表。
-- **长上下文支持（Qwen4 最高 1M Tokens）** — Qwen4 已测至 **1,048,576 tokens**（Hy4 测至 525K、DeepSeek 测至 64K）；直读 I/O（`O_DIRECT` / `F_NOCACHE`）避免大权重流式加载挤占系统页缓存。
+- **长上下文支持（Qwen4 最高 1M Tokens）** — Qwen4 已测至 **1,048,576 tokens**（Hy4-Flash-NVFP4 测至 525K、DeepSeek 测至 64K）；直读 I/O（`O_DIRECT` / `F_NOCACHE`）避免大权重流式加载挤占系统页缓存。
 - **手写 CUDA SM120 与 Metal 4 算子** — 定制 Blackwell Tensor Core 算子（含 CUDA Graph）与 Apple 零拷贝着色器，纯 C11 接口隔离。
 - **开箱即用 Agent 服务** — 可整体搬移的预构建 Rust 服务，提供兼容 OpenAI（`Chat` / `Responses`）与 Anthropic（`Messages`）的接口，支持工具调用与 JSON Schema 约束解码。
 
@@ -58,6 +58,8 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"Qwen4-35B-A3B-NVFP4","messages":[{"role":"user","content":"你好！"}],"max_tokens":128}'
 ```
 
+想让服务常驻，可在启动命令末尾加上 [`--idle-timeout-secs 300`](docs/CLI_AND_API.md#keep-the-http-server-running-between-sessions)。空闲 5 分钟后自动卸载模型，下次推理请求会等待模型重新加载。优雅关闭时，会等待正在进行的冷加载完成后再退出。
+
 也可直接从 [GitHub Releases](https://github.com/xiaomin-D/LoomInfer/releases) 下载对应平台压缩包（内含 `bin/loom-server` 与随附动态库）解压即用。健康检查与排错见 [首次请求指南](docs/FIRST_REQUEST.md)。
 
 ---
@@ -72,7 +74,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 | **`Muse-Glimmer-1.5-30B-NVFP4`** *(30B 稠密)* | ~16.2 GB* | RTX 5090（32 GB）· M5 Pro（48 GB） | 官方（`meta-models`，Apache-2.0） | [HF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) |
 | **`Muse-Glimmer-1.5-30B-NVFP4-assistant`** *(可选)* | ~1.7 GB | +1.6 GiB 显存（同级目录自动发现） | 官方草稿模型（`meta-models`，Apache-2.0） | [HF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) |
 | **`Hy4.1-Flash-INT4`** *(官方 INT4)* | ~215 GB | RTX 5090（32 GB；16 GB 显存 + 48 GB 内存模拟）+ 110–128 GB 内存 + NVMe | 官方（`Tencent-Hunyuan`，Tencent Hy License） | [ModelScope](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash-INT4) |
-| **`Hy4-Flash-NVFP4`** *(220B)* | ~145 GB | RTX 5090（32 GB；8–16 GB 模拟）+ 32–128 GB 内存 | 社区 ModelOpt 量化（`atakans`，Tencent Hy 1.0） | [HF](https://huggingface.co/atakans/Hy4-flash-NVFP4) |
+| **`Hy4-Flash-NVFP4`** *(220B)* | ~145 GB | RTX 5090（32 GB；8–16 GB 模拟）+ 32–128 GB 内存 + NVMe | 社区 ModelOpt 量化（`atakans`，Tencent Hy 1.0） | [HF](https://huggingface.co/atakans/Hy4-flash-NVFP4) |
 | **`DeepSeek-V4.1-Flash`** *(748B)* | ~510 GB | RTX 5090（32 GB；14.5 GB 模拟）+ 48–128 GB 内存 + NVMe | 官方（`deepseek-ai`，MIT） | [HF](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) · [ModelScope](https://modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214) |
 
 \* Qwen4 权重包含未裁剪的 BF16 视觉编码器权重（约 0.83 GiB，常驻主机内存、`0 B` 永久显存，已在 CUDA 与 Apple Metal 4 双端原生支持多模态图像输入；设置 `LOOM_QWEN4_VISION=0` 可关闭），另包含 BF16 稠密层与 FP8 逐层嵌入（PLE，约 19.5 GiB）。Muse Glimmer 1.5 权重中的视觉编码器当前始终跳过，暂不支持多模态图像输入。各权重文件单独分发并适用各自开源协议。

@@ -682,8 +682,11 @@ class AsyncEngramPrefetcher {
     LayerSlot& s = slots_[li];
     const auto& view = *specs_[li].host_view;
     if (!s.is_bf16) {
-      EngramHasher::gather_fp8_rows_range(view, s.buckets.data(), begin, end, s.weights.data(), s.scale_ptr(),
-                                          s.lmask_ptr(), bounce, bounce_cap, &row_cache_, static_cast<uint32_t>(li));
+      if (!EngramHasher::gather_fp8_rows_range(view, s.buckets.data(), begin, end, s.weights.data(), s.scale_ptr(),
+                                               s.lmask_ptr(), bounce, bounce_cap, &row_cache_,
+                                               static_cast<uint32_t>(li))) {
+        s.io_error.store(1u, std::memory_order_release);
+      }
       return;
     }
     const size_t bytes = s.row_bytes();

@@ -36,8 +36,9 @@ pub const MAX_IMAGE_DIM: u32 = 16_384;
 /// Minimum per-image decoder allocation ceiling (1 MiB) so small images with ICC/EXIF metadata or
 /// 16-bit RGBA channels (8 B/px) never fail spuriously.
 pub const MIN_DECODER_ALLOC_BYTES: u64 = 1024 * 1024;
-/// Maximum decoded allocation permitted by the `image` decoder per image (128 MiB).
-/// Combined with `MAX_CONCURRENT_IMAGE_DECODES` (4), peak transient decode scratch is bounded at 512 MiB.
+/// Maximum native-pixel output / decoder allocation limit per image (128 MiB).
+/// Combined with bounded decode concurrency (`MAX_CONCURRENT_IMAGE_DECODES`), this caps per-image
+/// decoder output and internal allocations while retained RGB8 buffers are tracked separately.
 pub const MAX_DECODER_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
 
 const DECODE_SEMAPHORE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -730,8 +731,8 @@ fn decode_raw_image_bounded(
     let hdr = inspect_raw_image_header(raw, cfg, remaining_rgb_budget, remaining_vit_work)?;
 
     // 2. Acquire retained RGB8 lease BEFORE decoding pixels (`rgb_lease` tracks retained RGB8
-    //    buffers up to `MAX_GLOBAL_IMAGE_RGB_BYTES`; transient decoder scratch is bounded by
-    //    `MAX_CONCURRENT_IMAGE_DECODES` x `MAX_DECODER_ALLOC_BYTES`).
+    //    buffers up to `MAX_GLOBAL_IMAGE_RGB_BYTES`; decode concurrency is bounded by `decode_sem`
+    //    and per-image native-pixel / decoder allocations are capped at `MAX_DECODER_ALLOC_BYTES`).
     let raw_pixels = u64::from(hdr.raw_w).saturating_mul(u64::from(hdr.raw_h));
     let decode_limit_u64 = raw_pixels
         .saturating_mul(8)
@@ -746,9 +747,13 @@ fn decode_raw_image_bounded(
         None => None,
     };
 
-    // 3. Full pixel decode via `ImageReader::decode()` so `Limits` reserves `decoder.total_bytes()`
-    //    upfront before allocating pixels. Convert to compact RGB8 (3 B/px) BEFORE applying EXIF
-    //    orientation so rotated/transposed images never duplicate wider RGBA16 (8 B/px) buffers.
+    // 3. Full pixel decode via `into_decoder()` + `DynamicImage::from_decoder()`.
+    //    `inspect_raw_image_header` already enforced `decoder.total_bytes() <= MAX_DECODER_ALLOC_BYTES`
+    //    upfront (re-checked here), so using `into_decoder()` keeps `max_alloc` bounding decoder
+    //    internal buffers consistently instead of charging `decoder.total_bytes()` against the same
+    //    budget (which would reject valid partial-canvas GIFs that `count_tokens` accepts).
+    //    Convert to compact RGB8 (3 B/px) BEFORE applying EXIF orientation so rotated/transposed
+    //    images never duplicate wider RGBA16 (8 B/px) buffers.
     let mut reader = ImageReader::with_format(Cursor::new(&hdr.encoded_bytes), hdr.resolved_fmt);
     let mut decode_limits = Limits::default();
     decode_limits.max_image_width = Some(hdr.raw_w);
@@ -756,8 +761,18 @@ fn decode_raw_image_bounded(
     decode_limits.max_alloc = Some(decode_limit_u64);
     reader.limits(decode_limits);
 
-    let rgb_raw = reader
-        .decode()
+    let decoder = reader
+        .into_decoder()
+        .map_err(|e| ProtocolError::invalid(format!("failed to decode image: {e}")))?;
+    if decoder.total_bytes() > MAX_DECODER_ALLOC_BYTES {
+        return Err(ProtocolError::invalid(format!(
+            "decoded image buffer ({} MiB) exceeds {} MiB decoder limit",
+            decoder.total_bytes() / (1024 * 1024),
+            MAX_DECODER_ALLOC_BYTES / (1024 * 1024)
+        ))
+        .into());
+    }
+    let rgb_raw = DynamicImage::from_decoder(decoder)
         .map_err(|e| ProtocolError::invalid(format!("failed to decode image: {e}")))?
         .into_rgb8();
     let rgb = if hdr.orientation == Orientation::NoTransforms {
@@ -1020,8 +1035,8 @@ mod tests {
         let url = make_test_png_data_url(64, 64, "image/png");
         let raw1 = vec![RawImageInput::DataUrl(url.clone())];
 
-        // Retained RGB8 cap (20,000 B) tracks retained RGB8 buffers exclusively (transient decode
-        // scratch is bounded separately by MAX_CONCURRENT_IMAGE_DECODES * MAX_DECODER_ALLOC_BYTES).
+        // Retained RGB8 cap (20,000 B) tracks retained RGB8 buffers exclusively (decode concurrency
+        // is bounded separately via `decode_sem` and per-image `MAX_DECODER_ALLOC_BYTES`).
         let pool = VisionAdmissionPool::new(2, 20_000);
         assert_eq!(pool.active_rgb_bytes(), 0);
 
@@ -1064,6 +1079,14 @@ mod tests {
         ihdr.extend_from_slice(&[16, 6, 0, 0, 0]); // 16-bit RGBA
         let mut big_rgba16_png = b"\x89PNG\r\n\x1a\n".to_vec();
         big_rgba16_png.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+        // Include a minimal IDAT chunk so `PngDecoder` finishes header parsing and reaches
+        // `decoder_total_bytes > MAX_DECODER_ALLOC_BYTES` instead of failing on missing image data.
+        big_rgba16_png.extend_from_slice(&png_chunk(
+            b"IDAT",
+            &[
+                0x78, 0x01, 0x01, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01,
+            ],
+        ));
         big_rgba16_png.extend_from_slice(&png_chunk(b"IEND", &[]));
         let raw_oversized = RawImageInput::Base64 {
             media_type: "image/png".to_string(),
@@ -1071,11 +1094,107 @@ mod tests {
         };
         let err_big = decode_raw_image(&raw_oversized, &cfg).unwrap_err();
         assert!(
-            err_big.to_string().contains("decoder limit")
-                || err_big.to_string().contains("failed to"),
-            "unexpected error for oversized RGBA16 PNG: {err_big}"
+            err_big.to_string().contains("decoder limit"),
+            "expected decoder limit rejection for oversized RGBA16 PNG, got: {err_big}"
         );
-        assert!(inspect_all_image_token_counts(&[raw_oversized], &cfg).is_err());
+        let err_count = inspect_all_image_token_counts(&[raw_oversized], &cfg).unwrap_err();
+        assert!(
+            err_count.to_string().contains("decoder limit"),
+            "expected decoder limit rejection in count_tokens for oversized RGBA16 PNG, got: {err_count}"
+        );
+
+        // Partial-canvas GIF whose canvas fits inside 128 MiB RGBA8 (4200x4200 canvas = 67.3 MiB
+        // RGBA8 / 50.5 MiB RGB8, cropped 4199x4200 first frame = 67.3 MiB internal frame buffer,
+        // combined > 128 MiB) MUST succeed in BOTH `count_tokens` AND `decode_raw_image`.
+        fn make_solid_partial_gif(
+            canvas_w: u16,
+            canvas_h: u16,
+            frame_w: u16,
+            frame_h: u16,
+        ) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"GIF89a");
+            out.extend_from_slice(&canvas_w.to_le_bytes());
+            out.extend_from_slice(&canvas_h.to_le_bytes());
+            out.push(0x80); // global color table (2 entries)
+            out.push(0x00); // background color index
+            out.push(0x00); // pixel aspect ratio
+            out.extend_from_slice(&[0x10, 0x20, 0x30, 0x00, 0x00, 0x00]); // 2-entry RGB GCT
+                                                                          // Image Descriptor (cropped first frame at 0,0)
+            out.push(0x2C);
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&frame_w.to_le_bytes());
+            out.extend_from_slice(&frame_h.to_le_bytes());
+            out.push(0x00); // no local color table, non-interlaced
+            out.push(2); // LZW minimum code size = 2 (Clear=4, EOI=5, first dict=6)
+
+            // Pack solid color-0 pixel stream using KwKwK runs (<= 4091 px/code -> ~12 KiB total).
+            let mut lzw_bytes = Vec::new();
+            let mut bit_buf: u32 = 0;
+            let mut bit_cnt: u32 = 0;
+            let mut emit = |code: u16, width: u32| {
+                bit_buf |= u32::from(code) << bit_cnt;
+                bit_cnt += width;
+                while bit_cnt >= 8 {
+                    lzw_bytes.push((bit_buf & 0xFF) as u8);
+                    bit_buf >>= 8;
+                    bit_cnt -= 8;
+                }
+            };
+            let mut remaining = usize::from(frame_w) * usize::from(frame_h);
+            while remaining > 0 {
+                let mut code_size: u32 = 3;
+                let mut next_code: u16 = 6;
+                emit(4, code_size); // Clear
+                emit(0, code_size); // 1 pixel of color 0
+                remaining -= 1;
+                while remaining > 0 && next_code < 4096 {
+                    let run_len = usize::from(next_code - 4); // KwKwK run length
+                    if remaining >= run_len {
+                        emit(next_code, code_size);
+                        remaining -= run_len;
+                        next_code += 1;
+                        if next_code == (1u16 << code_size) && code_size < 12 {
+                            code_size += 1;
+                        }
+                    } else {
+                        let code = if remaining == 1 {
+                            0u16
+                        } else {
+                            (remaining as u16) + 4
+                        };
+                        emit(code, code_size);
+                        remaining = 0;
+                    }
+                }
+                if remaining > 0 {
+                    emit(4, code_size); // Clear before next cycle
+                } else {
+                    emit(5, code_size); // EOI
+                }
+            }
+            if bit_cnt > 0 {
+                lzw_bytes.push((bit_buf & 0xFF) as u8);
+            }
+            for chunk in lzw_bytes.chunks(255) {
+                out.push(chunk.len() as u8);
+                out.extend_from_slice(chunk);
+            }
+            out.push(0x00); // block terminator
+            out.push(0x3B); // GIF trailer
+            out
+        }
+        let partial_gif = make_solid_partial_gif(4200, 4200, 4199, 4200);
+        let raw_partial_gif = RawImageInput::Base64 {
+            media_type: "image/gif".to_string(),
+            data: encode_b64(&partial_gif),
+        };
+        let gif_counts =
+            inspect_all_image_token_counts(std::slice::from_ref(&raw_partial_gif), &cfg).unwrap();
+        let gif_dec = decode_raw_image(&raw_partial_gif, &cfg).unwrap();
+        assert_eq!((gif_dec.width, gif_dec.height), (4200, 4200));
+        assert_eq!(gif_dec.num_tokens, gif_counts[0]);
 
         // Strict data-URL grammar rejects duplicate ;base64 or trailing parameters after ;base64
         let dup = url.replacen(";base64,", ";base64;base64,", 1);

@@ -295,6 +295,9 @@ pub(crate) fn parse_anthropic_messages_request(
                     let mut prev_was_text = false;
                     let mut emitted_any = false;
                     let push_text_part = |buf: &mut String, prev_text: &mut bool, s: &str| {
+                        if s.is_empty() {
+                            return;
+                        }
                         if *prev_text {
                             buf.push('\n');
                         }
@@ -1177,5 +1180,29 @@ mod tests {
         .unwrap();
         assert_eq!(req3.messages.len(), 1);
         assert_eq!(req3.messages[0].role, ChatRole::Tool);
+
+        // Consecutive empty text blocks before AND after tool_result must NOT accumulate "\n"
+        // separators into spurious User turns.
+        let req4 = parse_anthropic_messages_request(
+            r#"{
+                "max_tokens": 32,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": ""},
+                        {"type": "text", "text": ""},
+                        {"type": "tool_result", "tool_use_id": "t1", "content": "ok"},
+                        {"type": "text", "text": ""},
+                        {"type": "text", "text": ""}
+                    ]
+                }]
+            }"#,
+            "m",
+            MaxTokensRequirement::Required,
+        )
+        .unwrap();
+        assert_eq!(req4.messages.len(), 1);
+        assert_eq!(req4.messages[0].role, ChatRole::Tool);
+        assert_eq!(req4.messages[0].content, "ok");
     }
 }

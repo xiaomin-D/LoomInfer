@@ -26,6 +26,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -221,7 +222,111 @@ struct Hy4Config {
   int32_t mrope_section[3] = {12, 10, 10};
   bool mrope_interleaved = true;
 
-  LoomStatus validate_routed_experts(const blocks::SafetensorsLoader& loader) const;
+  LoomStatus validate_routed_experts(const blocks::SafetensorsLoader& loader,
+                                     uint32_t active_layers = 0) const {
+    const uint32_t layer_cap =
+        (active_layers > 0 && active_layers < num_hidden_layers) ? active_layers : num_hidden_layers;
+    const auto& sources = loader.expert_l3_sources();
+    if (!sources.empty()) {
+      const auto format = loader.stats().expert_quant_format;
+      if (format != blocks::ExpertQuantFormat::kNvfp4 && format != blocks::ExpertQuantFormat::kInt4G128) {
+        std::fprintf(stderr, "[Loom][Hy4Flash] Routed experts require NVFP4 or INT4-g128 (got format %u)\n",
+                     static_cast<unsigned>(format));
+        return LOOM_ERR_UNSUPPORTED_MODEL;
+      }
+      // Both tiers retain these descriptors. The loader already checked gate/up/down consistency.
+      for (const auto& ex : sources) {
+        if (ex.layer_id < layer_cap &&
+            (n_routed_experts <= 0 || ex.expert_id >= static_cast<uint32_t>(n_routed_experts))) {
+          std::fprintf(stderr,
+                       "[Loom][Hy4Flash] Routed expert L%u E%u exceeds configured n_routed_experts=%d\n",
+                       ex.layer_id, ex.expert_id, n_routed_experts);
+          return LOOM_ERR_IO;
+        }
+        if (ex.gate_proj.in_features != routed_expert_hidden_size ||
+            ex.gate_proj.out_features != moe_intermediate_size) {
+          std::fprintf(stderr,
+                       "[Loom][Hy4Flash] Routed expert L%u E%u shape mismatch: got [%d, %d], expected [%d, %d]\n",
+                       ex.layer_id, ex.expert_id, ex.gate_proj.out_features, ex.gate_proj.in_features,
+                       moe_intermediate_size, routed_expert_hidden_size);
+          return LOOM_ERR_IO;
+        }
+      }
+    }
+    for (uint32_t l = 0; l < layer_cap; ++l) {
+      const bool dense = (l < is_dense_mlp_layer.size()) ? is_dense_mlp_layer[l] : false;
+      if (dense) continue;
+      if (n_routed_experts <= 0) {
+        std::fprintf(stderr,
+                     "[Loom][Hy4Flash] Invalid n_routed_experts=%d for active MoE layer %u (active_layers=%u)\n",
+                     n_routed_experts, l, layer_cap);
+        return LOOM_ERR_IO;
+      }
+      for (int32_t e = 0; e < n_routed_experts; ++e) {
+        if (!loader.find_expert_l3_source(l, static_cast<uint32_t>(e))) {
+          std::fprintf(stderr,
+                       "[Loom][Hy4Flash] Missing routed expert L%u E%d "
+                       "(active_layers=%u, n_routed_experts=%d)\n",
+                       l, e, layer_cap, n_routed_experts);
+          return LOOM_ERR_IO;
+        }
+      }
+    }
+    return LOOM_OK;
+  }
+
+  LoomStatus validate_mlp_triplet(uint32_t layer_idx,
+                                  const Nvfp4GpuWeight& gate_nv,
+                                  const Nvfp4GpuWeight& up_nv,
+                                  const Nvfp4GpuWeight& down_nv,
+                                  const DenseLinearWeight& gate_lin,
+                                  const DenseLinearWeight& up_lin,
+                                  const DenseLinearWeight& down_lin,
+                                  int32_t exp_i,
+                                  const char* block_label) const {
+    const int32_t max_inter = (intermediate_size > moe_intermediate_size) ? intermediate_size : moe_intermediate_size;
+    const bool gate_is_nvfp4 = (gate_nv.weight.ptr != nullptr);
+    const bool up_is_nvfp4 = (up_nv.weight.ptr != nullptr);
+    const bool down_is_nvfp4 = (down_nv.weight.ptr != nullptr);
+    if (up_is_nvfp4 != gate_is_nvfp4 || down_is_nvfp4 != gate_is_nvfp4) {
+      std::fprintf(stderr,
+                   "[Loom][Hy4Flash] Layer %u %s mixed projection formats (gate=%s, up=%s, down=%s)\n",
+                   layer_idx, block_label,
+                   gate_is_nvfp4 ? "NVFP4" : "dense",
+                   up_is_nvfp4 ? "NVFP4" : "dense",
+                   down_is_nvfp4 ? "NVFP4" : "dense");
+      return LOOM_ERR_IO;
+    }
+    const int32_t gn = gate_is_nvfp4 ? gate_nv.out_n : gate_lin.out_n;
+    const int32_t gk = gate_is_nvfp4 ? gate_nv.in_k : gate_lin.in_k;
+    const int32_t un = gate_is_nvfp4 ? up_nv.out_n : up_lin.out_n;
+    const int32_t uk = gate_is_nvfp4 ? up_nv.in_k : up_lin.in_k;
+    const int32_t dn = gate_is_nvfp4 ? down_nv.out_n : down_lin.out_n;
+    const int32_t dk = gate_is_nvfp4 ? down_nv.in_k : down_lin.in_k;
+    const int32_t want_i = (exp_i >= 0) ? exp_i : gn;
+    if (want_i <= 0 || want_i > max_inter) {
+      std::fprintf(stderr,
+                   "[Loom][Hy4Flash] Layer %u %s.gate_proj intermediate dim out of range: got %d, expected in [1, %d]\n",
+                   layer_idx, block_label, want_i, max_inter);
+      return LOOM_ERR_IO;
+    }
+    auto check_proj = [&](int32_t got_n, int32_t got_k, int32_t en, int32_t ek, const char* suffix) -> LoomStatus {
+      if (got_n != en || got_k != ek) {
+        std::fprintf(stderr,
+                     "[Loom][Hy4Flash] Layer %u %s.%s shape mismatch: got [%d, %d], expected [%d, %d]\n",
+                     layer_idx, block_label, suffix, got_n, got_k, en, ek);
+        return LOOM_ERR_IO;
+      }
+      return LOOM_OK;
+    };
+    LoomStatus cst = LOOM_OK;
+    if ((cst = check_proj(gn, gk, want_i, hidden_size, "gate_proj")) != LOOM_OK ||
+        (cst = check_proj(un, uk, want_i, hidden_size, "up_proj")) != LOOM_OK ||
+        (cst = check_proj(dn, dk, hidden_size, want_i, "down_proj")) != LOOM_OK) {
+      return cst;
+    }
+    return LOOM_OK;
+  }
 };
 
 struct LayerGraphEntry {

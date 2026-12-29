@@ -22,6 +22,7 @@
 #include <fstream>
 #include <memory>
 #include <new>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -174,6 +175,8 @@ std::atomic<bool> g_nondefault_device_used{false};
 
 /* Zero-allocation thread-local diagnostic buffer for loom_last_error() (noexcept even on OOM). */
 thread_local char g_last_error[512] = "";
+/* Thread-local OS core ID pinned by the active engine on this driver thread, cleared on restore. */
+thread_local std::optional<uint32_t> g_pinned_driver_core;
 
 inline void clear_last_error() noexcept {
   g_last_error[0] = '\0';
@@ -356,6 +359,7 @@ struct LoomEngine {
   int32_t device_id = 0;
   uint32_t driver_core_id = 0;
   bool pin_driver_core = false;
+  std::vector<uint32_t> saved_driver_affinity;
   bool owns_process_slot = false;
 
   void bind_device() const {
@@ -364,13 +368,27 @@ struct LoomEngine {
     }
   }
 
-  void maybe_pin_driver_thread() const {
-    if (!pin_driver_core) return;
-    static thread_local uint32_t s_pinned_core = 0xFFFFFFFFu;
-    if (s_pinned_core != driver_core_id) {
-      loom::pal::pin_current_thread_to_core(driver_core_id);
-      s_pinned_core = driver_core_id;
+  void maybe_pin_driver_thread() {
+    if (!pin_driver_core || g_pinned_driver_core == driver_core_id ||
+        !saved_driver_affinity.empty()) {
+      return;
     }
+    std::vector<uint32_t> prior;
+    if (!loom::pal::get_current_thread_affinity(prior) || prior.empty()) {
+      std::fprintf(stderr,
+                   "[Loom] WARNING: Unable to query driver thread affinity; skipping driver core pinning\n");
+      pin_driver_core = false;
+      return;
+    }
+    if (!loom::pal::pin_current_thread_to_core(driver_core_id)) {
+      std::fprintf(stderr,
+                   "[Loom] WARNING: Failed to pin driver thread to core %u\n",
+                   driver_core_id);
+      pin_driver_core = false;
+      return;
+    }
+    saved_driver_affinity = std::move(prior);
+    g_pinned_driver_core = driver_core_id;
   }
 
   ~LoomEngine() {
@@ -388,6 +406,14 @@ struct LoomEngine {
     }
     bind_device();
     (void)loom_cuda_release_scratch();
+    if (!saved_driver_affinity.empty() && g_pinned_driver_core == driver_core_id) {
+      if (!loom::pal::set_current_thread_affinity(saved_driver_affinity)) {
+        std::fprintf(stderr,
+                     "[Loom] WARNING: Failed to restore driver thread affinity on engine shutdown\n");
+      }
+      g_pinned_driver_core.reset();
+      saved_driver_affinity.clear();
+    }
     owns_process_slot = false;
     /* Release the process-wide single-engine slot LAST, after full GPU/CPU teardown completes. */
     g_engine_active.store(false, std::memory_order_release);

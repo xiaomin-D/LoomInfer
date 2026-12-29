@@ -131,11 +131,11 @@ LoomStatus DFly2Drafter::load(const SafetensorsLoader& loader,
   LoomStatus st = LOOM_OK;
 
   /* 1. MTP Fusion weights */
-  if ((st = upload_tensor(loader, "model.dfly_layers.mtp_fusion.enorm.weight", mtp_enorm_)) != LOOM_OK ||
-      (st = upload_tensor(loader, "model.dfly_layers.mtp_fusion.hnorm.weight", mtp_hnorm_)) != LOOM_OK ||
+  if ((st = upload_bf16_1d(loader, "model.dfly_layers.mtp_fusion.enorm.weight", mtp_enorm_, D)) != LOOM_OK ||
+      (st = upload_bf16_1d(loader, "model.dfly_layers.mtp_fusion.hnorm.weight", mtp_hnorm_, D)) != LOOM_OK ||
       (st = upload_linear_weight(loader, "model.dfly_layers.mtp_fusion.eh_proj.weight", mtp_eh_proj_,
                                  staging, use_fp8_, D, 2 * D)) != LOOM_OK ||
-      (st = upload_tensor(loader, "model.dfly_layers.mtp_fusion.gate", mtp_gate_)) != LOOM_OK) {
+      (st = upload_bf16_1d(loader, "model.dfly_layers.mtp_fusion.gate", mtp_gate_, D)) != LOOM_OK) {
     reset();
     return st;
   }
@@ -144,12 +144,7 @@ LoomStatus DFly2Drafter::load(const SafetensorsLoader& loader,
   if (cfg_.use_mtp_fuse012) {
     for (const auto& [name, dst] : {std::pair{"model.dfly_layers.mtp_fusion.gate1", &mtp_gate1_},
                                     std::pair{"model.dfly_layers.mtp_fusion.gate2", &mtp_gate2_}}) {
-      const auto* gate = loader.find_tensor(name);
-      if (!gate || gate->dtype != SafetensorDType::kBF16 || gate->shape != std::vector<int64_t>{cfg_.hidden_size}) {
-        reset();
-        return LOOM_ERR_IO;
-      }
-      if ((st = upload_tensor(loader, name, *dst)) != LOOM_OK) {
+      if ((st = upload_bf16_1d(loader, name, *dst, D)) != LOOM_OK) {
         reset();
         return st;
       }
@@ -162,10 +157,10 @@ LoomStatus DFly2Drafter::load(const SafetensorsLoader& loader,
       reset();
       return st;
     }
-  } else if ((st = upload_tensor(loader, "model.dfly_layers.hidden_correction.hidden_norm.weight", hc_hidden_norm_)) !=
-          LOOM_OK ||
-      (st = upload_tensor(loader, "model.dfly_layers.hidden_correction.embed_norm.weight", hc_embed_norm_)) !=
-          LOOM_OK ||
+  } else if ((st = upload_bf16_1d(loader, "model.dfly_layers.hidden_correction.hidden_norm.weight",
+                                  hc_hidden_norm_, D)) != LOOM_OK ||
+      (st = upload_bf16_1d(loader, "model.dfly_layers.hidden_correction.embed_norm.weight",
+                           hc_embed_norm_, D)) != LOOM_OK ||
       (st = upload_linear_weight(loader, "model.dfly_layers.hidden_correction.gate_proj.weight", hc_gate_proj_,
                                  staging, use_fp8_, HC_INTER, 2 * D)) != LOOM_OK ||
       (st = upload_linear_weight(loader, "model.dfly_layers.hidden_correction.up_proj.weight", hc_up_proj_,
@@ -182,7 +177,7 @@ LoomStatus DFly2Drafter::load(const SafetensorsLoader& loader,
   }
 
   /* 3. Final RMSNorm */
-  if ((st = upload_tensor(loader, "model.dfly_layers.final_norm.weight", final_norm_)) != LOOM_OK) {
+  if ((st = upload_bf16_1d(loader, "model.dfly_layers.final_norm.weight", final_norm_, D)) != LOOM_OK) {
     reset();
     return st;
   }
@@ -196,25 +191,25 @@ LoomStatus DFly2Drafter::load(const SafetensorsLoader& loader,
     const std::string ap = pfx + ".self_attn";
     const std::string mp = pfx + ".mlp";
 
-    if ((st = upload_tensor(loader, pfx + ".input_layernorm.weight", lg.input_layernorm)) != LOOM_OK ||
+    if ((st = upload_bf16_1d(loader, pfx + ".input_layernorm.weight", lg.input_layernorm, D)) != LOOM_OK ||
         (st = upload_linear_weight(loader, ap + ".q_a_proj.weight", lg.q_a_proj, staging, use_fp8_,
                                    cfg_.q_lora_rank, D)) != LOOM_OK ||
-        (st = upload_tensor(loader, ap + ".q_a_layernorm.weight", lg.q_a_layernorm)) != LOOM_OK ||
+        (st = upload_bf16_1d(loader, ap + ".q_a_layernorm.weight", lg.q_a_layernorm, cfg_.q_lora_rank)) != LOOM_OK ||
         (st = upload_linear_weight(loader, ap + ".q_b_proj.weight", lg.q_b_proj, staging, use_fp8_,
                                    H * QK, cfg_.q_lora_rank)) != LOOM_OK ||
         (st = upload_linear_weight(loader, ap + ".kv_a_proj_with_mqa.weight", lg.kv_a_proj, staging, use_fp8_,
                                    KV_RANK + ROPE, D)) != LOOM_OK ||
-        (st = upload_tensor(loader, ap + ".kv_a_layernorm.weight", lg.kv_a_layernorm)) != LOOM_OK ||
+        (st = upload_bf16_1d(loader, ap + ".kv_a_layernorm.weight", lg.kv_a_layernorm, KV_RANK)) != LOOM_OK ||
         (st = upload_kv_b_proj(loader, ap + ".kv_b_proj.weight", cfg_.num_heads, cfg_.qk_nope_dim, cfg_.v_head_dim,
                                cfg_.kv_lora_rank, lg, staging, use_fp8_)) != LOOM_OK ||
-        (st = upload_sink_f32(loader, ap + ".learnable_sink_param", lg.learnable_sink_f32)) != LOOM_OK ||
+        (st = upload_sink_f32(loader, ap + ".learnable_sink_param", lg.learnable_sink_f32, H)) != LOOM_OK ||
         (st = upload_linear_weight(loader, ap + ".linear_gate.weight", lg.linear_gate, staging, use_fp8_,
                                    H * VDIM, D)) != LOOM_OK ||
         (st = upload_linear_weight(loader, ap + ".o_proj.weight", lg.o_proj, staging, use_fp8_,
                                    D, H * VDIM)) != LOOM_OK ||
-        (st = upload_tensor(loader, ap + ".post_proj_norm.weight", lg.post_proj_norm, /*required=*/false)) !=
+        (st = upload_bf16_1d(loader, ap + ".post_proj_norm.weight", lg.post_proj_norm, D, /*required=*/false)) !=
             LOOM_OK ||
-        (st = upload_tensor(loader, pfx + ".post_attention_layernorm.weight", lg.post_attention_layernorm)) !=
+        (st = upload_bf16_1d(loader, pfx + ".post_attention_layernorm.weight", lg.post_attention_layernorm, D)) !=
             LOOM_OK ||
         (st = upload_linear_weight(loader, mp + ".gate_proj.weight", lg.mlp_gate_proj, staging, use_fp8_,
                                    INTER, D)) != LOOM_OK ||
@@ -1154,11 +1149,7 @@ LoomStatus DFly2Drafter::load_logit_correction(const SafetensorsLoader& loader) 
   const int32_t D = cfg_.hidden_size;
   for (const auto& [suffix, dst] : {std::pair{"hidden_norm.weight", &hc_hidden_norm_},
                                     std::pair{"embed_norm.weight", &hc_embed_norm_}}) {
-    const auto* norm = loader.find_tensor(p + suffix);
-    if (!norm || norm->dtype != SafetensorDType::kBF16 || norm->shape != std::vector<int64_t>{D}) {
-      return LOOM_ERR_IO;
-    }
-    const LoomStatus st = upload_tensor(loader, norm->name, *dst);
+    const LoomStatus st = upload_bf16_1d(loader, p + suffix, *dst, D);
     if (st != LOOM_OK) return st;
   }
   LoomStatus st;
@@ -1239,9 +1230,6 @@ LoomStatus DFly2Drafter::upload_linear_weight(const SafetensorsLoader& loader,
                                               int32_t expected_n,
                                               int32_t expected_k) {
   free_linear_weight(dst);
-  if (expected_n <= 0 || expected_k <= 0) {
-    return LOOM_ERR_INVALID_ARG;
-  }
   const auto* meta = loader.find_tensor(name);
   const void* ptr = loader.tensor_mmap_ptr(name);
   if (!meta || !ptr) {
@@ -1249,8 +1237,9 @@ LoomStatus DFly2Drafter::upload_linear_weight(const SafetensorsLoader& loader,
     return LOOM_ERR_IO;
   }
   if (meta->shape.size() != 2 || meta->shape[0] != expected_n || meta->shape[1] != expected_k) {
-    std::fprintf(stderr, "[Loom][DFly2] Shape mismatch for %s: expected [%d, %d]\n",
-                 name.c_str(), expected_n, expected_k);
+    const std::string got_shape = format_tensor_shape(meta->shape);
+    std::fprintf(stderr, "[Loom][DFly2] Shape mismatch for %s: got %s, expected [%d, %d]\n",
+                 name.c_str(), got_shape.c_str(), expected_n, expected_k);
     return LOOM_ERR_IO;
   }
   if (meta->dtype == SafetensorDType::kF8_E4M3) {
@@ -1258,17 +1247,11 @@ LoomStatus DFly2Drafter::upload_linear_weight(const SafetensorsLoader& loader,
         !hy4_ops_->gemm_fp8_block128_bf16 || !hy4_ops_->gemm_fp8_block128_f32out) {
       return LOOM_ERR_UNSUPPORTED_MODEL;
     }
-    if (meta->nbytes != static_cast<uint64_t>(expected_n) * static_cast<uint64_t>(expected_k)) {
-      std::fprintf(stderr, "[Loom][DFly2] Invalid FP8 byte size for %s\n", name.c_str());
-      return LOOM_ERR_IO;
-    }
     const int64_t sn = (static_cast<int64_t>(expected_n) + 127) / 128;
     const int64_t sk = (static_cast<int64_t>(expected_k) + 127) / 128;
     const auto* scale = loader.find_tensor(name + "_scale");
     if (!scale) scale = loader.find_tensor(name + "_scale_inv");
-    if (!scale || scale->shape != std::vector<int64_t>{sn, sk} ||
-        scale->nbytes != static_cast<uint64_t>(sn) * static_cast<uint64_t>(sk) *
-                             safetensor_dtype_size(scale->dtype)) {
+    if (!scale || scale->shape != std::vector<int64_t>{sn, sk}) {
       return LOOM_ERR_IO;
     }
     LoomStatus st = upload_tensor(loader, name, dst.fp8.data);
@@ -1339,16 +1322,15 @@ LoomStatus DFly2Drafter::upload_kv_b_proj(const SafetensorsLoader& loader,
     std::fprintf(stderr, "[Loom][DFly2] Missing required tensor: %s\n", name.c_str());
     return LOOM_ERR_IO;
   }
-  if (num_heads <= 0 || qk_nope_dim <= 0 || v_head_dim <= 0 || kv_rank <= 0) {
-    return LOOM_ERR_INVALID_ARG;
-  }
   const int64_t expected_rows =
       static_cast<int64_t>(num_heads) * (static_cast<int64_t>(qk_nope_dim) + static_cast<int64_t>(v_head_dim));
   const int64_t expected_cols = static_cast<int64_t>(kv_rank);
   if (!meta->is_bf16_matrix() || meta->shape[0] != expected_rows || meta->shape[1] != expected_cols) {
+    const std::string got_shape = format_tensor_shape(meta->shape);
     std::fprintf(stderr,
-                 "[Loom][DFly2] Invalid BF16 KV projection %s: expected 2D BF16 [%lld, %lld]\n",
-                 name.c_str(), static_cast<long long>(expected_rows), static_cast<long long>(expected_cols));
+                 "[Loom][DFly2] Invalid BF16 KV projection %s: got dtype=%s shape=%s, expected 2D BF16 [%lld, %lld]\n",
+                 name.c_str(), safetensor_dtype_name(meta->dtype), got_shape.c_str(),
+                 static_cast<long long>(expected_rows), static_cast<long long>(expected_cols));
     return LOOM_ERR_IO;
   }
   const bool can_fp8 = quantize_fp8 &&
@@ -1393,6 +1375,27 @@ LoomStatus DFly2Drafter::upload_kv_b_proj(const SafetensorsLoader& loader,
   return LOOM_OK;
 }
 
+LoomStatus DFly2Drafter::upload_bf16_1d(const SafetensorsLoader& loader,
+                                        const std::string& name,
+                                        Buf& dst,
+                                        int32_t expected_len,
+                                        bool required) {
+  const auto* meta = loader.find_tensor(name);
+  if (!meta) {
+    if (!required) return LOOM_OK;
+    std::fprintf(stderr, "[Loom][DFly2] Missing required tensor: %s\n", name.c_str());
+    return LOOM_ERR_IO;
+  }
+  if (meta->dtype != SafetensorDType::kBF16 || meta->shape.size() != 1 || meta->shape[0] != expected_len) {
+    const std::string got_shape = format_tensor_shape(meta->shape);
+    std::fprintf(stderr,
+                 "[Loom][DFly2] Invalid 1D BF16 tensor %s: got dtype=%s shape=%s, expected 1D BF16 [%d]\n",
+                 name.c_str(), safetensor_dtype_name(meta->dtype), got_shape.c_str(), expected_len);
+    return LOOM_ERR_IO;
+  }
+  return upload_tensor(loader, name, dst, required);
+}
+
 LoomStatus DFly2Drafter::upload_tensor(const SafetensorsLoader& loader,
                                        const std::string& name,
                                        Buf& dst,
@@ -1413,11 +1416,20 @@ LoomStatus DFly2Drafter::upload_tensor(const SafetensorsLoader& loader,
   return LOOM_OK;
 }
 
-LoomStatus DFly2Drafter::upload_sink_f32(const SafetensorsLoader& loader, const std::string& name, Buf& dst) {
+LoomStatus DFly2Drafter::upload_sink_f32(const SafetensorsLoader& loader,
+                                         const std::string& name,
+                                         Buf& dst,
+                                         int32_t expected_heads) {
   const auto* meta = loader.find_tensor(name);
   const void* ptr = loader.tensor_mmap_ptr(name);
   if (!meta || !ptr) {
     std::fprintf(stderr, "[Loom][DFly2] Missing required sink tensor: %s\n", name.c_str());
+    return LOOM_ERR_IO;
+  }
+  if (meta->shape.size() != 1 || meta->shape[0] != expected_heads) {
+    const std::string got_shape = format_tensor_shape(meta->shape);
+    std::fprintf(stderr, "[Loom][DFly2] Invalid sink shape for %s: got %s, expected [%d]\n",
+                 name.c_str(), got_shape.c_str(), expected_heads);
     return LOOM_ERR_IO;
   }
   if (meta->dtype == SafetensorDType::kF32) {

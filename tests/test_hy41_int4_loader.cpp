@@ -133,6 +133,13 @@ void check_device(const SafetensorsLoader& loader) {
   CHECK(cache.promote_explicit(1, 3, loader, stream));
   CHECK(cache.lookup_readonly(1, 3, &view));
   verify();
+  /* Partial-tail INT4-g128 cache regrowth: non-chunk-aligned 20 = 16 + 4 slots. */
+  CHECK(cache.init(42, 4, 256, 256, 41 * 4, nullptr, 20, 0, kFormat));
+  CHECK(cache.capacity_slots() == 20 && cache.num_chunks() == 2);
+  CHECK(cache.shrink_by_bytes(kSlot, stream) == 4 * kSlot);
+  CHECK(cache.capacity_slots() == 16 && cache.num_chunks() == 1);
+  CHECK(cache.grow_by_bytes(4 * kSlot, 20) == 4);
+  CHECK(cache.capacity_slots() == 20 && cache.num_chunks() == 2);
   CHECK(loom_cuda_stream_destroy(stream) == 0);
 }
 
@@ -150,7 +157,27 @@ void check_experts(const Fixture& f, const SafetensorsLoader& loader, bool tiere
   }
   loom::Hy4Config cfg{};
   cfg.routed_expert_hidden_size = cfg.moe_intermediate_size = 256;
+  cfg.n_routed_experts = 4;
+  cfg.is_dense_mlp_layer.assign(42, false);
+  cfg.is_dense_mlp_layer[0] = true;
   CHECK(cfg.validate_routed_experts(loader) == LOOM_OK);
+  // Missing expert in an active MoE layer, excess expert ID, non-positive count, or missing later layer must fail.
+  cfg.n_routed_experts = 5;
+  CHECK(cfg.validate_routed_experts(loader) == LOOM_ERR_IO);
+  cfg.n_routed_experts = 3; // fixture has experts 0..3 -> E3 exceeds n_routed_experts
+  CHECK(cfg.validate_routed_experts(loader) == LOOM_ERR_IO);
+  cfg.n_routed_experts = 0;
+  CHECK(cfg.validate_routed_experts(loader) == LOOM_ERR_IO);
+  cfg.n_routed_experts = 4;
+  cfg.num_hidden_layers = 43;
+  cfg.is_dense_mlp_layer.assign(43, false);
+  cfg.is_dense_mlp_layer[0] = true;
+  CHECK(cfg.validate_routed_experts(loader, 42) == LOOM_OK);
+  CHECK(cfg.validate_routed_experts(loader, 0) == LOOM_ERR_IO);
+  cfg.num_hidden_layers = 42;
+  cfg.is_dense_mlp_layer.assign(42, false);
+  CHECK(cfg.validate_routed_experts(loader) == LOOM_ERR_IO);
+  cfg.is_dense_mlp_layer[0] = true;
   cfg.moe_intermediate_size = 128;
   CHECK(cfg.validate_routed_experts(loader) == LOOM_ERR_IO);
   if (!tiered) {
@@ -212,6 +239,58 @@ void check_bf16_matrix() {
   CHECK(!meta.is_bf16_matrix());
   meta.shape = {128, 128};
   CHECK(!meta.is_bf16_matrix());
+}
+
+void check_mlp_triplet_validation() {
+  loom::Hy4Config cfg{};
+  cfg.hidden_size = 256;
+  cfg.intermediate_size = 512;
+  cfg.moe_intermediate_size = 384;
+
+  auto make_lin = [](int32_t out_n, int32_t in_k) {
+    loom::DenseLinearWeight w{};
+    w.out_n = out_n;
+    w.in_k = in_k;
+    return w;
+  };
+  auto make_nv = [](void* sentinel, int32_t out_n, int32_t in_k) {
+    loom::Nvfp4GpuWeight w{};
+    w.weight.bind_borrowed(sentinel, 0, 16);
+    w.out_n = out_n;
+    w.in_k = in_k;
+    return w;
+  };
+
+  uint8_t dummy = 0;
+  loom::Nvfp4GpuWeight empty_nv{};
+  loom::DenseLinearWeight empty_lin{};
+
+  /* Valid dense BF16/FP8 triplet & valid shared auto-width triplet (exp_i = -1). */
+  CHECK(cfg.validate_mlp_triplet(0, empty_nv, empty_nv, empty_nv,
+                                 make_lin(512, 256), make_lin(512, 256), make_lin(256, 512),
+                                 cfg.intermediate_size, "dense") == LOOM_OK);
+  CHECK(cfg.validate_mlp_triplet(1, empty_nv, empty_nv, empty_nv,
+                                 make_lin(384, 256), make_lin(384, 256), make_lin(256, 384),
+                                 -1, "shared") == LOOM_OK);
+  /* Valid NVFP4 triplet. */
+  CHECK(cfg.validate_mlp_triplet(0, make_nv(&dummy, 512, 256), make_nv(&dummy, 512, 256), make_nv(&dummy, 256, 512),
+                                 empty_lin, empty_lin, empty_lin,
+                                 cfg.intermediate_size, "dense") == LOOM_OK);
+  /* Reject mixed NVFP4 / dense formats. */
+  CHECK(cfg.validate_mlp_triplet(0, make_nv(&dummy, 512, 256), empty_nv, make_nv(&dummy, 256, 512),
+                                 empty_lin, make_lin(512, 256), empty_lin,
+                                 cfg.intermediate_size, "dense") == LOOM_ERR_IO);
+  /* Reject out-of-range shared intermediate width (> max(intermediate_size, moe_intermediate_size)). */
+  CHECK(cfg.validate_mlp_triplet(1, empty_nv, empty_nv, empty_nv,
+                                 make_lin(640, 256), make_lin(640, 256), make_lin(256, 640),
+                                 -1, "shared") == LOOM_ERR_IO);
+  /* Reject transposed down_proj & mismatched up_proj. */
+  CHECK(cfg.validate_mlp_triplet(0, empty_nv, empty_nv, empty_nv,
+                                 make_lin(512, 256), make_lin(512, 256), make_lin(512, 256),
+                                 cfg.intermediate_size, "dense") == LOOM_ERR_IO);
+  CHECK(cfg.validate_mlp_triplet(1, empty_nv, empty_nv, empty_nv,
+                                 make_lin(384, 256), make_lin(256, 256), make_lin(256, 384),
+                                 -1, "shared") == LOOM_ERR_IO);
 }
 
 void check_variants(const fs::path& dir) {
@@ -329,6 +408,18 @@ void check_variants(const fs::path& dir) {
   CHECK(loader.load_directory(dir.string(), opts) == LOOM_OK);
   CHECK(loader.is_experts_l3_tiered() && loader.stats().expert_quant_format == ExpertQuantFormat::kMxfp4);
   CHECK(cfg.validate_routed_experts(loader) == LOOM_ERR_UNSUPPORTED_MODEL);
+
+  // Full MoE checkpoint missing routed experts or invalid n_routed_experts<=0 must fail; dense-only partial loads pass.
+  SafetensorsLoader empty_loader;
+  loom::Hy4Config moe_cfg{};
+  moe_cfg.num_hidden_layers = 2;
+  moe_cfg.n_routed_experts = 4;
+  moe_cfg.is_dense_mlp_layer = {true, false};
+  CHECK(moe_cfg.validate_routed_experts(empty_loader, 2) == LOOM_ERR_IO);
+  CHECK(moe_cfg.validate_routed_experts(empty_loader, 1) == LOOM_OK);
+  moe_cfg.n_routed_experts = 0;
+  CHECK(moe_cfg.validate_routed_experts(empty_loader, 2) == LOOM_ERR_IO);
+  CHECK(moe_cfg.validate_routed_experts(empty_loader, 1) == LOOM_OK);
 }
 
 void check_engram(const Fixture& f, const SafetensorsLoader& loader) {
@@ -438,6 +529,7 @@ int main() {
     if (!tiered) check_engram(f, loader);
   }
   check_bf16_matrix();
+  check_mlp_triplet_validation();
   check_variants(dir / "variants");
   fs::remove_all(dir);
   std::puts("Hy4.1 INT4 loader, Shuttle, cache and BF16 Engram passed");

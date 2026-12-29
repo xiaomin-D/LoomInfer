@@ -331,11 +331,19 @@ class DFly2Drafter {
                               LayerGpu& dst,
                               StagingGuard& staging,
                               bool quantize_fp8);
+  LoomStatus upload_bf16_1d(const SafetensorsLoader& loader,
+                            const std::string& name,
+                            Buf& dst,
+                            int32_t expected_len,
+                            bool required = true);
   LoomStatus upload_tensor(const SafetensorsLoader& loader,
                            const std::string& name,
                            Buf& dst,
                            bool required = true);
-  LoomStatus upload_sink_f32(const SafetensorsLoader& loader, const std::string& name, Buf& dst);
+  LoomStatus upload_sink_f32(const SafetensorsLoader& loader,
+                             const std::string& name,
+                             Buf& dst,
+                             int32_t expected_heads);
   void clear_layers();
 
   bool loaded_ = false;

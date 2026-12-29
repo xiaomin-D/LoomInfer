@@ -31,9 +31,9 @@
 
 **LoomInfer** is a Rust and C++20 inference engine (with zero Python runtime dependency) built to run large mixture-of-experts (MoE) models locally—even when checkpoints far exceed GPU memory.
 
-- **Up to 748B MoE & 30B Dense on Consumer Hardware** — Runs **DeepSeek-V4.1-Flash (748B, with 48–128 GB RAM + NVMe)**, **Hy4.1-Flash-INT4 / Hy4-Flash (220B)**, **Qwen4-35B**, and **Muse Glimmer 1.5 (30B dense)** directly from unmodified safetensors (zero conversion), with built-in speculative decoding.
+- **Up to 748B MoE & 30B Dense on Consumer Hardware** — Runs **DeepSeek-V4.1-Flash (748B, 48–128 GB RAM + NVMe)**, **Hy4.1-Flash-INT4 (110–128 GB RAM + NVMe)**, **Hy4-Flash-NVFP4 (220B, 32–128 GB RAM + NVMe)**, **Qwen4-35B**, and **Muse Glimmer 1.5 (30B dense)** directly from unmodified safetensors (zero conversion), with built-in speculative decoding.
 - **3-Tier Memory Paging (`ShuttlePaging`)** — Streams MoE experts, KV cache, and large lookup tables across VRAM, RAM, and NVMe (or Apple UMA + NVMe).
-- **Long Context (Qwen4 up to 1M Tokens)** — Tested to **1,048,576 tokens** on Qwen4 (525K on Hy4, 64K on DeepSeek); Direct I/O (`O_DIRECT` / `F_NOCACHE`) avoids OS page-cache bloat while streaming weights.
+- **Long Context (Qwen4 up to 1M Tokens)** — Tested to **1,048,576 tokens** on Qwen4 (525K on Hy4-Flash-NVFP4, 64K on DeepSeek); Direct I/O (`O_DIRECT` / `F_NOCACHE`) avoids OS page-cache bloat while streaming weights.
 - **Custom CUDA SM120 & Metal 4 Kernels** — Hand-tuned Blackwell Tensor Core kernels (with CUDA Graphs) and zero-copy Metal 4 shaders behind a pure-C11 ABI.
 - **Prebuilt Agent Server** — Relocatable Rust server exposing compatible OpenAI (`Chat`, `Responses`) and Anthropic (`Messages`) endpoints with tool calling and JSON Schema decoding.
 
@@ -58,6 +58,8 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"Qwen4-35B-A3B-NVFP4","messages":[{"role":"user","content":"Hello!"}],"max_tokens":128}'
 ```
 
+For an always-on server, add [`--idle-timeout-secs 300`](docs/CLI_AND_API.md#keep-the-http-server-running-between-sessions) to unload the model after five idle minutes. The next inference request waits for it to reload. Graceful shutdown waits for any in-flight cold reload to finish.
+
 Relocatable tarballs (`bin/loom-server` + bundled shared libraries) are also published on [GitHub Releases](https://github.com/xiaomin-D/LoomInfer/releases). See the [First Request Guide](docs/FIRST_REQUEST.md) for health checks and troubleshooting.
 
 ---
@@ -72,7 +74,7 @@ Relocatable tarballs (`bin/loom-server` + bundled shared libraries) are also pub
 | **`Muse-Glimmer-1.5-30B-NVFP4`** *(30B dense)* | ~16.2 GB* | RTX 5090 (32 GB) · M5 Pro (48 GB) | Official (`meta-models`, Apache-2.0) | [HF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) |
 | **`Muse-Glimmer-1.5-30B-NVFP4-assistant`** *(opt.)* | ~1.7 GB | +1.6 GiB GPU (auto-detected sibling dir) | Official drafter (`meta-models`, Apache-2.0) | [HF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) |
 | **`Hy4.1-Flash-INT4`** *(official INT4)* | ~215 GB | RTX 5090 (32 GB; 16 GB VRAM + 48 GB RAM sim.) + 110–128 GB RAM + NVMe | Official (`Tencent-Hunyuan`, Tencent Hy License) | [ModelScope](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash-INT4) |
-| **`Hy4-Flash-NVFP4`** *(220B)* | ~145 GB | RTX 5090 (32 GB; 8–16 GB sim.) + 32–128 GB RAM | Community ModelOpt (`atakans`, Tencent Hy 1.0) | [HF](https://huggingface.co/atakans/Hy4-flash-NVFP4) |
+| **`Hy4-Flash-NVFP4`** *(220B)* | ~145 GB | RTX 5090 (32 GB; 8–16 GB sim.) + 32–128 GB RAM + NVMe | Community ModelOpt (`atakans`, Tencent Hy 1.0) | [HF](https://huggingface.co/atakans/Hy4-flash-NVFP4) |
 | **`DeepSeek-V4.1-Flash`** *(748B)* | ~510 GB | RTX 5090 (32 GB; 14.5 GB sim.) + 48–128 GB RAM + NVMe | Official (`deepseek-ai`, MIT) | [HF](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) · [ModelScope](https://modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214) |
 
 \* Qwen4 checkpoints include unmodified BF16 vision-tower weights (`~0.83 GiB`, loaded in Host RAM with `0 B` permanent GPU VRAM for native multimodal image inputs on both CUDA and Apple Metal 4; skipped when `LOOM_QWEN4_VISION=0`), plus BF16 dense layers and FP8 per-layer embeddings (~19.5 GiB). Muse Glimmer 1.5 checkpoints include vision-tower weights that are always skipped (multimodal image input is not currently supported). Weights are distributed separately under their own licenses.
