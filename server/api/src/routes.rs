@@ -401,6 +401,7 @@ pub fn clamp_max_tokens_to_context(
 /// and current tracing span inside the blocking closure so dropping the HTTP future never
 /// releases capacity before the blocking thread exits.
 async fn run_blocking_with_leases<F, T>(
+    op_name: &'static str,
     concurrency_permit: tokio::sync::OwnedSemaphorePermit,
     queue_permit: Option<Arc<ByteLease>>,
     work: F,
@@ -418,8 +419,8 @@ where
     })
     .await
     .map_err(|e| {
-        tracing::error!(error = %e, "image blocking worker failed");
-        VisionError::Internal("image worker failed unexpectedly".to_string())
+        tracing::error!(op = op_name, error = %e, "blocking image worker failed");
+        VisionError::Internal(format!("{op_name} worker failed unexpectedly"))
     })
 }
 
@@ -445,11 +446,13 @@ async fn encode_multimodal_chat_prompt(
         }
         let decode_permit = ctx.vision_pool.acquire_decode_permit().await?;
         let pool = ctx.vision_pool.clone();
-        let decoded =
-            run_blocking_with_leases(decode_permit, Some(Arc::clone(queue_permit)), move || {
-                decode_all_images_with_pool(&raw_images, &vision_cfg, Some(&pool))
-            })
-            .await??;
+        let decoded = run_blocking_with_leases(
+            "image decode",
+            decode_permit,
+            Some(Arc::clone(queue_permit)),
+            move || decode_all_images_with_pool(&raw_images, &vision_cfg, Some(&pool)),
+        )
+        .await??;
         splice_vision_prompt_tokens(&formatted, tok, decoded, &vision_cfg, sentinel_prefix)?
     };
     validate_prompt_tokens(&tokens, &ctx.worker.capabilities())?;
@@ -474,10 +477,11 @@ async fn count_chat_prompt_tokens_header_only(
         return Err(ProtocolError::invalid("active model does not support image inputs").into());
     }
     let inspect_permit = ctx.vision_pool.acquire_header_inspect_permit().await?;
-    let token_counts = run_blocking_with_leases(inspect_permit, None, move || {
-        inspect_all_image_token_counts(&raw_images, &vision_cfg)
-    })
-    .await??;
+    let token_counts =
+        run_blocking_with_leases("image header inspection", inspect_permit, None, move || {
+            inspect_all_image_token_counts(&raw_images, &vision_cfg)
+        })
+        .await??;
     let (tokens, _) =
         splice_vision_token_counts(&formatted, tok, &token_counts, &vision_cfg, sentinel_prefix)?;
     Ok(tokens.len())
@@ -2871,7 +2875,12 @@ mod tests {
         //   Turn 2: previous_response_id + text only -> MUST replay Turn 1's image (1 image)!
         //   Turn 3: previous_response_id + 1 new image -> MUST carry BOTH images (2 images)!
         let responder = std::thread::spawn(move || {
-            for (seq_id, expected_imgs) in [(20u64, 1usize), (21u64, 1usize), (22u64, 2usize)] {
+            for (seq_id, expected_imgs) in [
+                (20u64, 1usize),
+                (21u64, 1usize),
+                (22u64, 2usize),
+                (23u64, 1usize),
+            ] {
                 let EngineCmd::Submit { params, reply, .. } = cmd_rx.recv().unwrap() else {
                     panic!("expected Submit");
                 };
@@ -2956,12 +2965,25 @@ mod tests {
             .oneshot(json_post(
                 "/v1/responses",
                 &format!(
-                    r#"{{"model":"loom-test","store":true,"previous_response_id":"{resp2_id}","input":[{{"role":"user","content":[{{"type":"input_text","text":"compare with this"}},{{"type":"input_image","image_url":"{data_url}"}}]}}]}}"#
+                    r#"{{"model":"loom-test","store":true,"previous_response_id":"{resp2_id}","input":[{{"role":"user","content":[{{"type":"input_text","text":"compare with this"}},{{"type":"input_image","image_url":"{data_url}","detail":"original"}}]}}]}}"#
                 ),
             ))
             .await
             .unwrap();
         assert_eq!(r3.status(), StatusCode::OK);
+
+        // Wire validation: accept `"original"` on `/v1/chat/completions` too!
+        let r_orig_detail = app
+            .clone()
+            .oneshot(json_post(
+                "/v1/chat/completions",
+                &format!(
+                    r#"{{"model":"loom-test","messages":[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"{data_url}","detail":"original"}}}}]}}]}}"#
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r_orig_detail.status(), StatusCode::OK);
 
         responder.join().unwrap();
         assert_eq!(ctx.vision_pool.active_rgb_bytes(), 0);
@@ -3037,6 +3059,7 @@ mod tests {
             let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
 
             let task = tokio::spawn(run_blocking_with_leases(
+                "image decode",
                 d_permit,
                 Some(Arc::clone(&q_lease)),
                 move || {
@@ -3057,25 +3080,20 @@ mod tests {
             assert_eq!(worker_cancel.pending_queue_len(), 1);
             assert_eq!(pool_cancel.available_decode_permits(), 0);
 
-            // Releasing the blocking closure frees both leases cleanly.
+            // Releasing the blocking closure frees `_queue_permit` before `_concurrency_permit`
+            // (reverse local drop order), so re-acquiring the decode permit deterministically
+            // synchronizes with both leases being released.
             release_tx.send(()).unwrap();
             tokio::task::spawn_blocking(move || done_rx.recv().unwrap())
                 .await
                 .unwrap();
-            // Wait briefly for the closure frame's drop glue after `done_tx.send(())`.
-            for _ in 0..50 {
-                if worker_cancel.pending_queue_len() == 0
-                    && pool_cancel.available_decode_permits() == 1
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            let reacquired = pool_cancel.acquire_decode_permit().await.unwrap();
             assert_eq!(worker_cancel.pending_queue_len(), 0);
+            drop(reacquired);
             assert_eq!(pool_cancel.available_decode_permits(), 1);
         }
 
-        // Wire validation: accept `"original"`, reject invalid `detail` values and non-standard `InputImage.url` alias.
+        // Wire validation: reject invalid `detail` values and non-standard `InputImage.url` alias.
         let r_bad_detail = app
             .clone()
             .oneshot(json_post(
