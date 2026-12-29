@@ -8,6 +8,10 @@
 //! - Stop-sequence matches and client disconnects flow back over an unbounded feedback
 //!   channel so GPU work cancels promptly with zero extra-token leaks.
 
+mod residency;
+pub use residency::{ModelResidency, ModelState};
+use residency::{ModelSlot, WorkerSnapshot};
+
 use loom_ffi::{
     EngineInitConfig, LoomEffectiveConfig, LoomEngine, LoomError, LoomModelCapabilities,
     LoomStatus, LoomTelemetrySnapshot, LoomTokenLogprob, PrefixRetention, UnifiedSeqInput,
@@ -35,6 +39,8 @@ pub enum WorkerError {
     ShutDown,
     ClosedBeforeAccept,
     NotRunning,
+    ReloadFailed,
+    RestartRequired,
     InvalidRequest(String),
 }
 
@@ -46,6 +52,10 @@ impl fmt::Display for WorkerError {
                 f.write_str("engine worker closed before accepting request")
             }
             Self::NotRunning => f.write_str("engine worker thread is not running"),
+            Self::ReloadFailed => f.write_str("model reload failed; retry or check the server log"),
+            Self::RestartRequired => {
+                f.write_str("model capabilities or effective settings changed; restart the server")
+            }
             Self::InvalidRequest(msg) => f.write_str(msg),
         }
     }
@@ -125,7 +135,7 @@ pub struct WorkerHandle {
     tokenizer: Arc<Tokenizer>,
     dummy_weights: bool,
     alive: Arc<AtomicBool>,
-    cached_metrics: Arc<RwLock<(LoomTelemetrySnapshot, SchedulerStats)>>,
+    cached_metrics: Arc<RwLock<WorkerSnapshot>>,
 }
 
 impl WorkerHandle {
@@ -173,12 +183,19 @@ impl WorkerHandle {
             tokenizer: Arc::new(Tokenizer::dummy()),
             dummy_weights: true,
             alive: Arc::new(AtomicBool::new(true)),
-            cached_metrics: Arc::new(RwLock::new((
-                LoomTelemetrySnapshot::default(),
-                SchedulerStats::default(),
-            ))),
+            cached_metrics: Arc::new(RwLock::new(WorkerSnapshot::default())),
         };
         (handle, rx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_residency_for_test(&self, residency: ModelResidency) {
+        self.cached_metrics.write().unwrap().residency = residency;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_exited_for_test(&self) {
+        self.alive.store(false, Ordering::Release);
     }
 
     pub async fn submit(
@@ -239,7 +256,19 @@ impl WorkerHandle {
 
     /// Always-available lock-only snapshot of the latest engine telemetry & scheduler stats.
     pub fn cached_metrics(&self) -> (LoomTelemetrySnapshot, SchedulerStats) {
-        self.cached_metrics.read().map(|g| *g).unwrap_or_default()
+        let snap = self.snapshot();
+        (snap.telem, snap.stats)
+    }
+
+    pub(crate) fn snapshot(&self) -> WorkerSnapshot {
+        *self
+            .cached_metrics
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn residency(&self) -> ModelResidency {
+        self.snapshot().residency
     }
 
     pub fn shutdown(&self) {
@@ -832,11 +861,13 @@ fn process_postproc_emit(
 
 /// Spawn the dedicated engine worker thread plus its async output post-processor thread.
 /// `LoomEngine::init` runs inside `loom-engine-worker` so GPU context affinity lives on one thread.
+/// A zero `idle_timeout_secs` keeps the engine loaded for the entire process lifetime.
 pub fn spawn_engine_worker(
     init_cfg: EngineInitConfig,
     tokenizer: Arc<Tokenizer>,
     cli_draft_k: Option<u32>,
     prefill_chunk_size: usize,
+    idle_timeout_secs: u64,
 ) -> Result<(WorkerHandle, JoinHandle<()>), LoomError> {
     let dummy_weights = init_cfg.dummy_weights;
     let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCmd>();
@@ -845,10 +876,7 @@ pub fn spawn_engine_worker(
     let tok_worker = Arc::clone(&tokenizer);
     let alive = Arc::new(AtomicBool::new(false));
     let alive_worker = Arc::clone(&alive);
-    let cached_metrics = Arc::new(RwLock::new((
-        LoomTelemetrySnapshot::default(),
-        SchedulerStats::default(),
-    )));
+    let cached_metrics = Arc::new(RwLock::new(WorkerSnapshot::default()));
     let cached_metrics_worker = Arc::clone(&cached_metrics);
 
     let join = thread::Builder::new()
@@ -869,7 +897,8 @@ pub fn spawn_engine_worker(
                     .unwrap_or_else(|e| e.into_inner())
             };
 
-            let mut engine = match LoomEngine::init(init_cfg) {
+            let started = Instant::now();
+            let mut engine = match LoomEngine::init(init_cfg.clone()) {
                 Ok(e) => e,
                 Err(err) => {
                     let _ = init_tx.send(Err(err));
@@ -910,8 +939,6 @@ pub fn spawn_engine_worker(
                 Some(k) => k.min(caps.max_draft_k),
                 None => caps.max_draft_k,
             };
-            alive_worker.store(true, Ordering::Release);
-            let _ = init_tx.send(Ok((caps, effective_cfg, effective_max_k)));
 
             let mut scheduler = Scheduler::with_default_draft_k(
                 max_active,
@@ -921,8 +948,24 @@ pub fn spawn_engine_worker(
             );
             refresh_cached_metrics(&mut engine, &scheduler, &cached_metrics_worker);
 
+            {
+                let mut snapshot = cached_metrics_worker.write().unwrap_or_else(|e| e.into_inner());
+                snapshot.residency.idle_timeout_secs = idle_timeout_secs;
+                snapshot.loaded(started);
+            }
+            let mut slot = ModelSlot {
+                live: Some(engine),
+                config: init_cfg,
+                caps,
+                effective: effective_cfg,
+                timeout: Duration::from_secs(idle_timeout_secs),
+                pending: VecDeque::new(),
+            };
+            alive_worker.store(true, Ordering::Release);
+            let _ = init_tx.send(Ok((caps, effective_cfg, effective_max_k)));
+
             run_worker_loop(
-                &mut engine,
+                &mut slot,
                 &mut scheduler,
                 &tok_worker,
                 &cmd_rx,
@@ -939,12 +982,14 @@ pub fn spawn_engine_worker(
             }
 
             scheduler.cancel_all();
-            for rel in scheduler.drain_releases() {
-                if let Err(err) = engine.release_seq(rel.seq_id, PrefixRetention::Drop) {
-                    tracing::warn!(seq_id = rel.seq_id, error = %err, "release_seq failed during shutdown");
+            if let Some(mut engine) = slot.live {
+                for rel in scheduler.drain_releases() {
+                    if let Err(err) = engine.release_seq(rel.seq_id, PrefixRetention::Drop) {
+                        tracing::warn!(seq_id = rel.seq_id, error = %err, "release_seq failed during shutdown");
+                    }
                 }
+                engine.shutdown();
             }
-            engine.shutdown();
         })
         .map_err(|e| {
             LoomError::new(
@@ -975,22 +1020,12 @@ pub fn spawn_engine_worker(
 fn refresh_cached_metrics(
     engine: &mut LoomEngine,
     scheduler: &Scheduler,
-    cached_metrics: &Arc<RwLock<(LoomTelemetrySnapshot, SchedulerStats)>>,
+    cached_metrics: &Arc<RwLock<WorkerSnapshot>>,
 ) {
-    let stats = scheduler.stats();
-    match engine.telemetry() {
-        Ok(telem) => {
-            if let Ok(mut g) = cached_metrics.write() {
-                *g = (telem, stats);
-            }
-        }
-        Err(err) => {
-            tracing::warn!(error = %err, "engine.telemetry() failed; retaining previous telemetry snapshot");
-            if let Ok(mut g) = cached_metrics.write() {
-                g.1 = stats;
-            }
-        }
-    }
+    let telemetry = engine.telemetry();
+    let mut snapshot = cached_metrics.write().unwrap_or_else(|e| e.into_inner());
+    snapshot.update_telemetry(telemetry);
+    snapshot.stats = scheduler.stats();
 }
 
 fn advance_constrained_tokens(
@@ -1115,17 +1150,20 @@ fn handle_cmd(
 }
 
 fn run_worker_loop(
-    engine: &mut LoomEngine,
+    slot: &mut ModelSlot,
     scheduler: &mut Scheduler,
     tokenizer: &Tokenizer,
     cmd_rx: &Receiver<EngineCmd>,
     postproc_tx: &SyncSender<PostProcMsg>,
     feedback_rx: &Receiver<PostProcFeedback>,
-    cached_metrics: &Arc<RwLock<(LoomTelemetrySnapshot, SchedulerStats)>>,
+    cached_metrics: &Arc<RwLock<WorkerSnapshot>>,
 ) {
     let mut constrained_decoders: HashMap<u64, JsonConstrainedDecoder> = HashMap::new();
-    let max_ctx_len = engine.capabilities().max_context_len;
+    let max_ctx_len = slot.caps.max_context_len;
     loop {
+        let Some(engine) = slot.live.as_mut() else {
+            return;
+        };
         drain_postproc_feedback(feedback_rx, scheduler, &mut constrained_decoders);
 
         for rel in scheduler.drain_releases() {
@@ -1142,23 +1180,24 @@ fn run_worker_loop(
 
         if scheduler.active_count() == 0 && scheduler.queued_count() == 0 {
             refresh_cached_metrics(engine, scheduler, cached_metrics);
-            match cmd_rx.recv() {
-                Ok(cmd) => {
-                    if handle_cmd(
-                        cmd,
-                        scheduler,
-                        tokenizer,
-                        postproc_tx,
-                        &mut constrained_decoders,
-                    ) {
-                        return;
-                    }
-                }
-                Err(_) => return,
+            let Some(cmd) = slot.wait_for_submit(cmd_rx, postproc_tx, cached_metrics) else {
+                return;
+            };
+            if handle_cmd(
+                cmd,
+                scheduler,
+                tokenizer,
+                postproc_tx,
+                &mut constrained_decoders,
+            ) {
+                return;
             }
         }
 
-        while let Ok(cmd) = cmd_rx.try_recv() {
+        let Some(engine) = slot.live.as_mut() else {
+            return;
+        };
+        while let Some(cmd) = slot.pending.pop_front().or_else(|| cmd_rx.try_recv().ok()) {
             if handle_cmd(
                 cmd,
                 scheduler,
@@ -2010,6 +2049,67 @@ mod tests {
     }
 
     #[test]
+    fn idle_worker_survives_missing_config_then_reloads_and_shuts_down_asleep() {
+        let path = std::env::temp_dir().join(format!(
+            "loom-idle-{}-{}.toml",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, "[engine]\n").unwrap();
+        let init = EngineInitConfig {
+            config_toml_path: Some(path.to_string_lossy().into_owned()),
+            ..EngineInitConfig::dummy(2)
+        };
+        let (worker, join) =
+            spawn_engine_worker(init, Arc::new(Tokenizer::dummy()), Some(0), 64, 1).unwrap();
+        let wait_for_sleep = || {
+            let started = Instant::now();
+            while worker.residency().model_state != ModelState::Unloaded {
+                assert!(started.elapsed() < Duration::from_secs(10));
+                worker.cancel(u64::MAX);
+                assert!(worker.metrics().is_ok());
+                thread::sleep(Duration::from_millis(25));
+            }
+        };
+        wait_for_sleep();
+        std::fs::remove_file(&path).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let submit = || worker.submit(RequestParams::new(vec![1, 2, 3], 2), true);
+        assert!(matches!(
+            rt.block_on(submit()),
+            Err(WorkerError::ReloadFailed)
+        ));
+        assert!(worker.is_alive());
+        assert_eq!(worker.residency().model_state, ModelState::LoadFailed);
+        assert_eq!(worker.residency().load_count, 1);
+
+        std::fs::write(&path, "[engine]\n").unwrap();
+        let mut reply = rt.block_on(submit()).unwrap();
+        let mut finished = false;
+        while let Some(event) = reply.events.blocking_recv() {
+            if matches!(event, StreamEvent::Finished { .. }) {
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished);
+        assert_eq!(worker.residency().load_count, 2);
+        wait_for_sleep();
+        assert_eq!(worker.cached_metrics().1.total_completed, 1);
+        worker.shutdown();
+        join.join().unwrap();
+        assert!(!worker.is_alive());
+        assert_eq!(worker.residency().load_count, 2);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn worker_end_to_end_structured_json_and_logprobs_on_dummy_engine() {
         let tok = Arc::new(Tokenizer::dummy());
         let init = EngineInitConfig {
@@ -2017,8 +2117,8 @@ mod tests {
             max_layers_override: Some(2),
             ..EngineInitConfig::default()
         };
-        let (handle, join) =
-            spawn_engine_worker(init, Arc::clone(&tok), Some(0), 64).expect("spawn dummy worker");
+        let (handle, join) = spawn_engine_worker(init, Arc::clone(&tok), Some(0), 64, 0)
+            .expect("spawn dummy worker");
 
         let schema_json: serde_json::Value = serde_json::from_str(
             r#"{

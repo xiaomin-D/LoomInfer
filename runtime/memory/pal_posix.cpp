@@ -419,15 +419,57 @@ void free_hugepages_2mb(void* ptr, size_t bytes) {
   ::munmap(ptr, aligned);
 }
 
+bool get_current_thread_affinity(std::vector<uint32_t>& out_os_cores) {
+  out_os_cores.clear();
+#if defined(__linux__)
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  if (::pthread_getaffinity_np(::pthread_self(), sizeof(cpu_set_t), &set) != 0) {
+    return false;
+  }
+  for (int c = 0; c < CPU_SETSIZE; ++c) {
+    if (CPU_ISSET(c, &set)) {
+      out_os_cores.push_back(static_cast<uint32_t>(c));
+    }
+  }
+  return !out_os_cores.empty();
+#else
+  return false;
+#endif
+}
+
+bool set_current_thread_affinity(const std::vector<uint32_t>& os_cores) {
+#if defined(__linux__)
+  if (os_cores.empty()) {
+    return false;
+  }
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  for (uint32_t c : os_cores) {
+    if (c >= static_cast<uint32_t>(CPU_SETSIZE)) {
+      return false;
+    }
+    CPU_SET(c, &set);
+  }
+  return ::pthread_setaffinity_np(::pthread_self(), sizeof(cpu_set_t), &set) == 0;
+#else
+  (void)os_cores;
+  return false;
+#endif
+}
+
 bool pin_current_thread_to_core(uint32_t os_core_id) {
 #if defined(__linux__)
+  if (os_core_id >= static_cast<uint32_t>(CPU_SETSIZE)) {
+    return false;
+  }
   cpu_set_t set;
   CPU_ZERO(&set);
   CPU_SET(os_core_id, &set);
   return ::pthread_setaffinity_np(::pthread_self(), sizeof(cpu_set_t), &set) == 0;
 #else
   (void)os_core_id;
-  return true;
+  return false;
 #endif
 }
 

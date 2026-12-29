@@ -260,6 +260,15 @@ struct RawCliArgs {
     #[arg(long = "max-connections", value_name = "N", default_value_t = 256)]
     max_connections: usize,
 
+    /// Unload the model after N idle seconds and reload on inference (0 disables, max 31536000)
+    #[arg(
+        long = "idle-timeout-secs",
+        value_name = "N",
+        default_value_t = 0,
+        value_parser = clap::value_parser!(u64).range(..=31_536_000)
+    )]
+    idle_timeout_secs: u64,
+
     /// Bind address
     #[arg(long = "host", value_name = "ADDR", default_value = "127.0.0.1", value_parser = parse_non_empty)]
     host: String,
@@ -402,6 +411,7 @@ pub struct CliConfig {
     pub ram_budget_gib: Option<f64>,
     pub prefill_chunk_size: usize,
     pub max_connections: usize,
+    pub idle_timeout_secs: u64,
     pub host: String,
     pub port: u16,
     pub log_format: LogFormat,
@@ -484,6 +494,7 @@ impl CliConfig {
             ram_budget_gib: raw.ram_budget_gib,
             prefill_chunk_size: raw.prefill_chunk_size,
             max_connections: raw.max_connections,
+            idle_timeout_secs: raw.idle_timeout_secs,
             host: raw.host,
             port: raw.port,
             log_format: raw.log_format,
@@ -747,6 +758,29 @@ mod tests {
     }
 
     #[test]
+    fn idle_timeout_defaults_to_disabled_and_accepts_at_most_one_year() {
+        let defaults = CliConfig::parse_from_iter(["loom-server", "--dummy-weights"]).unwrap();
+        assert_eq!(defaults.idle_timeout_secs, 0);
+        let args = ["loom-server", "--dummy-weights", "--idle-timeout-secs"];
+        assert!(CliConfig::parse_from_iter(args).is_err());
+        let parse = |value| CliConfig::parse_from_iter(args.into_iter().chain([value]));
+        for (value, expected) in [("0", 0), ("1", 1), ("300", 300), ("31536000", 31_536_000)] {
+            assert_eq!(parse(value).unwrap().idle_timeout_secs, expected);
+        }
+        for value in [
+            "",
+            "-1",
+            "1.5",
+            "abc",
+            "--no-warmup",
+            "31536001",
+            "18446744073709551615",
+        ] {
+            assert!(parse(value).is_err(), "accepted timeout {value:?}");
+        }
+    }
+
+    #[test]
     fn validates_model_and_config_paths() {
         let root = unique_tmp_dir("paths");
         fs::create_dir_all(&root).unwrap();
@@ -842,6 +876,7 @@ mod tests {
             ram_budget_gib: None,
             prefill_chunk_size: 2048,
             max_connections: 256,
+            idle_timeout_secs: 0,
             host: "127.0.0.1".to_string(),
             port: 8080,
             log_format: LogFormat::Text,

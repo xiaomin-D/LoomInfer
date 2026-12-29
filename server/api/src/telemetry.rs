@@ -1287,6 +1287,8 @@ pub struct ServingInfo {
 
 #[derive(Debug, Serialize)]
 pub struct FrameworkInfo {
+    #[serde(flatten)]
+    pub residency: crate::worker::ModelResidency,
     pub engine: &'static str,
     pub version: &'static str,
     pub model: String,
@@ -1325,6 +1327,7 @@ pub struct SystemResponse {
 }
 
 pub struct SystemResponseInput<'a> {
+    pub residency: crate::worker::ModelResidency,
     pub model_id: &'a str,
     pub caps: &'a LoomModelCapabilities,
     pub dummy_weights: bool,
@@ -1340,6 +1343,7 @@ pub struct SystemResponseInput<'a> {
 
 pub fn build_system_response(input: SystemResponseInput<'_>) -> SystemResponse {
     let SystemResponseInput {
+        residency,
         model_id,
         caps,
         dummy_weights,
@@ -1380,6 +1384,7 @@ pub fn build_system_response(input: SystemResponseInput<'_>) -> SystemResponse {
         timestamp: now,
         uptime_secs,
         framework: FrameworkInfo {
+            residency,
             engine: "Loom",
             version: env!("CARGO_PKG_VERSION"),
             model: model_id.to_string(),

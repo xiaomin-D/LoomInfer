@@ -118,14 +118,19 @@ async fn main() {
 
     let model_id = cli.resolve_served_model_id();
     let init_cfg = cli.to_engine_init_config();
-    let (worker, worker_join) =
-        match spawn_engine_worker(init_cfg, tokenizer, cli.draft_k, cli.prefill_chunk_size) {
-            Ok(w) => w,
-            Err(err) => {
-                tracing::error!(error = %err, "failed to initialize LoomEngine");
-                process::exit(1);
-            }
-        };
+    let (worker, worker_join) = match spawn_engine_worker(
+        init_cfg,
+        tokenizer,
+        cli.draft_k,
+        cli.prefill_chunk_size,
+        cli.idle_timeout_secs,
+    ) {
+        Ok(w) => w,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to initialize LoomEngine");
+            process::exit(1);
+        }
+    };
 
     let caps = worker.capabilities();
     let effective_cfg = worker.effective_config();
@@ -158,6 +163,7 @@ async fn main() {
         draft_k = runtime_meta.effective_draft_k,
         draft_mode = runtime_meta.draft_mode,
         max_connections = cli.max_connections,
+        idle_timeout_secs = cli.idle_timeout_secs,
         auth = ctx.api_key.is_some(),
         dummy_weights = cli.dummy_weights,
         "loom-server ready"
@@ -192,6 +198,7 @@ async fn main() {
     // Shut down the GPU engine worker before the background hardware probe so a
     // slow probe subprocess cannot delay or block clean GPU teardown.
     worker.shutdown();
+    // Joining waits for any synchronous cold reload already in progress.
     if worker_join.join().is_err() {
         tracing::error!("engine worker thread panicked during shutdown");
     }
