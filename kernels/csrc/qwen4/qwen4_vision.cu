@@ -551,10 +551,25 @@ int32_t loom_dev_qsa_qkv_prep_mrope_bf16(void* stream, const LoomQkvPrepMropeDes
       d->mrope_s1 < 0 || d->mrope_s2 < 0 || d->idx_q_dim < 0 || d->idx_d < 0) {
     return -1;
   }
+  const uint64_t idx_qk64 = static_cast<uint64_t>(d->idx_q_dim) + static_cast<uint64_t>(d->idx_d);
+  const uint64_t qg_dim64 =
+      2ULL * static_cast<uint64_t>(d->num_q_heads) * static_cast<uint64_t>(d->head_dim);
+  const uint64_t kv2_dim64 =
+      2ULL * static_cast<uint64_t>(d->num_kv_heads) * static_cast<uint64_t>(d->head_dim);
+  if (idx_qk64 > static_cast<uint64_t>(INT32_MAX) ||
+      qg_dim64 > static_cast<uint64_t>(INT32_MAX) ||
+      kv2_dim64 > static_cast<uint64_t>(INT32_MAX) ||
+      qg_dim64 + kv2_dim64 + idx_qk64 > static_cast<uint64_t>(INT32_MAX)) {
+    return -1;
+  }
+  const uint64_t idx_blks64 = (idx_qk64 > 0) ? ((idx_qk64 + 255ULL) / 256ULL) : 0ULL;
+  const uint64_t grid_x64 = static_cast<uint64_t>(d->num_q_heads) +
+                            2ULL * static_cast<uint64_t>(d->num_kv_heads) + idx_blks64;
+  if (grid_x64 == 0 || grid_x64 > static_cast<uint64_t>(INT32_MAX)) {
+    return -1;
+  }
   if (d->num_tokens == 0) return 0;
-  const int32_t idx_qk = d->idx_q_dim + d->idx_d;
-  const int32_t idx_blks = (idx_qk > 0) ? ((idx_qk + 255) / 256) : 0;
-  const dim3 grid(static_cast<uint32_t>(d->num_q_heads + 2 * d->num_kv_heads + idx_blks),
+  const dim3 grid(static_cast<uint32_t>(grid_x64),
                   static_cast<uint32_t>(d->num_tokens), 1u);
   qsa_qkv_prep_mrope_bf16_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const __nv_bfloat16*>(d->fused_bf16),

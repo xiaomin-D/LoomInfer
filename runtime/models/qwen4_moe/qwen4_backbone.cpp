@@ -434,6 +434,11 @@ LoomStatus Qwen4FlashModel::run_backbone_tokens(Qwen4SeqState& seq,
    * Uses global RecurrentStatePool (O(1) Ping-Pong swap!) + ShuttleKvPool + model-level LoomGraphRunner! */
   if (will_use_v2_pingpong(seq, T)) {
     last_step_used_v2_pingpong_ = true;
+    /* Keep the model-level V2 CUDA graph disabled when seq.has_vision(): qsa_compress_groups_paged_bf16
+     * captures scalar rope_pos_offset = seq.mrope_position_delta by value, so sharing the delta=0 graph
+     * would corrupt compressed QSA group RoPE while keying by arbitrary per-image deltas would proliferate
+     * cached graphs across image resolutions (dynamic device offset requires a LoomQsaCompressPagedDesc ABI
+     * extension left for a follow-up). Post-vision decode still uses V2 fixed-address pools + DFlash2. */
     const bool v2_graph_ok =
         cuda_graph_enabled_ && !unified_memory_ && (!experts_l1_cached_ || experts_l1_indirect_) &&
         !experts_l3_tiered_ && !profile_step && !seq.has_vision();

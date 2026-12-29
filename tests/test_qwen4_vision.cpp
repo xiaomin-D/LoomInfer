@@ -481,8 +481,12 @@ int test_gpu_kernels() {
       return 1;
     }
     std::vector<uint16_t> h_got(N * D);
-    loom_cuda_memcpy_d2h(stream, h_got.data(), d_patches.ptr, h_got.size() * 2u);
-    loom_cuda_stream_sync(stream);
+    if (!check(loom_cuda_memcpy_d2h(stream, h_got.data(), d_patches.ptr, h_got.size() * 2u) == 0 &&
+                   loom_cuda_stream_sync(stream) == 0,
+               "vit_add_pos_embed_qwen4 D2H + sync")) {
+      loom_cuda_stream_destroy(stream);
+      return 1;
+    }
 
     const int32_t merged_w = GW / M;
     for (int32_t row = 0; row < static_cast<int32_t>(N); ++row) {
@@ -534,8 +538,12 @@ int test_gpu_kernels() {
         return 1;
       }
       std::vector<uint16_t> hgot(ROWS * D);
-      loom_cuda_memcpy_d2h(stream, hgot.data(), dout.ptr, hgot.size() * 2u);
-      loom_cuda_stream_sync(stream);
+      if (!check(loom_cuda_memcpy_d2h(stream, hgot.data(), dout.ptr, hgot.size() * 2u) == 0 &&
+                     loom_cuda_stream_sync(stream) == 0,
+                 "vit_layernorm_bf16 D2H + sync")) {
+        loom_cuda_stream_destroy(stream);
+        return 1;
+      }
       for (int32_t r = 0; r < ROWS; ++r) {
         double mean = 0.0;
         for (int32_t d = 0; d < D; ++d) mean += bf16_to_f32_host(hx[static_cast<size_t>(r) * D + d]);
@@ -717,10 +725,14 @@ int test_gpu_kernels() {
       return 1;
     }
     std::vector<uint16_t> hq(N * hd), hk(N * hd), hv(N * hd);
-    loom_cuda_memcpy_d2h(stream, hq.data(), dq.ptr, hq.size() * 2u);
-    loom_cuda_memcpy_d2h(stream, hk.data(), dk.ptr, hk.size() * 2u);
-    loom_cuda_memcpy_d2h(stream, hv.data(), dv.ptr, hv.size() * 2u);
-    loom_cuda_stream_sync(stream);
+    if (!check(loom_cuda_memcpy_d2h(stream, hq.data(), dq.ptr, hq.size() * 2u) == 0 &&
+                   loom_cuda_memcpy_d2h(stream, hk.data(), dk.ptr, hk.size() * 2u) == 0 &&
+                   loom_cuda_memcpy_d2h(stream, hv.data(), dv.ptr, hv.size() * 2u) == 0 &&
+                   loom_cuda_stream_sync(stream) == 0,
+               "vit_qkv_split_rope2d_bf16 D2H + sync")) {
+      loom_cuda_stream_destroy(stream);
+      return 1;
+    }
     for (int32_t n = 0; n < N; ++n) {
       for (int32_t h = 0; h < H; ++h) {
         const size_t src_base = static_cast<size_t>(n) * 3u * hd + static_cast<size_t>(h) * D;
@@ -772,8 +784,12 @@ int test_gpu_kernels() {
       return 1;
     }
     std::vector<uint16_t> hgot(total);
-    loom_cuda_memcpy_d2h(stream, hgot.data(), dout.ptr, total * 2u);
-    loom_cuda_stream_sync(stream);
+    if (!check(loom_cuda_memcpy_d2h(stream, hgot.data(), dout.ptr, total * 2u) == 0 &&
+                   loom_cuda_stream_sync(stream) == 0,
+               "vit_bidirectional_attn_bf16 D2H + sync")) {
+      loom_cuda_stream_destroy(stream);
+      return 1;
+    }
 
     std::vector<float> scores(N);
     for (int32_t h = 0; h < H; ++h) {
@@ -831,8 +847,12 @@ int test_gpu_kernels() {
       return 1;
     }
     std::vector<uint16_t> hgot(hx.size());
-    loom_cuda_memcpy_d2h(stream, hgot.data(), dx.ptr, hgot.size() * 2u);
-    loom_cuda_stream_sync(stream);
+    if (!check(loom_cuda_memcpy_d2h(stream, hgot.data(), dx.ptr, hgot.size() * 2u) == 0 &&
+                   loom_cuda_stream_sync(stream) == 0,
+               "rope_neox_partial_mrope_bf16 D2H + sync")) {
+      loom_cuda_stream_destroy(stream);
+      return 1;
+    }
     for (int32_t t = 0; t < T; ++t) {
       for (int32_t h = 0; h < H; ++h) {
         const size_t base = (static_cast<size_t>(t) * H + h) * D;
@@ -876,9 +896,13 @@ int test_gpu_kernels() {
       return 1;
     }
     std::vector<uint16_t> h1(hx.size()), h3(hx.size());
-    loom_cuda_memcpy_d2h(stream, h1.data(), dx1.ptr, h1.size() * 2u);
-    loom_cuda_memcpy_d2h(stream, h3.data(), dx3.ptr, h3.size() * 2u);
-    loom_cuda_stream_sync(stream);
+    if (!check(loom_cuda_memcpy_d2h(stream, h1.data(), dx1.ptr, h1.size() * 2u) == 0 &&
+                   loom_cuda_memcpy_d2h(stream, h3.data(), dx3.ptr, h3.size() * 2u) == 0 &&
+                   loom_cuda_stream_sync(stream) == 0,
+               "rope 1D vs MRoPE D2H + sync")) {
+      loom_cuda_stream_destroy(stream);
+      return 1;
+    }
     if (!check(h1 == h3, "rope_neox_partial_mrope 0-ULP bit-exact parity with 1D rope")) {
       loom_cuda_stream_destroy(stream);
       return 1;
@@ -913,7 +937,11 @@ int test_gpu_kernels() {
     dv.alloc(T * KV_DIM * 2u);
     didx.alloc(T * IDX_QK * 2u);
     draw.alloc(16u * IDX_D * 2u);
-    loom_cuda_memset(stream, draw.ptr, 0, 16u * IDX_D * 2u);
+    if (!check(loom_cuda_memset(stream, draw.ptr, 0, 16u * IDX_D * 2u) == 0,
+               "qsa_qkv_prep_mrope_bf16 memset")) {
+      loom_cuda_stream_destroy(stream);
+      return 1;
+    }
 
     if (!check(call_desc(ops->qsa_qkv_prep_mrope_bf16, stream,
                          LoomQkvPrepMropeDesc{
@@ -947,13 +975,17 @@ int test_gpu_kernels() {
 
     std::vector<uint16_t> hq(T * Q_DIM), hg(T * Q_DIM), hk(T * KV_DIM), hv(T * KV_DIM), hidx(T * IDX_QK),
         hraw(16u * IDX_D);
-    loom_cuda_memcpy_d2h(stream, hq.data(), dq.ptr, hq.size() * 2u);
-    loom_cuda_memcpy_d2h(stream, hg.data(), dg.ptr, hg.size() * 2u);
-    loom_cuda_memcpy_d2h(stream, hk.data(), dk.ptr, hk.size() * 2u);
-    loom_cuda_memcpy_d2h(stream, hv.data(), dv.ptr, hv.size() * 2u);
-    loom_cuda_memcpy_d2h(stream, hidx.data(), didx.ptr, hidx.size() * 2u);
-    loom_cuda_memcpy_d2h(stream, hraw.data(), draw.ptr, hraw.size() * 2u);
-    loom_cuda_stream_sync(stream);
+    if (!check(loom_cuda_memcpy_d2h(stream, hq.data(), dq.ptr, hq.size() * 2u) == 0 &&
+                   loom_cuda_memcpy_d2h(stream, hg.data(), dg.ptr, hg.size() * 2u) == 0 &&
+                   loom_cuda_memcpy_d2h(stream, hk.data(), dk.ptr, hk.size() * 2u) == 0 &&
+                   loom_cuda_memcpy_d2h(stream, hv.data(), dv.ptr, hv.size() * 2u) == 0 &&
+                   loom_cuda_memcpy_d2h(stream, hidx.data(), didx.ptr, hidx.size() * 2u) == 0 &&
+                   loom_cuda_memcpy_d2h(stream, hraw.data(), draw.ptr, hraw.size() * 2u) == 0 &&
+                   loom_cuda_stream_sync(stream) == 0,
+               "qsa_qkv_prep_mrope_bf16 D2H + sync")) {
+      loom_cuda_stream_destroy(stream);
+      return 1;
+    }
 
     auto ref_head = [&](const uint16_t* src, const uint16_t* nw, int32_t p0, int32_t p1, int32_t p2,
                         std::vector<float>& out) {
@@ -1078,12 +1110,42 @@ int test_gpu_kernels() {
       return 1;
     }
     std::vector<uint16_t> hq1(T * Q_DIM), hk1(T * KV_DIM);
-    loom_cuda_memcpy_d2h(stream, hq1.data(), dq1.ptr, hq1.size() * 2u);
-    loom_cuda_memcpy_d2h(stream, hk1.data(), dk1.ptr, hk1.size() * 2u);
-    loom_cuda_memcpy_d2h(stream, hq.data(), dq.ptr, hq.size() * 2u);
-    loom_cuda_memcpy_d2h(stream, hk.data(), dk.ptr, hk.size() * 2u);
-    loom_cuda_stream_sync(stream);
+    if (!check(loom_cuda_memcpy_d2h(stream, hq1.data(), dq1.ptr, hq1.size() * 2u) == 0 &&
+                   loom_cuda_memcpy_d2h(stream, hk1.data(), dk1.ptr, hk1.size() * 2u) == 0 &&
+                   loom_cuda_memcpy_d2h(stream, hq.data(), dq.ptr, hq.size() * 2u) == 0 &&
+                   loom_cuda_memcpy_d2h(stream, hk.data(), dk.ptr, hk.size() * 2u) == 0 &&
+                   loom_cuda_stream_sync(stream) == 0,
+               "qsa_qkv_prep 1D vs MRoPE D2H + sync")) {
+      loom_cuda_stream_destroy(stream);
+      return 1;
+    }
     if (!check(hq == hq1 && hk == hk1, "qsa_qkv_prep_mrope 0-ULP bit-exact parity with 1D qsa_qkv_prep")) {
+      loom_cuda_stream_destroy(stream);
+      return 1;
+    }
+
+    /* Negative bounds check: signed int32 overflow in idx_q_dim + idx_d MUST be rejected cleanly. */
+    if (!check(call_desc(ops->qsa_qkv_prep_mrope_bf16, stream,
+                         LoomQkvPrepMropeDesc{.fused_bf16 = df.ptr,
+                                              .q_norm_w_bf16 = dqn.ptr,
+                                              .k_norm_w_bf16 = dkn.ptr,
+                                              .mrope_pos3_dev = static_cast<const int32_t*>(dpos3eq.ptr),
+                                              .num_tokens = 1,
+                                              .num_q_heads = Hq,
+                                              .num_kv_heads = Hkv,
+                                              .head_dim = HD,
+                                              .rotary_dim = ROT,
+                                              .mrope_s1 = S1,
+                                              .mrope_s2 = S2,
+                                              .idx_q_dim = std::numeric_limits<int32_t>::max(),
+                                              .idx_d = 1,
+                                              .rope_theta = theta,
+                                              .eps = eps,
+                                              .q_out_bf16 = dq.ptr,
+                                              .gate_out_bf16 = dg.ptr,
+                                              .k_out_bf16 = dk.ptr,
+                                              .v_out_bf16 = dv.ptr}) != 0,
+               "reject idx_q_dim + idx_d int32 overflow in qsa_qkv_prep_mrope_bf16")) {
       loom_cuda_stream_destroy(stream);
       return 1;
     }
@@ -1140,7 +1202,11 @@ int test_gpu_kernels() {
     dkn.upload(h_kn.data(), h_kn.size() * 2u);
     dgp3.upload(h_grp_p3, sizeof(h_grp_p3));
     dgrp.alloc(static_cast<size_t>(G0 + NG) * D * 2u);
-    loom_cuda_memset(stream, dgrp.ptr, 0, static_cast<size_t>(G0 + NG) * D * 2u);
+    if (!check(loom_cuda_memset(stream, dgrp.ptr, 0, static_cast<size_t>(G0 + NG) * D * 2u) == 0,
+               "qsa_compress_groups_mrope_bf16 memset")) {
+      loom_cuda_stream_destroy(stream);
+      return 1;
+    }
 
     if (!check(ops->qsa_compress_groups_mrope_bf16(stream, draw.ptr, dkn.ptr,
                                                    static_cast<const int32_t*>(dgp3.ptr),
@@ -1150,8 +1216,12 @@ int test_gpu_kernels() {
       return 1;
     }
     std::vector<uint16_t> hgrp(static_cast<size_t>(G0 + NG) * D);
-    loom_cuda_memcpy_d2h(stream, hgrp.data(), dgrp.ptr, hgrp.size() * 2u);
-    loom_cuda_stream_sync(stream);
+    if (!check(loom_cuda_memcpy_d2h(stream, hgrp.data(), dgrp.ptr, hgrp.size() * 2u) == 0 &&
+                   loom_cuda_stream_sync(stream) == 0,
+               "qsa_compress_groups_mrope_bf16 D2H + sync")) {
+      loom_cuda_stream_destroy(stream);
+      return 1;
+    }
     std::vector<float> ref_g;
     for (int32_t gi = 0; gi < NG; ++gi) {
       const int32_t g = G0 + gi;
@@ -1178,7 +1248,11 @@ int test_gpu_kernels() {
     dpt.upload(pt, sizeof(pt));
     dreq.upload(req_slot, sizeof(req_slot));
     dgrp_pool.alloc(static_cast<size_t>(NUM_PHYS_PAGES) * GPP * D * 2u);
-    loom_cuda_memset(stream, dgrp_pool.ptr, 0, static_cast<size_t>(NUM_PHYS_PAGES) * GPP * D * 2u);
+    if (!check(loom_cuda_memset(stream, dgrp_pool.ptr, 0, static_cast<size_t>(NUM_PHYS_PAGES) * GPP * D * 2u) == 0,
+               "qsa_compress_groups_paged_mrope_bf16 memset")) {
+      loom_cuda_stream_destroy(stream);
+      return 1;
+    }
 
     if (!check(call_desc(ops->qsa_compress_groups_paged_mrope_bf16, stream,
                          LoomQsaCompressPagedMropeDesc{
@@ -1205,8 +1279,12 @@ int test_gpu_kernels() {
       return 1;
     }
     std::vector<uint16_t> hgrp_pool(static_cast<size_t>(NUM_PHYS_PAGES) * GPP * D);
-    loom_cuda_memcpy_d2h(stream, hgrp_pool.data(), dgrp_pool.ptr, hgrp_pool.size() * 2u);
-    loom_cuda_stream_sync(stream);
+    if (!check(loom_cuda_memcpy_d2h(stream, hgrp_pool.data(), dgrp_pool.ptr, hgrp_pool.size() * 2u) == 0 &&
+                   loom_cuda_stream_sync(stream) == 0,
+               "qsa_compress_groups_paged_mrope_bf16 D2H + sync")) {
+      loom_cuda_stream_destroy(stream);
+      return 1;
+    }
     /* Paged MRoPE MUST match contiguous MRoPE 0-ULP bit-exact! */
     for (int32_t gi = 0; gi < NG; ++gi) {
       const int32_t g = G0 + gi;
@@ -1236,10 +1314,14 @@ int test_gpu_kernels() {
     dgrp_m.alloc(static_cast<size_t>(G0 + NG) * D * 2u);
     dgrp_pool_1d.alloc(static_cast<size_t>(NUM_PHYS_PAGES) * GPP * D * 2u);
     dgrp_pool_m.alloc(static_cast<size_t>(NUM_PHYS_PAGES) * GPP * D * 2u);
-    loom_cuda_memset(stream, dgrp_1d.ptr, 0, static_cast<size_t>(G0 + NG) * D * 2u);
-    loom_cuda_memset(stream, dgrp_m.ptr, 0, static_cast<size_t>(G0 + NG) * D * 2u);
-    loom_cuda_memset(stream, dgrp_pool_1d.ptr, 0, static_cast<size_t>(NUM_PHYS_PAGES) * GPP * D * 2u);
-    loom_cuda_memset(stream, dgrp_pool_m.ptr, 0, static_cast<size_t>(NUM_PHYS_PAGES) * GPP * D * 2u);
+    if (!check(loom_cuda_memset(stream, dgrp_1d.ptr, 0, static_cast<size_t>(G0 + NG) * D * 2u) == 0 &&
+                   loom_cuda_memset(stream, dgrp_m.ptr, 0, static_cast<size_t>(G0 + NG) * D * 2u) == 0 &&
+                   loom_cuda_memset(stream, dgrp_pool_1d.ptr, 0, static_cast<size_t>(NUM_PHYS_PAGES) * GPP * D * 2u) == 0 &&
+                   loom_cuda_memset(stream, dgrp_pool_m.ptr, 0, static_cast<size_t>(NUM_PHYS_PAGES) * GPP * D * 2u) == 0,
+               "qsa_compress 1D vs MRoPE memset")) {
+      loom_cuda_stream_destroy(stream);
+      return 1;
+    }
 
     if (!check(ops->qsa_compress_groups_ring_bf16(stream, draw.ptr, dkn.ptr, G0, NG, R, D, ROT, theta, rope_off, eps,
                                                   0, dgrp_1d.ptr) == 0 &&
@@ -1325,8 +1407,12 @@ int test_gpu_kernels() {
     dring_p3.upload(h_ring_p3, sizeof(h_ring_p3));
     dring_1d.alloc(static_cast<size_t>(RG0 + RNG) * D * 2u);
     dring_m.alloc(static_cast<size_t>(RG0 + RNG) * D * 2u);
-    loom_cuda_memset(stream, dring_1d.ptr, 0, static_cast<size_t>(RG0 + RNG) * D * 2u);
-    loom_cuda_memset(stream, dring_m.ptr, 0, static_cast<size_t>(RG0 + RNG) * D * 2u);
+    if (!check(loom_cuda_memset(stream, dring_1d.ptr, 0, static_cast<size_t>(RG0 + RNG) * D * 2u) == 0 &&
+                   loom_cuda_memset(stream, dring_m.ptr, 0, static_cast<size_t>(RG0 + RNG) * D * 2u) == 0,
+               "qsa_compress wrapped ring memset")) {
+      loom_cuda_stream_destroy(stream);
+      return 1;
+    }
     if (!check(ops->qsa_compress_groups_ring_bf16(stream, dring_raw.ptr, dkn.ptr, RG0, RNG, R, D, ROT, theta,
                                                   rope_off, eps, RING_CAP, dring_1d.ptr) == 0 &&
                    ops->qsa_compress_groups_mrope_bf16(stream, dring_raw.ptr, dkn.ptr,
