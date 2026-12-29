@@ -157,7 +157,27 @@ void check_experts(const Fixture& f, const SafetensorsLoader& loader, bool tiere
   }
   loom::Hy4Config cfg{};
   cfg.routed_expert_hidden_size = cfg.moe_intermediate_size = 256;
+  cfg.n_routed_experts = 4;
+  cfg.is_dense_mlp_layer.assign(42, false);
+  cfg.is_dense_mlp_layer[0] = true;
   CHECK(cfg.validate_routed_experts(loader) == LOOM_OK);
+  // Missing expert in an active MoE layer, excess expert ID, non-positive count, or missing later layer must fail.
+  cfg.n_routed_experts = 5;
+  CHECK(cfg.validate_routed_experts(loader) == LOOM_ERR_IO);
+  cfg.n_routed_experts = 3; // fixture has experts 0..3 -> E3 exceeds n_routed_experts
+  CHECK(cfg.validate_routed_experts(loader) == LOOM_ERR_IO);
+  cfg.n_routed_experts = 0;
+  CHECK(cfg.validate_routed_experts(loader) == LOOM_ERR_IO);
+  cfg.n_routed_experts = 4;
+  cfg.num_hidden_layers = 43;
+  cfg.is_dense_mlp_layer.assign(43, false);
+  cfg.is_dense_mlp_layer[0] = true;
+  CHECK(cfg.validate_routed_experts(loader, 42) == LOOM_OK);
+  CHECK(cfg.validate_routed_experts(loader, 0) == LOOM_ERR_IO);
+  cfg.num_hidden_layers = 42;
+  cfg.is_dense_mlp_layer.assign(42, false);
+  CHECK(cfg.validate_routed_experts(loader) == LOOM_ERR_IO);
+  cfg.is_dense_mlp_layer[0] = true;
   cfg.moe_intermediate_size = 128;
   CHECK(cfg.validate_routed_experts(loader) == LOOM_ERR_IO);
   if (!tiered) {
@@ -389,12 +409,15 @@ void check_variants(const fs::path& dir) {
   CHECK(loader.is_experts_l3_tiered() && loader.stats().expert_quant_format == ExpertQuantFormat::kMxfp4);
   CHECK(cfg.validate_routed_experts(loader) == LOOM_ERR_UNSUPPORTED_MODEL);
 
-  // Full MoE checkpoint missing routed experts must be rejected, while dense-only partial loads pass.
+  // Full MoE checkpoint missing routed experts or invalid n_routed_experts<=0 must fail; dense-only partial loads pass.
   SafetensorsLoader empty_loader;
   loom::Hy4Config moe_cfg{};
   moe_cfg.num_hidden_layers = 2;
   moe_cfg.n_routed_experts = 4;
   moe_cfg.is_dense_mlp_layer = {true, false};
+  CHECK(moe_cfg.validate_routed_experts(empty_loader, 2) == LOOM_ERR_IO);
+  CHECK(moe_cfg.validate_routed_experts(empty_loader, 1) == LOOM_OK);
+  moe_cfg.n_routed_experts = 0;
   CHECK(moe_cfg.validate_routed_experts(empty_loader, 2) == LOOM_ERR_IO);
   CHECK(moe_cfg.validate_routed_experts(empty_loader, 1) == LOOM_OK);
 }

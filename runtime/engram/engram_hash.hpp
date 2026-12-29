@@ -353,11 +353,15 @@ class EngramHasher {
                               uint8_t* out_live_head_mask,
                               uint8_t* out_token_live) {
     const auto* w_base = static_cast<const uint8_t*>(view.weight_ptr);
-    if (!w_base) {
+    const auto* s_base = static_cast<const uint16_t*>(view.scale_inv_ptr);
+    const bool has_valid_mmap_scales =
+        (view.scale_inv_bytes == 0) ||
+        (s_base != nullptr && view.num_rows > 0 &&
+         view.scale_inv_bytes >= static_cast<uint64_t>(view.num_rows) * sizeof(uint16_t));
+    if (!w_base || !has_valid_mmap_scales) {
       return gather_fp8_rows_pread(view, buckets, num_tokens, num_hash_cols,
                                    out_fp8, out_scale_bf16, out_live_head_mask, out_token_live);
     }
-    const auto* s_base = static_cast<const uint16_t*>(view.scale_inv_ptr);
     const size_t hd = static_cast<size_t>(view.embed_dim);
     const int64_t num_rows = view.num_rows;
 
@@ -419,9 +423,11 @@ class EngramHasher {
                                          : ((view.shard_id == view.scale_inv_shard_id) ? view.direct_fd
                                                                                        : pal::kInvalidFileHandle);
     const bool use_w_pread = pal::is_valid_file(w_direct) || pal::is_valid_file(w_fd);
-    const bool has_scale_bytes =
+    const bool expect_scales = (view.scale_inv_bytes > 0);
+    const bool scale_table_valid =
         (num_rows > 0) && (view.scale_inv_bytes >= static_cast<uint64_t>(num_rows) * sizeof(uint16_t));
-    const bool use_s_pread = (pal::is_valid_file(s_direct) || pal::is_valid_file(s_fd)) && has_scale_bytes;
+    const bool use_s_pread =
+        expect_scales && scale_table_valid && (pal::is_valid_file(s_direct) || pal::is_valid_file(s_fd));
     const bool use_cache = (row_cache != nullptr && row_cache->active() &&
                             row_cache->value_bytes() == hd + sizeof(uint16_t));
 
@@ -455,7 +461,11 @@ class EngramHasher {
         uint16_t sc = 0x3F80u;
         bool valid_s = true;
         if (out_scale_bf16 || use_cache) {
-          if (use_s_pread) {
+          if (!expect_scales) {
+            sc = 0x3F80u; /* 1.0 BF16 when table has no scale_inv (scale_inv_bytes == 0) */
+          } else if (!scale_table_valid) {
+            valid_s = false; /* Truncated scale_inv table: fail closed instead of OOB read or 1.0 fallback */
+          } else if (use_s_pread) {
             valid_s = pal::pread_direct_unaligned(s_direct, s_fd, &sc, sizeof(uint16_t),
                                                   view.scale_file_offset + ub * sizeof(uint16_t),
                                                   bounce_4k, bounce_cap);
@@ -465,10 +475,8 @@ class EngramHasher {
             }
           } else if (s_base) {
             sc = s_base[ub];
-          } else if (has_scale_bytes) {
-            valid_s = false;
           } else {
-            sc = 0x3F80u; /* 1.0 BF16 when table has no scale_inv */
+            valid_s = false;
           }
         }
 

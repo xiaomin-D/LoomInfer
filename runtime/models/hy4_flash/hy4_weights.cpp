@@ -11,16 +11,6 @@ using runtime::read_f32_scalar;
 
 namespace {
 
-std::string format_tensor_shape(const std::vector<int64_t>& shape) {
-  std::string out = "[";
-  for (size_t i = 0; i < shape.size(); ++i) {
-    if (i > 0) out += ", ";
-    out += std::to_string(shape[i]);
-  }
-  out += "]";
-  return out;
-}
-
 template <typename Fn>
 void for_each_layer_devbuf(Hy4LayerGpu& lg, Fn&& fn) {
   fn(lg.engram.lookup_norm);
@@ -364,10 +354,10 @@ LoomStatus Hy4FlashModel::upload_kv_b_proj(const std::string& name,
       static_cast<int64_t>(num_heads) * (static_cast<int64_t>(qk_nope_dim) + static_cast<int64_t>(v_head_dim));
   const int64_t expected_cols = static_cast<int64_t>(kv_rank);
   if (!meta->is_bf16_matrix() || meta->shape[0] != expected_rows || meta->shape[1] != expected_cols) {
-    const std::string got_shape = format_tensor_shape(meta->shape);
+    const std::string got_shape = blocks::format_tensor_shape(meta->shape);
     std::fprintf(stderr,
-                 "[Loom][Hy4Flash] Invalid BF16 KV projection %s: got dtype=%u shape=%s, expected 2D BF16 [%lld, %lld]\n",
-                 name.c_str(), static_cast<unsigned>(meta->dtype), got_shape.c_str(),
+                 "[Loom][Hy4Flash] Invalid BF16 KV projection %s: got dtype=%s shape=%s, expected 2D BF16 [%lld, %lld]\n",
+                 name.c_str(), blocks::safetensor_dtype_name(meta->dtype), got_shape.c_str(),
                  static_cast<long long>(expected_rows), static_cast<long long>(expected_cols));
     return LOOM_ERR_IO;
   }
@@ -602,10 +592,32 @@ LoomStatus Hy4FlashModel::upload_backbone_weights(bool reserve_for_dfly) {
                        l, static_cast<long long>(eview->embed_dim), expected_hd);
           return LOOM_ERR_IO;
         }
+        if (eview->num_rows <= 0) {
+          std::fprintf(stderr, "[Loom][Hy4Flash] Layer %u Engram has non-positive num_rows=%lld\n",
+                       l, static_cast<long long>(eview->num_rows));
+          return LOOM_ERR_IO;
+        }
         if (eview->weight_dtype == blocks::SafetensorDType::kBF16 &&
             (hy4_ops_->struct_size < LOOM_EXT_HY4_V2_INT4_SIZE || !hy4_ops_->engram_lookup_norm_bf16)) {
           std::fprintf(stderr, "[Loom][Hy4Flash] Missing BF16 Engram lookup for layer %u\n", l);
           return LOOM_ERR_UNSUPPORTED_MODEL;
+        }
+        if (eview->weight_dtype == blocks::SafetensorDType::kF8_E4M3 && eview->scale_inv_bytes > 0) {
+          if (eview->scale_inv_dtype != blocks::SafetensorDType::kBF16 || eview->scale_inv_cols != 1) {
+            std::fprintf(stderr,
+                         "[Loom][Hy4Flash] Layer %u FP8 Engram invalid scale_inv layout: dtype=%s cols=%lld "
+                         "(expected 1-column BF16)\n",
+                         l, blocks::safetensor_dtype_name(eview->scale_inv_dtype),
+                         static_cast<long long>(eview->scale_inv_cols));
+            return LOOM_ERR_IO;
+          }
+          if (eview->scale_inv_bytes < static_cast<uint64_t>(eview->num_rows) * sizeof(uint16_t)) {
+            std::fprintf(stderr,
+                         "[Loom][Hy4Flash] Layer %u FP8 Engram truncated scale_inv: got %llu B for %lld rows\n",
+                         l, static_cast<unsigned long long>(eview->scale_inv_bytes),
+                         static_cast<long long>(eview->num_rows));
+            return LOOM_ERR_IO;
+          }
         }
         lg.engram.present = true;
         lg.engram.host_view = eview;

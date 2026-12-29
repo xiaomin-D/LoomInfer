@@ -58,6 +58,8 @@ class GpuExpertCache {
   static constexpr uint32_t slots_per_chunk_for_bytes(uint64_t slot_bytes) {
     return (slot_bytes >= (12ULL << 20)) ? kSlotsPerChunkLarge : kSlotsPerChunk;
   }
+  /* Compute exact 256B-aligned per-slot GPU VRAM size matching GpuExpertCache::init(); returns 0 on invalid args. */
+  static uint64_t compute_slot_bytes(int32_t hidden_dim, int32_t inter_dim, ExpertQuantFormat quant_format);
   uint32_t slots_per_chunk() const { return slots_per_chunk_; }
 
   using ExpertResolverFn = std::function<bool(uint32_t layer_id,
@@ -127,6 +129,8 @@ class GpuExpertCache {
             ExpertQuantFormat quant_format);
 
   uint64_t shrink_by_bytes(uint64_t need_bytes, void* stream);
+  /* Grow capacity by whole chunks (plus at most one final partial tail chunk to reach `max_total_slots`).
+   * Callers should keep `max_total_slots` non-increasing once a partial tail chunk exists. */
   uint32_t grow_by_bytes(uint64_t avail_bytes, uint32_t max_total_slots = 0);
 
   // alloc_dual_scratch releases both old halves before allocating new ones.

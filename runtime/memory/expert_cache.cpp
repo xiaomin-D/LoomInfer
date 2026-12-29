@@ -47,6 +47,53 @@ bool GpuExpertCache::init(uint32_t num_layers,
               explicit_slots, headroom_bytes, is_mxfp4 ? ExpertQuantFormat::kMxfp4 : ExpertQuantFormat::kNvfp4);
 }
 
+namespace {
+
+struct ExpertSlotLayout {
+  uint64_t gate_w_bytes = 0, gate_lin_sf_bytes = 0, gate_swiz_sf_bytes = 0;
+  uint64_t down_w_bytes = 0, down_lin_sf_bytes = 0, down_swiz_sf_bytes = 0;
+  uint64_t gate_w_off = 0, gate_sf_off = 0, up_w_off = 0, up_sf_off = 0, down_w_off = 0, down_sf_off = 0;
+  uint64_t slot_bytes = 0;
+};
+
+bool build_expert_slot_layout(int32_t hidden_dim, int32_t inter_dim, ExpertQuantFormat quant_format,
+                              ExpertSlotLayout& out) {
+  if (hidden_dim <= 0 || inter_dim <= 0) return false;
+  const bool int4 = quant_format == ExpertQuantFormat::kInt4G128;
+  if (!int4 && quant_format != ExpertQuantFormat::kNvfp4 && quant_format != ExpertQuantFormat::kMxfp4) return false;
+  if (int4 && (hidden_dim % 128 != 0 || inter_dim % 128 != 0)) return false;
+
+  const bool needs_swiz = (quant_format == ExpertQuantFormat::kNvfp4);
+  const uint64_t scale_grp = int4 ? 128 : (quant_format == ExpertQuantFormat::kMxfp4 ? 32 : 16);
+  const uint64_t scale_bytes = int4 ? sizeof(uint16_t) : 1;
+
+  out.gate_w_bytes = static_cast<uint64_t>(inter_dim) * static_cast<uint64_t>(hidden_dim / 2);
+  out.gate_lin_sf_bytes = static_cast<uint64_t>(inter_dim) * (static_cast<uint64_t>(hidden_dim) / scale_grp) * scale_bytes;
+  out.gate_swiz_sf_bytes = !needs_swiz ? out.gate_lin_sf_bytes : loom_cuda_nvfp4_sf_bytes(inter_dim, hidden_dim);
+
+  out.down_w_bytes = static_cast<uint64_t>(hidden_dim) * static_cast<uint64_t>(inter_dim / 2);
+  out.down_lin_sf_bytes = static_cast<uint64_t>(hidden_dim) * (static_cast<uint64_t>(inter_dim) / scale_grp) * scale_bytes;
+  out.down_swiz_sf_bytes = !needs_swiz ? out.down_lin_sf_bytes : loom_cuda_nvfp4_sf_bytes(hidden_dim, inter_dim);
+
+  execution::WorkspaceLedger slot_ledger;
+  if (!slot_ledger.reserve(out.gate_w_bytes, 256ULL, &out.gate_w_off) ||
+      !slot_ledger.reserve(out.gate_swiz_sf_bytes, 256ULL, &out.gate_sf_off) ||
+      !slot_ledger.reserve(out.gate_w_bytes, 256ULL, &out.up_w_off) ||
+      !slot_ledger.reserve(out.gate_swiz_sf_bytes, 256ULL, &out.up_sf_off) ||
+      !slot_ledger.reserve(out.down_w_bytes, 256ULL, &out.down_w_off) ||
+      !slot_ledger.reserve(out.down_swiz_sf_bytes, 256ULL, &out.down_sf_off)) {
+    return false;
+  }
+  return execution::try_align_up(slot_ledger.used_bytes(), 256ULL, out.slot_bytes);
+}
+
+}  // namespace
+
+uint64_t GpuExpertCache::compute_slot_bytes(int32_t hidden_dim, int32_t inter_dim, ExpertQuantFormat quant_format) {
+  ExpertSlotLayout layout{};
+  return build_expert_slot_layout(hidden_dim, inter_dim, quant_format, layout) ? layout.slot_bytes : 0ULL;
+}
+
 bool GpuExpertCache::init(uint32_t num_layers,
                           uint32_t experts_per_layer,
                           int32_t hidden_dim,
@@ -57,13 +104,12 @@ bool GpuExpertCache::init(uint32_t num_layers,
                           uint64_t headroom_bytes,
                           ExpertQuantFormat quant_format) {
   reset();
-  if (num_layers == 0 || experts_per_layer == 0 || hidden_dim <= 0 || inter_dim <= 0) {
+  if (num_layers == 0 || experts_per_layer == 0) {
     return false;
   }
 
-  const bool int4 = quant_format == ExpertQuantFormat::kInt4G128;
-  if (!int4 && quant_format != ExpertQuantFormat::kNvfp4 && quant_format != ExpertQuantFormat::kMxfp4) return false;
-  if (int4 && (hidden_dim % 128 || inter_dim % 128)) return false;
+  ExpertSlotLayout layout{};
+  if (!build_expert_slot_layout(hidden_dim, inter_dim, quant_format, layout)) return false;
 
   num_layers_ = num_layers;
   experts_per_layer_ = experts_per_layer;
@@ -72,32 +118,25 @@ bool GpuExpertCache::init(uint32_t num_layers,
   vram_tracker_ = vram_tracker;
   quant_format_ = quant_format;
 
-  const uint64_t scale_grp = int4 ? 128 : (quant_format == ExpertQuantFormat::kMxfp4 ? 32 : 16);
-  const uint64_t scale_bytes = int4 ? sizeof(uint16_t) : 1;
-  gate_w_bytes_ = static_cast<uint64_t>(inter_dim) * static_cast<uint64_t>(hidden_dim / 2);
-  gate_lin_sf_bytes_ = static_cast<uint64_t>(inter_dim) * (static_cast<uint64_t>(hidden_dim) / scale_grp) * scale_bytes;
-  gate_swiz_sf_bytes_ = !needs_swizzle() ? gate_lin_sf_bytes_ : loom_cuda_nvfp4_sf_bytes(inter_dim, hidden_dim);
+  gate_w_bytes_ = layout.gate_w_bytes;
+  gate_lin_sf_bytes_ = layout.gate_lin_sf_bytes;
+  gate_swiz_sf_bytes_ = layout.gate_swiz_sf_bytes;
 
-  up_w_bytes_ = gate_w_bytes_;
-  up_lin_sf_bytes_ = gate_lin_sf_bytes_;
-  up_swiz_sf_bytes_ = gate_swiz_sf_bytes_;
+  up_w_bytes_ = layout.gate_w_bytes;
+  up_lin_sf_bytes_ = layout.gate_lin_sf_bytes;
+  up_swiz_sf_bytes_ = layout.gate_swiz_sf_bytes;
 
-  down_w_bytes_ = static_cast<uint64_t>(hidden_dim) * static_cast<uint64_t>(inter_dim / 2);
-  down_lin_sf_bytes_ = static_cast<uint64_t>(hidden_dim) * (static_cast<uint64_t>(inter_dim) / scale_grp) * scale_bytes;
-  down_swiz_sf_bytes_ = !needs_swizzle() ? down_lin_sf_bytes_ : loom_cuda_nvfp4_sf_bytes(hidden_dim, inter_dim);
+  down_w_bytes_ = layout.down_w_bytes;
+  down_lin_sf_bytes_ = layout.down_lin_sf_bytes;
+  down_swiz_sf_bytes_ = layout.down_swiz_sf_bytes;
 
-  execution::WorkspaceLedger slot_ledger;
-  if (!slot_ledger.reserve(gate_w_bytes_, 256ULL, &gate_w_off_) ||
-      !slot_ledger.reserve(gate_swiz_sf_bytes_, 256ULL, &gate_sf_off_) ||
-      !slot_ledger.reserve(up_w_bytes_, 256ULL, &up_w_off_) ||
-      !slot_ledger.reserve(up_swiz_sf_bytes_, 256ULL, &up_sf_off_) ||
-      !slot_ledger.reserve(down_w_bytes_, 256ULL, &down_w_off_) ||
-      !slot_ledger.reserve(down_swiz_sf_bytes_, 256ULL, &down_sf_off_)) {
-    return false;
-  }
-  if (!execution::try_align_up(slot_ledger.used_bytes(), 256ULL, slot_bytes_)) {
-    return false;
-  }
+  gate_w_off_ = layout.gate_w_off;
+  gate_sf_off_ = layout.gate_sf_off;
+  up_w_off_ = layout.up_w_off;
+  up_sf_off_ = layout.up_sf_off;
+  down_w_off_ = layout.down_w_off;
+  down_sf_off_ = layout.down_sf_off;
+  slot_bytes_ = layout.slot_bytes;
   slots_per_chunk_ = slots_per_chunk_for_bytes(slot_bytes_);
 
   direct_h2d_layout_ = (gate_swiz_sf_bytes_ == gate_lin_sf_bytes_) &&
