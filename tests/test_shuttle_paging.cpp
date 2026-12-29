@@ -581,10 +581,64 @@ void test_cuda_layer_pager_elastic_and_3tier_prewarm() {
     const std::string prof_path = dir + "/shuttle_experts.prof";
     CHECK(cache.save_hotness_profile(prof_path));
 
-    const uint32_t added = cache.grow_by_bytes(cache.slot_bytes() * 16, 40);
+    const uint64_t before_staging = vram_used;
+    CHECK(cache.prefill_staging_growth_bytes(8) == 16 * cache.slot_bytes());
+    CHECK(cache.ensure_prefill_staging(8));
+    CHECK(cache.prefill_staging_growth_bytes(8) == 0);
+    CHECK(cache.prefill_staging_growth_bytes(16) == 16 * cache.slot_bytes());
+    CHECK(vram_used == before_staging + 16 * cache.slot_bytes());
+    cache.release_prefill_staging();
+    CHECK(vram_used == before_staging);
+
+    // Decode growth leaves the KV margin plus hysteresis and only restores whole chunks.
+    ShuttleProfile decode_hw{};
+    decode_hw.unified_memory = true;
+    decode_hw.l1_safety_reserve = 0;
+    decode_hw.l1_budget_bytes = vram_used + (1ULL << 30) + (320ULL << 20) + freed;
+    ShuttlePager decode_vm;
+    decode_vm.init(decode_hw);
+    CHECK(decode_vm.reclaim_idle_l1_to_experts(cache, vram_used + (320ULL << 20), 32, true) == 0);
+    CHECK(decode_vm.reclaim_idle_l1_to_experts(cache, vram_used + 1, 32, true) == 0);
+    CHECK(decode_vm.reclaim_idle_l1_to_experts(cache, vram_used, 16, true) == 0);
+    const uint32_t added = decode_vm.reclaim_idle_l1_to_experts(cache, vram_used, 32, true);
     CHECK(added == 16 && cache.capacity_slots() == 32 && cache.num_chunks() == 2);
     cache.reset();
     CHECK(vram_used == 0);
+
+    /* Non-chunk-aligned capacity (20 = 16 + 4) must regrow its partial tail chunk after elastic shrink! */
+    {
+      GpuExpertCache tail_cache;
+      uint64_t tail_vram = 0;
+      CHECK(tail_cache.init(2, 20, 128, 128, 40, &tail_vram, /*explicit_slots=*/20));
+      CHECK(tail_cache.capacity_slots() == 20 && tail_cache.num_chunks() == 2);
+      const uint64_t sb = tail_cache.slot_bytes();
+      const uint64_t tail_freed = tail_cache.shrink_by_bytes(sb * 2, comp_s);
+      CHECK(tail_freed == sb * 4 && tail_cache.capacity_slots() == 16 && tail_cache.num_chunks() == 1);
+
+      ShuttleProfile tail_hw{};
+      tail_hw.unified_memory = true;
+      tail_hw.l1_safety_reserve = 0;
+      tail_hw.l1_budget_bytes = tail_vram + sb * 4;
+      ShuttlePager tail_vm;
+      tail_vm.init(tail_hw);
+      /* Surplus of 3 slots (< 4-slot tail) does not grow; exact 4-slot surplus regrows back to 20! */
+      CHECK(tail_vm.reclaim_idle_l1_to_experts(tail_cache, tail_vram + sb, 20, false) == 0);
+      CHECK(tail_vm.reclaim_idle_l1_to_experts(tail_cache, tail_vram, 20, false) == 4);
+      CHECK(tail_cache.capacity_slots() == 20 && tail_cache.num_chunks() == 2);
+
+      /* Full shrink to 0 and full regrowth back to 20 (16 + 4) preserves slot 19 usability. */
+      CHECK(tail_cache.shrink_by_bytes(sb * 20, comp_s) == sb * 20);
+      CHECK(tail_cache.capacity_slots() == 0 && tail_cache.num_chunks() == 0);
+      CHECK(tail_cache.grow_by_bytes(sb * 20, 20) == 20);
+      CHECK(tail_cache.capacity_slots() == 20 && tail_cache.num_chunks() == 2);
+      tail_cache.begin_step();
+      for (uint32_t e = 0; e < 20; ++e) CHECK(tail_cache.promote_explicit(0, e, loader, comp_s));
+      CHECK(loom_cuda_stream_sync(comp_s) == 0);
+      GpuExpertView v19{};
+      CHECK(tail_cache.lookup_readonly(0, 19, &v19, false) && v19.slot_id == 19);
+      tail_cache.reset();
+      CHECK(tail_vram == 0);
+    }
 
     /* 5C. Verify 3-Tier Dual Startup Prewarm (L1 VRAM + L2 RAM Exclusive split from profile!) */
     SafetensorsLoader l3_loader;
@@ -1634,6 +1688,14 @@ void test_always_warm_boot_and_prefill_l2_protection() {
   CHECK(vm.unprotected_l2_capacity() == vm.stats().experts_l2_capacity - 32u);
   std::vector<uint8_t> keep_gids(static_cast<size_t>(kL) * kE, 0u);
   for (uint32_t e = 0; e < kE; ++e) keep_gids[e] = 1u; /* Retain Layer 0 only */
+  // A deferred copy holds its source after the layer pin is dropped.
+  CHECK(vm.prepare_layer_experts(1, all16, 16, l2_i, l2_h, l3_i));
+  CHECK(l2_h.size() == 16u);
+  vm.pin_frames_for_dualbus_dma(0, l2_h);
+  vm.unpin_layer_experts();
+  vm.evict_unprotected_l2_frames(&keep_gids);
+  CHECK(vm.is_expert_in_l2(1, 0) && vm.is_expert_in_l2(1, 15));
+  vm.finish_dualbus_dma_batch(0);
   vm.evict_unprotected_l2_frames(&keep_gids);
   for (uint32_t e = 0; e < kE; ++e) CHECK(vm.is_expert_in_l2(0, e));
   CHECK(!vm.is_expert_in_l2(1, 0) && !vm.is_expert_in_l2(23, 15));

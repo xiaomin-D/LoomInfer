@@ -18,6 +18,33 @@ int g_failures = 0;
     }                                                                                              \
   } while (0)
 
+void test_sigmoid_planner() {
+  using namespace loom::speculative;
+  OnlineVerifyCostModel cm;
+  cm.configure_priors(false, 5000u);
+  const int32_t drafts[] = {1, 2, 3, 4, 5, 6, 7};
+  const float p[] = {0.70f, 0.70f, 0.70f, 0.70f, 0.70f, 0.70f, 0.70f};
+  auto plan = [&](bool head) {
+    return build_linear_verify_plan(0, 7, 1.5, true, drafts, p, cm, head);
+  };
+  const int legacy = plan(false).K;
+  const int initial = plan(true).K;
+  CHECK(initial > 0 && initial < 7, "moderate head scores trim the initial draft");
+  for (int i = 0; i < 24; ++i) {
+    const auto chosen = plan(true);
+    cm.observe_confidence_head(p, drafts, drafts, chosen.K < 7 ? chosen.K + 1 : 7);
+  }
+  CHECK(plan(true).K > initial, "observed bonus matches increase planned depth");
+  CHECK(plan(false).K == legacy && cm.conf_cal() == 0.96, "softmax calibration is isolated");
+  const int32_t mismatch[] = {0, 2, 3, 4, 5, 6, 7};
+  for (int i = 0; i < 80; ++i) cm.observe_confidence_head(p, drafts, mismatch, 7);
+  CHECK(plan(true).K < initial, "first rejection censors later predictions");
+  CHECK(cm.confidence_head_probability(0.0) == 0.0 && cm.confidence_head_probability(1.0) == 1.0,
+        "odds calibration preserves endpoints");
+  CHECK(build_linear_verify_plan(0, 7, 1.5, false, drafts, p, cm, true).K == 7,
+        "fixed depth bypasses calibration");
+}
+
 void test_online_verify_cost_model() {
   using namespace loom::speculative;
 
@@ -298,6 +325,7 @@ void test_walk_verified_path_tree_branch_rescue_and_linear() {
 }  // namespace
 
 int main() {
+  test_sigmoid_planner();
   test_online_verify_cost_model();
   test_tree_verify_plan_branching_dedup_and_pruning();
   test_walk_verified_path_tree_branch_rescue_and_linear();

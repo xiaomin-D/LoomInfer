@@ -13,7 +13,7 @@
 namespace loom::blocks {
 
 bool GpuExpertCache::ensure_promote_tmp() {
-  if (is_mxfp4_) return true; /* MXFP4 UE8M0 scales stay linear row-major: zero swizzle scratch needed! */
+  if (!needs_swizzle()) return true; /* MXFP4 and INT4 scales stay linear. */
   if (d_promote_tmp_) return true;
   const uint64_t max_lin_sf = std::max({gate_lin_sf_bytes_, up_lin_sf_bytes_, down_lin_sf_bytes_});
   const uint64_t tmp_bytes = direct_h2d_layout_ ? align_up(max_lin_sf, 256ULL) : slot_bytes_;
@@ -43,43 +43,100 @@ bool GpuExpertCache::init(uint32_t num_layers,
                           int32_t explicit_slots,
                           uint64_t headroom_bytes,
                           bool is_mxfp4) {
-  reset();
-  if (num_layers == 0 || experts_per_layer == 0 || hidden_dim <= 0 || inter_dim <= 0) {
+  return init(num_layers, experts_per_layer, hidden_dim, inter_dim, total_packed_experts, vram_tracker,
+              explicit_slots, headroom_bytes, is_mxfp4 ? ExpertQuantFormat::kMxfp4 : ExpertQuantFormat::kNvfp4);
+}
+
+namespace {
+
+struct ExpertSlotLayout {
+  uint64_t gate_w_bytes = 0, gate_lin_sf_bytes = 0, gate_swiz_sf_bytes = 0;
+  uint64_t down_w_bytes = 0, down_lin_sf_bytes = 0, down_swiz_sf_bytes = 0;
+  uint64_t gate_w_off = 0, gate_sf_off = 0, up_w_off = 0, up_sf_off = 0, down_w_off = 0, down_sf_off = 0;
+  uint64_t slot_bytes = 0;
+};
+
+bool build_expert_slot_layout(int32_t hidden_dim, int32_t inter_dim, ExpertQuantFormat quant_format,
+                              ExpertSlotLayout& out) {
+  if (hidden_dim <= 0 || inter_dim <= 0) return false;
+  const bool int4 = quant_format == ExpertQuantFormat::kInt4G128;
+  if (!int4 && quant_format != ExpertQuantFormat::kNvfp4 && quant_format != ExpertQuantFormat::kMxfp4) return false;
+  if (int4 && (hidden_dim % 128 != 0 || inter_dim % 128 != 0)) return false;
+
+  const bool needs_swiz = (quant_format == ExpertQuantFormat::kNvfp4);
+  const uint64_t scale_grp = int4 ? 128 : (quant_format == ExpertQuantFormat::kMxfp4 ? 32 : 16);
+  const uint64_t scale_bytes = int4 ? sizeof(uint16_t) : 1;
+
+  out.gate_w_bytes = static_cast<uint64_t>(inter_dim) * static_cast<uint64_t>(hidden_dim / 2);
+  out.gate_lin_sf_bytes = static_cast<uint64_t>(inter_dim) * (static_cast<uint64_t>(hidden_dim) / scale_grp) * scale_bytes;
+  out.gate_swiz_sf_bytes = !needs_swiz ? out.gate_lin_sf_bytes : loom_cuda_nvfp4_sf_bytes(inter_dim, hidden_dim);
+
+  out.down_w_bytes = static_cast<uint64_t>(hidden_dim) * static_cast<uint64_t>(inter_dim / 2);
+  out.down_lin_sf_bytes = static_cast<uint64_t>(hidden_dim) * (static_cast<uint64_t>(inter_dim) / scale_grp) * scale_bytes;
+  out.down_swiz_sf_bytes = !needs_swiz ? out.down_lin_sf_bytes : loom_cuda_nvfp4_sf_bytes(hidden_dim, inter_dim);
+
+  execution::WorkspaceLedger slot_ledger;
+  if (!slot_ledger.reserve(out.gate_w_bytes, 256ULL, &out.gate_w_off) ||
+      !slot_ledger.reserve(out.gate_swiz_sf_bytes, 256ULL, &out.gate_sf_off) ||
+      !slot_ledger.reserve(out.gate_w_bytes, 256ULL, &out.up_w_off) ||
+      !slot_ledger.reserve(out.gate_swiz_sf_bytes, 256ULL, &out.up_sf_off) ||
+      !slot_ledger.reserve(out.down_w_bytes, 256ULL, &out.down_w_off) ||
+      !slot_ledger.reserve(out.down_swiz_sf_bytes, 256ULL, &out.down_sf_off)) {
     return false;
   }
+  return execution::try_align_up(slot_ledger.used_bytes(), 256ULL, out.slot_bytes);
+}
+
+}  // namespace
+
+uint64_t GpuExpertCache::compute_slot_bytes(int32_t hidden_dim, int32_t inter_dim, ExpertQuantFormat quant_format) {
+  ExpertSlotLayout layout{};
+  return build_expert_slot_layout(hidden_dim, inter_dim, quant_format, layout) ? layout.slot_bytes : 0ULL;
+}
+
+bool GpuExpertCache::init(uint32_t num_layers,
+                          uint32_t experts_per_layer,
+                          int32_t hidden_dim,
+                          int32_t inter_dim,
+                          size_t total_packed_experts,
+                          uint64_t* vram_tracker,
+                          int32_t explicit_slots,
+                          uint64_t headroom_bytes,
+                          ExpertQuantFormat quant_format) {
+  reset();
+  if (num_layers == 0 || experts_per_layer == 0) {
+    return false;
+  }
+
+  ExpertSlotLayout layout{};
+  if (!build_expert_slot_layout(hidden_dim, inter_dim, quant_format, layout)) return false;
 
   num_layers_ = num_layers;
   experts_per_layer_ = experts_per_layer;
   hidden_dim_ = hidden_dim;
   inter_dim_ = inter_dim;
   vram_tracker_ = vram_tracker;
-  is_mxfp4_ = is_mxfp4;
+  quant_format_ = quant_format;
 
-  const uint64_t scale_grp = is_mxfp4_ ? 32ULL : 16ULL;
-  gate_w_bytes_ = static_cast<uint64_t>(inter_dim) * static_cast<uint64_t>(hidden_dim / 2);
-  gate_lin_sf_bytes_ = static_cast<uint64_t>(inter_dim) * (static_cast<uint64_t>(hidden_dim) / scale_grp);
-  gate_swiz_sf_bytes_ = is_mxfp4_ ? gate_lin_sf_bytes_ : loom_cuda_nvfp4_sf_bytes(inter_dim, hidden_dim);
+  gate_w_bytes_ = layout.gate_w_bytes;
+  gate_lin_sf_bytes_ = layout.gate_lin_sf_bytes;
+  gate_swiz_sf_bytes_ = layout.gate_swiz_sf_bytes;
 
-  up_w_bytes_ = gate_w_bytes_;
-  up_lin_sf_bytes_ = gate_lin_sf_bytes_;
-  up_swiz_sf_bytes_ = gate_swiz_sf_bytes_;
+  up_w_bytes_ = layout.gate_w_bytes;
+  up_lin_sf_bytes_ = layout.gate_lin_sf_bytes;
+  up_swiz_sf_bytes_ = layout.gate_swiz_sf_bytes;
 
-  down_w_bytes_ = static_cast<uint64_t>(hidden_dim) * static_cast<uint64_t>(inter_dim / 2);
-  down_lin_sf_bytes_ = static_cast<uint64_t>(hidden_dim) * (static_cast<uint64_t>(inter_dim) / scale_grp);
-  down_swiz_sf_bytes_ = is_mxfp4_ ? down_lin_sf_bytes_ : loom_cuda_nvfp4_sf_bytes(hidden_dim, inter_dim);
+  down_w_bytes_ = layout.down_w_bytes;
+  down_lin_sf_bytes_ = layout.down_lin_sf_bytes;
+  down_swiz_sf_bytes_ = layout.down_swiz_sf_bytes;
 
-  execution::WorkspaceLedger slot_ledger;
-  if (!slot_ledger.reserve(gate_w_bytes_, 256ULL, &gate_w_off_) ||
-      !slot_ledger.reserve(gate_swiz_sf_bytes_, 256ULL, &gate_sf_off_) ||
-      !slot_ledger.reserve(up_w_bytes_, 256ULL, &up_w_off_) ||
-      !slot_ledger.reserve(up_swiz_sf_bytes_, 256ULL, &up_sf_off_) ||
-      !slot_ledger.reserve(down_w_bytes_, 256ULL, &down_w_off_) ||
-      !slot_ledger.reserve(down_swiz_sf_bytes_, 256ULL, &down_sf_off_)) {
-    return false;
-  }
-  if (!execution::try_align_up(slot_ledger.used_bytes(), 256ULL, slot_bytes_)) {
-    return false;
-  }
+  gate_w_off_ = layout.gate_w_off;
+  gate_sf_off_ = layout.gate_sf_off;
+  up_w_off_ = layout.up_w_off;
+  up_sf_off_ = layout.up_sf_off;
+  down_w_off_ = layout.down_w_off;
+  down_sf_off_ = layout.down_sf_off;
+  slot_bytes_ = layout.slot_bytes;
   slots_per_chunk_ = slots_per_chunk_for_bytes(slot_bytes_);
 
   direct_h2d_layout_ = (gate_swiz_sf_bytes_ == gate_lin_sf_bytes_) &&
@@ -363,27 +420,33 @@ uint64_t GpuExpertCache::shrink_by_bytes(uint64_t need_bytes, void* stream) {
 
 uint32_t GpuExpertCache::grow_by_bytes(uint64_t avail_bytes, uint32_t max_total_slots) {
   if (slot_bytes_ == 0 || num_layers_ == 0 || experts_per_layer_ == 0) return 0;
-  const uint64_t chunk_bytes = static_cast<uint64_t>(slots_per_chunk_) * slot_bytes_;
-  if (avail_bytes < chunk_bytes) return 0;
   if (!chunks_.empty() && chunks_.back().slots != slots_per_chunk_) return 0;
 
+  const uint32_t total_model_slots = num_layers_ * experts_per_layer_;
   const uint32_t hard_cap = (max_total_slots > 0)
-                                ? max_total_slots
-                                : (num_layers_ * experts_per_layer_);
+                                ? std::min(max_total_slots, total_model_slots)
+                                : total_model_slots;
   if (capacity_slots_ >= hard_cap) return 0;
+  const uint32_t first_slots = std::min(hard_cap - capacity_slots_, slots_per_chunk_);
+  if (avail_bytes < static_cast<uint64_t>(first_slots) * slot_bytes_) return 0;
   if (!ensure_promote_tmp()) return 0;
 
   uint32_t added_slots = 0;
   uint64_t rem = avail_bytes;
-  while (rem >= chunk_bytes && capacity_slots_ + slots_per_chunk_ <= hard_cap) {
+  while (capacity_slots_ < hard_cap) {
+    /* Only emit a partial tail chunk when finishing the exact hard_cap ceiling so every
+     * preceding chunk remains full (preserving slot_dev_ptr's fixed slots_per_chunk_ stride). */
+    const uint32_t want_slots = std::min(hard_cap - capacity_slots_, slots_per_chunk_);
+    const uint64_t want_bytes = static_cast<uint64_t>(want_slots) * slot_bytes_;
+    if (rem < want_bytes) break;
     void* p = nullptr;
-    if (loom_cuda_malloc(&p, static_cast<size_t>(chunk_bytes)) != 0 || !p) break;
-    chunks_.push_back({p, slots_per_chunk_, chunk_bytes});
-    capacity_slots_ += slots_per_chunk_;
-    slab_bytes_ += chunk_bytes;
-    if (vram_tracker_) *vram_tracker_ += chunk_bytes;
-    added_slots += slots_per_chunk_;
-    rem -= chunk_bytes;
+    if (loom_cuda_malloc(&p, static_cast<size_t>(want_bytes)) != 0 || !p) break;
+    chunks_.push_back({p, want_slots, want_bytes});
+    capacity_slots_ += want_slots;
+    slab_bytes_ += want_bytes;
+    if (vram_tracker_) *vram_tracker_ += want_bytes;
+    added_slots += want_slots;
+    rem -= want_bytes;
   }
   if (added_slots > 0) {
     slot_to_gid_.resize(capacity_slots_, -1);
@@ -677,7 +740,7 @@ bool GpuExpertCache::upload_expert_to_dev_ptr(const uint8_t* host_slab,
                                               GpuExpertView& out_view,
                                               std::vector<PendingSwizzle>* pending_swizzles,
                                               uint64_t dst_cap_bytes) const {
-  if (!host_slab || !dst_dev_slot || (!is_mxfp4_ && !d_promote_tmp_)) return false;
+  if (!host_slab || !dst_dev_slot || (needs_swizzle() && !d_promote_tmp_)) return false;
   auto* dst = static_cast<uint8_t*>(dst_dev_slot);
   const uint64_t eff_cap = (dst_cap_bytes > 0) ? dst_cap_bytes : slot_bytes_;
 
@@ -691,16 +754,20 @@ bool GpuExpertCache::upload_expert_to_dev_ptr(const uint8_t* host_slab,
       (host_slot.down_proj.scale_offset - host_slot.slab_offset == down_sf_off_) &&
       (host_slot.total_bytes <= eff_cap);
 
+  /* INT4 slabs and Shuttle frames share the canonical aligned layout. Never swizzle BF16. */
+  if (host_slot.quant_format == ExpertQuantFormat::kInt4G128 || quant_format_ == ExpertQuantFormat::kInt4G128) {
+    if (host_slot.quant_format != quant_format_ || !fast_exact || host_slot.total_bytes != slot_bytes_) return false;
+  }
   if (fast_exact) {
     /* Pre-reserve pending_swizzles BEFORE any H2D DMA overwrites dst so push_back can NEVER throw post-DMA! */
-    if (!is_mxfp4_ && pending_swizzles && pending_swizzles->size() == pending_swizzles->capacity()) {
+    if (needs_swizzle() && pending_swizzles && pending_swizzles->size() == pending_swizzles->capacity()) {
       pending_swizzles->reserve(pending_swizzles->size() + 1u);
     }
     if (loom_cuda_memcpy_h2d(stream, dst, host_slab + host_slot.slab_offset,
                              static_cast<size_t>(host_slot.total_bytes)) != 0) {
       return false;
     }
-    if (!is_mxfp4_) {
+    if (needs_swizzle()) {
       if (pending_swizzles) {
         pending_swizzles->push_back({dst,
                                      host_slot.gate_proj.out_features, host_slot.gate_proj.in_features,
@@ -712,7 +779,7 @@ bool GpuExpertCache::upload_expert_to_dev_ptr(const uint8_t* host_slab,
         return false;
       }
     }
-  } else if (is_mxfp4_) {
+  } else if (quant_format_ == ExpertQuantFormat::kMxfp4) {
     /* Coalesce Direct-DMA MXFP4 L2 frames from 6 separate H2Ds down to 1 single H2D (when full span
      * fits in eff_cap, e.g. Dual-Bus split buffers) or 2 coalesced H2Ds (weights run + scales run)! */
     struct Piece {
@@ -900,8 +967,8 @@ bool GpuExpertCache::try_promote_dualbus_inplace(uint32_t layer_id,
   if (used_slots_ < capacity_slots_) {
     const int32_t dst_slot = static_cast<int32_t>(used_slots_);
     void* dst_dev = slot_dev_ptr(dst_slot);
-    if (!dst_dev || (!is_mxfp4_ && !d_promote_tmp_)) return false;
-    if (!is_mxfp4_ && direct_h2d_layout_ && deferred_swizzles &&
+    if (!dst_dev || (needs_swizzle() && !d_promote_tmp_)) return false;
+    if (needs_swizzle() && direct_h2d_layout_ && deferred_swizzles &&
         deferred_swizzles->size() == deferred_swizzles->capacity()) {
       try {
         deferred_swizzles->reserve(deferred_swizzles->size() + 1u);
@@ -962,8 +1029,8 @@ bool GpuExpertCache::try_promote_dualbus_inplace(uint32_t layer_id,
     }
 
     void* dst_dev = slot_dev_ptr(s);
-    if (!dst_dev || (!is_mxfp4_ && !d_promote_tmp_)) return false;
-    if (!is_mxfp4_ && direct_h2d_layout_ && deferred_swizzles &&
+    if (!dst_dev || (needs_swizzle() && !d_promote_tmp_)) return false;
+    if (needs_swizzle() && direct_h2d_layout_ && deferred_swizzles &&
         deferred_swizzles->size() == deferred_swizzles->capacity()) {
       try {
         deferred_swizzles->reserve(deferred_swizzles->size() + 1u);
@@ -1035,7 +1102,7 @@ uint32_t GpuExpertCache::prefetch_layer_lookahead_async(
 
   /* Pre-reserve ALL output/swizzle tracking vectors BEFORE any resolver pin or H2D DMA! */
   try {
-    if (!is_mxfp4_ && direct_h2d_layout_) {
+    if (needs_swizzle() && direct_h2d_layout_) {
       lookahead_swizzles_.reserve(lookahead_swizzles_.size() + num_cands);
     }
     if (transient_half >= 0 && transient_half <= 1 && d_lookahead_[transient_half] && lookahead_half_cap_ > 0) {
@@ -1087,7 +1154,7 @@ uint32_t GpuExpertCache::prefetch_layer_lookahead_async(
         }
         if (meta_[static_cast<size_t>(old_gid)].score >= cold_victim_max_score) break;
         void* dst_dev = slot_dev_ptr(dst_slot);
-        if (!dst_dev || (!is_mxfp4_ && !d_promote_tmp_)) break;
+        if (!dst_dev || (needs_swizzle() && !d_promote_tmp_)) break;
         ++step_cold_vic_cursor_;
         /* Revoke old resident mapping atomically with slot claim BEFORE H2D DMA overwrites dst_dev! */
         const float evicted_sc = evict_slot_meta(dst_slot);
@@ -1133,7 +1200,7 @@ uint32_t GpuExpertCache::prefetch_layer_lookahead_async(
 }
 
 bool GpuExpertCache::flush_swizzle_list(void* compute_stream, std::vector<PendingSwizzle>& list) const {
-  if (is_mxfp4_ || list.empty()) {
+  if (!needs_swizzle() || list.empty()) {
     list.clear();
     return true;
   }
@@ -1481,7 +1548,7 @@ uint32_t GpuExpertCache::promote_core(const ExpertResolverFn& resolver,
       step_missed_gids_.size(), std::max<size_t>(max_p1, static_cast<size_t>(k_steady)));
   try {
     if (max_promotions > 0u) {
-      if (defer_swizzle && !is_mxfp4_ && direct_h2d_layout_) {
+      if (defer_swizzle && needs_swizzle() && direct_h2d_layout_) {
         pending_swizzles_.reserve(pending_swizzles_.size() + max_promotions);
       }
       if ((used_slots_ + max_p1) == capacity_slots_ && victim_scratch_.capacity() < capacity_slots_) {
@@ -1525,7 +1592,7 @@ uint32_t GpuExpertCache::promote_core(const ExpertResolverFn& resolver,
 
     const int32_t dst_slot = static_cast<int32_t>(used_slots_);
     void* dst_dev = slot_dev_ptr(dst_slot);
-    if (!dst_dev || (!is_mxfp4_ && !d_promote_tmp_)) continue;
+    if (!dst_dev || (needs_swizzle() && !d_promote_tmp_)) continue;
     GpuExpertView view{};
     if (!upload_expert_to_dev_ptr(host_slab, ps, dst_dev, dst_slot, stream, view,
                                   defer_swizzle ? &pending_swizzles_ : nullptr)) {
@@ -1564,7 +1631,7 @@ uint32_t GpuExpertCache::promote_core(const ExpertResolverFn& resolver,
 
       const int32_t dst_slot = vic.slot;
       void* dst_dev = slot_dev_ptr(dst_slot);
-      if (!dst_dev || (!is_mxfp4_ && !d_promote_tmp_)) continue;
+      if (!dst_dev || (needs_swizzle() && !d_promote_tmp_)) continue;
       /* Revoke old resident mapping atomically with slot claim BEFORE H2D DMA overwrites dst_dev!
        * Because pending_swizzles_ was pre-reserved above, upload + push_back + install cannot throw bad_alloc. */
       evict_slot_meta(dst_slot);

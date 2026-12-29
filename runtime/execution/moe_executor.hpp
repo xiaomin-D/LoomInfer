@@ -359,20 +359,41 @@ class AsyncRoutedCpuBatchGuard {
             const LoomCpuRoutedReduceDesc* reduce_opt = nullptr) noexcept {
     if (!pool_) return -1;
     const int rc = loom_cpu_begin_routed_moe_experts(pool_, tasks, num_tasks, reduce_opt);
-    if (rc == 0) in_flight_ = true;
+    if (rc == 0) {
+      in_flight_ = true;
+      is_int4_ = false;
+    }
+    return rc;
+  }
+
+  int begin_int4(const LoomCpuInt4RoutedExpertTask* tasks,
+                 uint32_t num_tasks,
+                 const LoomCpuRoutedReduceDesc* reduce_opt = nullptr) noexcept {
+    if (!pool_) return -1;
+    const int rc = loom_cpu_begin_int4_routed_moe_experts(pool_, tasks, num_tasks, reduce_opt);
+    if (rc == 0) {
+      in_flight_ = true;
+      is_int4_ = true;
+    }
     return rc;
   }
 
   int wait() noexcept {
     if (!in_flight_) return 0;
     in_flight_ = false;
-    return loom_cpu_wait_routed_moe_experts(pool_);
+    const bool int4 = is_int4_;
+    is_int4_ = false;
+    return int4 ? loom_cpu_wait_int4_routed_moe_experts(pool_)
+                : loom_cpu_wait_routed_moe_experts(pool_);
   }
 
   void drain_if_active() noexcept {
     if (in_flight_ && pool_) {
       in_flight_ = false;
-      (void)loom_cpu_wait_routed_moe_experts(pool_);
+      const bool int4 = is_int4_;
+      is_int4_ = false;
+      if (int4) (void)loom_cpu_wait_int4_routed_moe_experts(pool_);
+      else (void)loom_cpu_wait_routed_moe_experts(pool_);
     }
   }
 
@@ -381,6 +402,7 @@ class AsyncRoutedCpuBatchGuard {
  private:
   LoomCpuPoolHandle pool_ = nullptr;
   bool in_flight_ = false;
+  bool is_int4_ = false;
 };
 
 /*
@@ -392,6 +414,7 @@ class AsyncRoutedCpuBatchGuard {
  */
 struct GroupedNvfp4HostScratch {
   std::vector<LoomNvfp4DecodeExpertDesc> decode_descs;
+  std::vector<LoomInt4DecodeExpertDesc> int4_decode_descs;
   std::vector<const void*> gate_w;
   std::vector<const void*> gate_sf;
   std::vector<float> gate_in;
@@ -407,6 +430,7 @@ struct GroupedNvfp4HostScratch {
 
   void reserve_groups(size_t max_groups) {
     decode_descs.reserve(max_groups);
+    int4_decode_descs.reserve(max_groups);
     gate_w.reserve(max_groups);
     gate_sf.reserve(max_groups);
     gate_in.reserve(max_groups);
@@ -422,7 +446,7 @@ struct GroupedNvfp4HostScratch {
   }
 
   size_t capacity_groups() const noexcept {
-    size_t cap = decode_descs.capacity();
+    size_t cap = std::min(decode_descs.capacity(), int4_decode_descs.capacity());
     cap = std::min(cap, gate_w.capacity());
     cap = std::min(cap, gate_sf.capacity());
     cap = std::min(cap, gate_in.capacity());
@@ -459,6 +483,36 @@ struct GroupedNvfp4HostScratch {
       d.down_alpha = v.down_input_scale * v.down_scale_2;
       d.row_start = offsets[g];
       d.m_e = offsets[g + 1] - d.row_start;
+    }
+  }
+
+  void reserve_int4_decode(size_t groups, size_t rows) {
+    // Each expert needs at most one partial descriptor plus its full eight-row chunks.
+    int4_decode_descs.reserve(std::min(rows, groups + rows / 8u));
+  }
+
+  void populate_int4_decode(const std::vector<blocks::GpuExpertView>& views,
+                            const std::vector<int32_t>& offsets) {
+    const size_t G = views.size();
+    int4_decode_descs.clear();
+    if (G) reserve_int4_decode(G, static_cast<size_t>(offsets[G]));
+    for (size_t g = 0; g < G; ++g) {
+      const auto& v = views[g];
+      const int32_t r0 = offsets[g];
+      const int32_t me = offsets[g + 1] - r0;
+      for (int32_t off = 0; off < me; off += 8) {
+        const int32_t chunk = (me - off > 8) ? 8 : (me - off);
+        LoomInt4DecodeExpertDesc d{};
+        d.gate_w = v.gate_w;
+        d.gate_s = v.gate_sf;
+        d.up_w = v.up_w;
+        d.up_s = v.up_sf;
+        d.down_w = v.down_w;
+        d.down_s = v.down_sf;
+        d.row_start = r0 + off;
+        d.m_e = chunk;
+        int4_decode_descs.push_back(d);
+      }
     }
   }
 

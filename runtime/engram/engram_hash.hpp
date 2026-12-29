@@ -338,7 +338,7 @@ class EngramHasher {
   /*
    * Zero-copy mmap gather of FP8 E4M3 rows + BF16 scale_inv for [num_tokens, num_hash_cols] buckets.
    */
-  static void gather_fp8_rows(const EngramShardView& view,
+  static bool gather_fp8_rows(const EngramShardView& view,
                               const int32_t* buckets,
                               int32_t num_tokens,
                               int32_t num_hash_cols,
@@ -347,12 +347,15 @@ class EngramHasher {
                               uint8_t* out_live_head_mask,
                               uint8_t* out_token_live) {
     const auto* w_base = static_cast<const uint8_t*>(view.weight_ptr);
-    if (!w_base) {
-      gather_fp8_rows_pread(view, buckets, num_tokens, num_hash_cols,
-                            out_fp8, out_scale_bf16, out_live_head_mask, out_token_live);
-      return;
-    }
     const auto* s_base = static_cast<const uint16_t*>(view.scale_inv_ptr);
+    const bool has_valid_mmap_scales =
+        (view.scale_inv_bytes == 0) ||
+        (s_base != nullptr && view.num_rows > 0 &&
+         view.scale_inv_bytes >= static_cast<uint64_t>(view.num_rows) * sizeof(uint16_t));
+    if (!w_base || !has_valid_mmap_scales) {
+      return gather_fp8_rows_pread(view, buckets, num_tokens, num_hash_cols,
+                                   out_fp8, out_scale_bf16, out_live_head_mask, out_token_live);
+    }
     const size_t hd = static_cast<size_t>(view.embed_dim);
     const int64_t num_rows = view.num_rows;
 
@@ -377,6 +380,7 @@ class EngramHasher {
       }
       out_token_live[t] = any_live;
     }
+    return true;
   }
 
   /*
@@ -384,9 +388,11 @@ class EngramHasher {
    * where item_idx = t * num_hash_cols + h.
    * Uses PAL pread when view.fd is valid for high-QD parallel NVMe I/O without mmap fault
    * serialization, and seamlessly falls back to mmap memcpy otherwise.
-   * Caller must invoke finalize_token_live() after all item ranges for the batch complete.
+   * Returns false if any valid bucket fails to read weights or required scales (zeroing the row
+   * and clearing its live mask bit). Caller must invoke finalize_token_live() after all item ranges
+   * for the batch complete.
    */
-  static void gather_fp8_rows_range(const EngramShardView& view,
+  static bool gather_fp8_rows_range(const EngramShardView& view,
                                     const int32_t* buckets,
                                     size_t item_begin,
                                     size_t item_end,
@@ -411,12 +417,15 @@ class EngramHasher {
                                          : ((view.shard_id == view.scale_inv_shard_id) ? view.direct_fd
                                                                                        : pal::kInvalidFileHandle);
     const bool use_w_pread = pal::is_valid_file(w_direct) || pal::is_valid_file(w_fd);
-    const bool has_scale_bytes =
+    const bool expect_scales = (view.scale_inv_bytes > 0);
+    const bool scale_table_valid =
         (num_rows > 0) && (view.scale_inv_bytes >= static_cast<uint64_t>(num_rows) * sizeof(uint16_t));
-    const bool use_s_pread = (pal::is_valid_file(s_direct) || pal::is_valid_file(s_fd)) && has_scale_bytes;
+    const bool use_s_pread =
+        expect_scales && scale_table_valid && (pal::is_valid_file(s_direct) || pal::is_valid_file(s_fd));
     const bool use_cache = (row_cache != nullptr && row_cache->active() &&
                             row_cache->value_bytes() == hd + sizeof(uint16_t));
 
+    bool ok = true;
     for (size_t row_idx = item_begin; row_idx < item_end; ++row_idx) {
       const int32_t b = buckets[row_idx];
       uint8_t* dst_w = out_fp8 + row_idx * hd;
@@ -434,51 +443,56 @@ class EngramHasher {
         if (use_w_pread) {
           valid_w = pal::pread_direct_unaligned(w_direct, w_fd, dst_w, hd, view.emb_file_offset + ub * hd,
                                                 bounce_4k, bounce_cap);
-          if (!valid_w) {
-            if (w_base) {
-              std::memcpy(dst_w, w_base + ub * hd, hd);
-              valid_w = true;
-            } else {
-              std::memset(dst_w, 0, hd);
-            }
+          if (!valid_w && w_base) {
+            std::memcpy(dst_w, w_base + ub * hd, hd);
+            valid_w = true;
           }
         } else if (w_base) {
           std::memcpy(dst_w, w_base + ub * hd, hd);
           valid_w = true;
-        } else {
-          std::memset(dst_w, 0, hd);
         }
 
         uint16_t sc = 0x3F80u;
         bool valid_s = true;
         if (out_scale_bf16 || use_cache) {
-          if (use_s_pread) {
+          if (!expect_scales) {
+            sc = 0x3F80u; /* 1.0 BF16 when table has no scale_inv (scale_inv_bytes == 0) */
+          } else if (!scale_table_valid) {
+            valid_s = false; /* Truncated scale_inv table: fail closed instead of OOB read or 1.0 fallback */
+          } else if (use_s_pread) {
             valid_s = pal::pread_direct_unaligned(s_direct, s_fd, &sc, sizeof(uint16_t),
                                                   view.scale_file_offset + ub * sizeof(uint16_t),
                                                   bounce_4k, bounce_cap);
-            if (!valid_s) {
-              if (s_base) {
-                sc = s_base[ub];
-                valid_s = true;
-              } else {
-                sc = 0x3F80u;
-              }
+            if (!valid_s && s_base) {
+              sc = s_base[ub];
+              valid_s = true;
             }
+          } else if (s_base) {
+            sc = s_base[ub];
           } else {
-            sc = s_base ? s_base[ub] : 0x3F80u; /* 1.0 BF16 */
+            valid_s = false;
           }
+        }
+
+        if (valid_w && valid_s) {
           if (out_scale_bf16) out_scale_bf16[row_idx] = sc;
+          if (use_cache) {
+            row_cache->insert_split(ckey, dst_w, hd, &sc, sizeof(uint16_t));
+          }
+          out_live_head_mask[row_idx] = 1u;
+        } else {
+          std::memset(dst_w, 0, hd);
+          if (out_scale_bf16) out_scale_bf16[row_idx] = 0u;
+          out_live_head_mask[row_idx] = 0u;
+          ok = false;
         }
-        if (use_cache && valid_w && valid_s) {
-          row_cache->insert_split(ckey, dst_w, hd, &sc, sizeof(uint16_t));
-        }
-        out_live_head_mask[row_idx] = 1u;
       } else {
         std::memset(dst_w, 0, hd);
         if (out_scale_bf16) out_scale_bf16[row_idx] = 0u;
         out_live_head_mask[row_idx] = 0u;
       }
     }
+    return ok;
   }
 
   /* Reduce per-head live mask [num_tokens, num_hash_cols] -> per-token live mask [num_tokens]. */
@@ -498,7 +512,7 @@ class EngramHasher {
   }
 
   /* Full-batch pread() gather (bit-identical to gather_fp8_rows, uses O_DIRECT when direct_fd is valid). */
-  static void gather_fp8_rows_pread(const EngramShardView& view,
+  static bool gather_fp8_rows_pread(const EngramShardView& view,
                                     const int32_t* buckets,
                                     int32_t num_tokens,
                                     int32_t num_hash_cols,
@@ -518,9 +532,60 @@ class EngramHasher {
       uint8_t* ptr;
       ~BounceGuard() { pal::free_aligned_4k(ptr); }
     } guard{bounce};
-    gather_fp8_rows_range(view, buckets, 0, total_items, out_fp8, out_scale_bf16, out_live_head_mask,
-                          bounce, bounce ? kBounceBytes : 0ULL);
+    const bool ok = gather_fp8_rows_range(view, buckets, 0, total_items, out_fp8, out_scale_bf16, out_live_head_mask,
+                                          bounce, bounce ? kBounceBytes : 0ULL);
     finalize_token_live(out_live_head_mask, num_tokens, num_hash_cols, out_token_live);
+    return ok;
+  }
+
+  /* Full-batch pread() gather for native BF16 Engram tables (Hy4.1-Flash, no scale_inv). */
+  static bool gather_bf16_rows_pread(const EngramShardView& view,
+                                     const int32_t* buckets,
+                                     int32_t num_tokens,
+                                     int32_t num_hash_cols,
+                                     uint16_t* out_bf16,
+                                     uint8_t* out_live_head_mask,
+                                     uint8_t* out_token_live) {
+    const size_t total_items =
+        static_cast<size_t>(std::max<int32_t>(0, num_tokens)) *
+        static_cast<size_t>(std::max<int32_t>(0, num_hash_cols));
+    const size_t row_bytes = static_cast<size_t>(view.embed_dim) * sizeof(uint16_t);
+    const int64_t num_rows = view.num_rows;
+    const bool use_file = pal::is_valid_file(view.direct_fd) || pal::is_valid_file(view.fd);
+    const auto* mapped = static_cast<const uint8_t*>(view.weight_ptr);
+    constexpr size_t kBounceBytes = 16384ULL;
+    uint8_t* bounce = nullptr;
+    if (pal::is_valid_file(view.direct_fd)) {
+      bounce = static_cast<uint8_t*>(pal::alloc_aligned_4k(kBounceBytes));
+    }
+    struct BounceGuard {
+      uint8_t* ptr;
+      ~BounceGuard() { pal::free_aligned_4k(ptr); }
+    } guard{bounce};
+    bool ok = true;
+    for (size_t idx = 0; idx < total_items; ++idx) {
+      const int32_t b = buckets[idx];
+      auto* dst = reinterpret_cast<uint8_t*>(out_bf16) + idx * row_bytes;
+      bool live = false;
+      if (b >= 0 && static_cast<int64_t>(b) < num_rows) {
+        const uint64_t off = static_cast<uint64_t>(b) * row_bytes;
+        if (use_file) {
+          live = pal::pread_direct_unaligned(view.direct_fd, view.fd, dst, row_bytes,
+                                             view.emb_file_offset + off, bounce, bounce ? kBounceBytes : 0ULL);
+        }
+        if (!live && mapped) {
+          std::memcpy(dst, mapped + off, row_bytes);
+          live = true;
+        }
+        if (!live) {
+          ok = false;
+        }
+      }
+      if (!live) std::memset(dst, 0, row_bytes);
+      out_live_head_mask[idx] = live ? 1u : 0u;
+    }
+    finalize_token_live(out_live_head_mask, num_tokens, num_hash_cols, out_token_live);
+    return ok;
   }
 
  private:

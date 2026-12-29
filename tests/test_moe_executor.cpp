@@ -479,6 +479,26 @@ void test_async_routed_cpu_batch_guard_unwind_and_reuse() {
   loom_cpu_pool_destroy(pool);
 }
 
+void test_int4_prefill_descriptors() {
+  loom::execution::GroupedNvfp4HostScratch scratch;
+  const std::vector<loom::blocks::GpuExpertView> views(4);
+  const std::vector<int32_t> offsets{0, 0, 8, 17, 42};
+  scratch.reserve_groups(views.size());
+  ScopedAllocCounter ctr;
+  scratch.populate_int4_decode(views, offsets);
+  CHECK(ctr.count() == 1u, "one reserve covers all split INT4 experts");
+  scratch.populate_int4_decode(views, offsets);
+  CHECK(ctr.count() == 1u, "repeated INT4 prefill reuses storage");
+  const int32_t chunks[] = {8, 8, 1, 8, 8, 8, 1};
+  CHECK(scratch.int4_decode_descs.size() == 7u, "INT4 prefill descriptor count");
+  int32_t start = 0;
+  for (size_t i = 0; i < scratch.int4_decode_descs.size(); ++i) {
+    const auto& d = scratch.int4_decode_descs[i];
+    CHECK(d.row_start == start && d.m_e == chunks[i], "contiguous INT4 prefill chunks");
+    start += chunks[i];
+  }
+}
+
 void test_grouped_nvfp4_host_scratch_zero_alloc() {
   constexpr size_t kMaxGroups = 512u; /* Hy4 upper bound E = 512 experts */
 
@@ -599,6 +619,7 @@ int main() {
   test_moe_plan_guards_and_overflow();
   test_tuning_config_precedence_and_registry();
   test_async_routed_cpu_batch_guard_unwind_and_reuse();
+  test_int4_prefill_descriptors();
   test_grouped_nvfp4_host_scratch_zero_alloc();
 
   if (g_failures > 0) {

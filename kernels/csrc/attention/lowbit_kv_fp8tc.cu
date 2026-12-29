@@ -1224,6 +1224,57 @@ __global__ void mla_lowbit_generic_kernel(
  * 4. Compressed Indexer OCP MXFP4 (64B FP4 E2M1 + 4B UE8M0) + SM120 FP8-Q Scoring
  * ============================================================================ */
 
+// Small decode grids have too few CTAs to hide strided projection
+// loads. Each warp stages one contiguous 32-column slice per iteration.
+// Padding makes the transposed read conflict-free. Reuse both projections
+// across the tokens, keeping each dot in its original ascending K order.
+template <int R>
+__device__ __forceinline__ float pool_indexer_tile(
+    const float* val, const float* gate, const float* ape, const float (*raw)[128], int d) {
+  __shared__ float sv[128][33], sg[128][33];
+  float v[R]{}, gt[R]{};
+#pragma unroll 1
+  for (int k0 = 0; k0 < 128; k0 += 32) {
+    if (k0 != 0) __syncthreads();
+#pragma unroll 4
+    for (int row = d >> 5; row < 128; row += 4) {
+      const int col = d & 31;
+      const int idx = row * 128 + k0 + col;
+      sv[row][col] = val[idx];
+      sg[row][col] = gate[idx];
+    }
+    __syncthreads();
+#pragma unroll 4
+    for (int j = 0; j < 32; ++j) {
+      const float wv = sv[d][j], wg = sg[d][j];
+#pragma unroll
+      for (int r = 0; r < R; ++r) {
+        const float x = raw[r][k0 + j];
+        v[r] = fmaf(x, wv, v[r]);
+        gt[r] = fmaf(x, wg, gt[r]);
+      }
+    }
+  }
+  float max_g = -FLT_MAX;
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+    gt[r] += ape[r * 128 + d];
+    max_g = fmaxf(max_g, gt[r]);
+  }
+  float sum_e = 0.f;
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+    gt[r] = expf(gt[r] - max_g);
+    sum_e += gt[r];
+  }
+  const float inv_e = sum_e > 0.f ? 1.f / sum_e : 0.f;
+  float pooled = 0.f;
+#pragma unroll
+  for (int r = 0; r < R; ++r) pooled = fmaf(v[r], gt[r] * inv_e, pooled);
+  return pooled;
+}
+
+template <int R>
 __global__ void indexer_pool_groups_mxfp4_kernel(
     const __nv_bfloat16* __restrict__ raw_token_keys, /* [num_groups, ratio, 128] */
     const float* __restrict__ key_val_proj,           /* [128, 128] */
@@ -1241,9 +1292,7 @@ __global__ void indexer_pool_groups_mxfp4_kernel(
   if (g >= num_groups) return;
   const int32_t d = static_cast<int32_t>(threadIdx.x); /* 0..127 */
 
-  __shared__ float s_raw[16][128];
-  __shared__ float s_vals[16][128];
-  __shared__ float s_gates[16][128];
+  __shared__ float s_raw[R ? R : 16][128];
   __shared__ float s_normed[128];
   __shared__ float s_rot[128];
   __shared__ float s_red[32];
@@ -1254,31 +1303,37 @@ __global__ void indexer_pool_groups_mxfp4_kernel(
   }
   __syncthreads();
 
-  const float* wv = key_val_proj + static_cast<size_t>(d) * 128;
-  const float* wg = key_gate_proj + static_cast<size_t>(d) * 128;
-  float max_g = -FLT_MAX;
-  for (int32_t r = 0; r < ratio; ++r) {
-    float v = 0.0f, gt = 0.0f;
-    for (int32_t k = 0; k < 128; ++k) {
-      const float x = s_raw[r][k];
-      v = fmaf(x, wv[k], v);
-      gt = fmaf(x, wg[k], gt);
+  float pooled = 0.f;
+  if constexpr (R) {
+    pooled = pool_indexer_tile<R>(key_val_proj, key_gate_proj, intra_group_ape, s_raw, d);
+  } else {
+    __shared__ float s_vals[16][128];
+    __shared__ float s_gates[16][128];
+    const float* wv = key_val_proj + static_cast<size_t>(d) * 128;
+    const float* wg = key_gate_proj + static_cast<size_t>(d) * 128;
+    float max_g = -FLT_MAX;
+    for (int32_t r = 0; r < ratio; ++r) {
+      float v = 0.0f, gt = 0.0f;
+      for (int32_t k = 0; k < 128; ++k) {
+        const float x = s_raw[r][k];
+        v = fmaf(x, wv[k], v);
+        gt = fmaf(x, wg[k], gt);
+      }
+      gt += intra_group_ape[static_cast<size_t>(r) * 128 + d];
+      s_vals[r][d] = v;
+      s_gates[r][d] = gt;
+      max_g = fmaxf(max_g, gt);
     }
-    gt += intra_group_ape[static_cast<size_t>(r) * 128 + d];
-    s_vals[r][d] = v;
-    s_gates[r][d] = gt;
-    max_g = fmaxf(max_g, gt);
-  }
-  float sum_e = 0.0f;
-  for (int32_t r = 0; r < ratio; ++r) {
-    const float w = expf(s_gates[r][d] - max_g);
-    s_gates[r][d] = w;
-    sum_e += w;
-  }
-  const float inv_e = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
-  float pooled = 0.0f;
-  for (int32_t r = 0; r < ratio; ++r) {
-    pooled = fmaf(s_vals[r][d], s_gates[r][d] * inv_e, pooled);
+    float sum_e = 0.0f;
+    for (int32_t r = 0; r < ratio; ++r) {
+      const float w = expf(s_gates[r][d] - max_g);
+      s_gates[r][d] = w;
+      sum_e += w;
+    }
+    const float inv_e = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
+    for (int32_t r = 0; r < ratio; ++r) {
+      pooled = fmaf(s_vals[r][d], s_gates[r][d] * inv_e, pooled);
+    }
   }
 
   const float inv_rms = rsqrtf(block_reduce_sum(pooled * pooled, s_red) / 128.0f + eps);
@@ -1782,11 +1837,16 @@ int32_t loom_cuda_indexer_pool_groups_mxfp4(
   if (!raw_token_keys_bf16 || !key_val_proj_f32 || !key_gate_proj_f32 || !intra_group_ape_f32 ||
       !key_norm_bf16 || !group_positions_dev || !out_group_keys_fp4 || !out_group_keys_ue8m0 ||
       ratio <= 0 || ratio > 16) return -1;
-  indexer_pool_groups_mxfp4_kernel<<<static_cast<uint32_t>(num_groups), 128, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
-      static_cast<const __nv_bfloat16*>(raw_token_keys_bf16), key_val_proj_f32, key_gate_proj_f32,
-      intra_group_ape_f32, static_cast<const __nv_bfloat16*>(key_norm_bf16), group_positions_dev,
-      num_groups, ratio, eps, rope_theta, static_cast<uint8_t*>(out_group_keys_fp4),
-      static_cast<uint8_t*>(out_group_keys_ue8m0));
+  auto launch = [&]<int R>() {
+    indexer_pool_groups_mxfp4_kernel<R><<<static_cast<uint32_t>(num_groups), 128, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+        static_cast<const __nv_bfloat16*>(raw_token_keys_bf16), key_val_proj_f32, key_gate_proj_f32,
+        intra_group_ape_f32, static_cast<const __nv_bfloat16*>(key_norm_bf16), group_positions_dev,
+        num_groups, ratio, eps, rope_theta, static_cast<uint8_t*>(out_group_keys_fp4),
+        static_cast<uint8_t*>(out_group_keys_ue8m0));
+  };
+  if (num_groups <= 8 && ratio == 4) launch.template operator()<4>();
+  else if (num_groups <= 8 && ratio == 8) launch.template operator()<8>();
+  else launch.template operator()<0>();
   return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
 }
 

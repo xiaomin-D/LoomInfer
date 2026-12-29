@@ -493,6 +493,119 @@ void test_bounded_engram_row_cache_and_full_l2() {
       pf.wait_all();
       pf.shutdown();
     }
+    /* Verify FP8 Engram read failures (weight or scale read failure without mmap fallback)
+     * return false, leave failed rows non-live/zeroed, and propagate io_error through prefetcher. */
+    {
+      const int32_t toks[4] = {10, 20, 30, 40};
+      int32_t bkts_fail[16];
+      hasher.compute_hashes(*hc1, toks, 4, 100, nullptr, 0, bkts_fail, nullptr);
+      /* Case A: weight read fails (no fd, no direct_fd, no weight_ptr). */
+      EngramShardView broken_w = pv1;
+      broken_w.weight_ptr = nullptr;
+      broken_w.scale_inv_ptr = nullptr;
+      broken_w.fd = pal::kInvalidFileHandle;
+      broken_w.direct_fd = pal::kInvalidFileHandle;
+      broken_w.scale_inv_fd = pal::kInvalidFileHandle;
+      broken_w.scale_inv_direct_fd = pal::kInvalidFileHandle;
+      std::vector<uint8_t> wout(16u * kPfDim, 0xAAu);
+      std::vector<uint16_t> sout(16u, 0x5555u);
+      std::vector<uint8_t> lmout(16u, 0xFFu), tlout(4u, 0xFFu);
+      CHECK(!EngramHasher::gather_fp8_rows_pread(broken_w, bkts_fail, 4, 4,
+                                                 wout.data(), sout.data(), lmout.data(), tlout.data()));
+      for (uint8_t v : wout) CHECK(v == 0u);
+      for (uint16_t v : sout) CHECK(v == 0u);
+      for (uint8_t v : lmout) CHECK(v == 0u);
+      for (uint8_t v : tlout) CHECK(v == 0u);
+
+      AsyncEngramPrefetcher pf_err;
+      CHECK(pf_err.init(&hasher, {{1u, &broken_w, hc1}}, 2u));
+      pf_err.submit(toks, 4, 100, nullptr, 0);
+      EngramPrefetchedData derr{};
+      CHECK(pf_err.wait_layer(1u, derr));
+      CHECK(derr.io_error);
+      for (size_t i = 0; i < derr.live_mask_bytes; ++i) CHECK(derr.live_head_mask[i] == 0u);
+      pf_err.wait_all();
+
+      /* Case B: weight read succeeds via fd, but scale_inv pread fails (offset past EOF, no scale_inv_ptr). */
+      EngramShardView broken_s = pv1;
+      broken_s.scale_inv_ptr = nullptr;
+      broken_s.scale_file_offset = static_cast<uint64_t>(pf_raw.size()) + 4096ULL;
+      std::fill(wout.begin(), wout.end(), 0xAAu);
+      std::fill(sout.begin(), sout.end(), 0x5555u);
+      std::fill(lmout.begin(), lmout.end(), 0xFFu);
+      CHECK(!EngramHasher::gather_fp8_rows_range(broken_s, bkts_fail, 0, 16u,
+                                                 wout.data(), sout.data(), lmout.data(), bounce, 16384ULL));
+      for (uint8_t v : wout) CHECK(v == 0u);
+      for (uint16_t v : sout) CHECK(v == 0u);
+      for (uint8_t v : lmout) CHECK(v == 0u);
+
+      AsyncEngramPrefetcher pf_serr;
+      CHECK(pf_serr.init(&hasher, {{1u, &broken_s, hc1}}, 2u));
+      EngramPrefetchedData dserr{};
+      CHECK(pf_serr.gather_single_layer(1u, toks, 4, 100, nullptr, 0, nullptr, dserr));
+      CHECK(dserr.io_error);
+      for (size_t i = 0; i < dserr.live_mask_bytes; ++i) CHECK(dserr.live_head_mask[i] == 0u);
+      pf_serr.shutdown();
+      pf_err.shutdown();
+
+      /* Case C: truncated scale_inv_bytes (0 < scale_inv_bytes < num_rows*2) must fail closed on
+       * both unmapped and mapped views instead of OOB-reading or substituting 1.0 BF16. */
+      EngramShardView trunc_s = pv1;
+      trunc_s.scale_inv_bytes = sizeof(uint16_t);
+      trunc_s.scale_inv_ptr = nullptr;
+      std::fill(wout.begin(), wout.end(), 0xAAu);
+      std::fill(sout.begin(), sout.end(), 0x5555u);
+      std::fill(lmout.begin(), lmout.end(), 0xFFu);
+      CHECK(!EngramHasher::gather_fp8_rows_range(trunc_s, bkts_fail, 0, 16u,
+                                                 wout.data(), sout.data(), lmout.data(), bounce, 16384ULL));
+      for (uint8_t v : wout) CHECK(v == 0u);
+      for (uint16_t v : sout) CHECK(v == 0u);
+      for (uint8_t v : lmout) CHECK(v == 0u);
+      trunc_s.weight_ptr = pf_raw.data() + pv1.emb_file_offset;
+      trunc_s.scale_inv_ptr = pf_raw.data() + pv1.scale_file_offset;
+      std::fill(wout.begin(), wout.end(), 0xAAu);
+      std::fill(sout.begin(), sout.end(), 0x5555u);
+      std::fill(lmout.begin(), lmout.end(), 0xFFu);
+      std::fill(tlout.begin(), tlout.end(), 0xFFu);
+      CHECK(!EngramHasher::gather_fp8_rows(trunc_s, bkts_fail, 4, 4,
+                                           wout.data(), sout.data(), lmout.data(), tlout.data()));
+      for (uint8_t v : wout) CHECK(v == 0u);
+      for (uint16_t v : sout) CHECK(v == 0u);
+      for (uint8_t v : lmout) CHECK(v == 0u);
+      for (uint8_t v : tlout) CHECK(v == 0u);
+
+      /* Case D: gather_fp8_rows with weight_ptr != nullptr and scale_inv_ptr == nullptr (while
+       * scale_inv_bytes > 0) must delegate to pread rather than silently substituting 1.0 BF16. */
+      EngramShardView split_mmap = pv1;
+      split_mmap.weight_ptr = pf_raw.data() + pv1.emb_file_offset;
+      split_mmap.scale_inv_ptr = nullptr;
+      std::fill(wout.begin(), wout.end(), 0xAAu);
+      std::fill(sout.begin(), sout.end(), 0x5555u);
+      std::fill(lmout.begin(), lmout.end(), 0xFFu);
+      std::fill(tlout.begin(), tlout.end(), 0xFFu);
+      CHECK(EngramHasher::gather_fp8_rows(split_mmap, bkts_fail, 4, 4,
+                                          wout.data(), sout.data(), lmout.data(), tlout.data()));
+      std::vector<uint8_t> ref_w(16u * kPfDim);
+      std::vector<uint16_t> ref_s(16u);
+      std::vector<uint8_t> ref_lm(16u), ref_tl(4u);
+      CHECK(EngramHasher::gather_fp8_rows_pread(pv1, bkts_fail, 4, 4,
+                                                ref_w.data(), ref_s.data(), ref_lm.data(), ref_tl.data()));
+      CHECK(std::memcmp(wout.data(), ref_w.data(), wout.size()) == 0);
+      CHECK(std::memcmp(sout.data(), ref_s.data(), sout.size() * sizeof(uint16_t)) == 0);
+      CHECK(std::memcmp(lmout.data(), ref_lm.data(), lmout.size()) == 0);
+      CHECK(std::memcmp(tlout.data(), ref_tl.data(), tlout.size()) == 0);
+      split_mmap.scale_file_offset = static_cast<uint64_t>(pf_raw.size()) + 4096ULL;
+      std::fill(wout.begin(), wout.end(), 0xAAu);
+      std::fill(sout.begin(), sout.end(), 0x5555u);
+      std::fill(lmout.begin(), lmout.end(), 0xFFu);
+      std::fill(tlout.begin(), tlout.end(), 0xFFu);
+      CHECK(!EngramHasher::gather_fp8_rows(split_mmap, bkts_fail, 4, 4,
+                                           wout.data(), sout.data(), lmout.data(), tlout.data()));
+      for (uint8_t v : wout) CHECK(v == 0u);
+      for (uint16_t v : sout) CHECK(v == 0u);
+      for (uint8_t v : lmout) CHECK(v == 0u);
+      for (uint8_t v : tlout) CHECK(v == 0u);
+    }
     ::unsetenv("LOOM_ENGRAM_CACHE_MB");
     pal::close_file(pf_dir);
     pal::close_file(pf_buf);

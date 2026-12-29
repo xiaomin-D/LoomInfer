@@ -58,6 +58,8 @@ class GpuExpertCache {
   static constexpr uint32_t slots_per_chunk_for_bytes(uint64_t slot_bytes) {
     return (slot_bytes >= (12ULL << 20)) ? kSlotsPerChunkLarge : kSlotsPerChunk;
   }
+  /* Compute exact 256B-aligned per-slot GPU VRAM size matching GpuExpertCache::init(); returns 0 on invalid args. */
+  static uint64_t compute_slot_bytes(int32_t hidden_dim, int32_t inter_dim, ExpertQuantFormat quant_format);
   uint32_t slots_per_chunk() const { return slots_per_chunk_; }
 
   using ExpertResolverFn = std::function<bool(uint32_t layer_id,
@@ -116,9 +118,26 @@ class GpuExpertCache {
             uint64_t headroom_bytes = 4ULL * 1024 * 1024 * 1024,
             bool is_mxfp4 = false);
 
+  bool init(uint32_t num_layers,
+            uint32_t experts_per_layer,
+            int32_t hidden_dim,
+            int32_t inter_dim,
+            size_t total_packed_experts,
+            uint64_t* vram_tracker,
+            int32_t explicit_slots,
+            uint64_t headroom_bytes,
+            ExpertQuantFormat quant_format);
+
   uint64_t shrink_by_bytes(uint64_t need_bytes, void* stream);
+  /* Grow capacity by whole chunks (plus at most one final partial tail chunk to reach `max_total_slots`).
+   * Callers should keep `max_total_slots` non-increasing once a partial tail chunk exists. */
   uint32_t grow_by_bytes(uint64_t avail_bytes, uint32_t max_total_slots = 0);
 
+  // alloc_dual_scratch releases both old halves before allocating new ones.
+  uint64_t prefill_staging_growth_bytes(uint32_t experts_per_half) const {
+    if (experts_per_half <= staging_half_cap_) return 0;
+    return 2ULL * (experts_per_half - staging_half_cap_) * slot_bytes_;
+  }
   bool ensure_prefill_staging(uint32_t experts_per_half = 32);
   void release_prefill_staging();
 
@@ -374,7 +393,8 @@ class GpuExpertCache {
   uint64_t slot_bytes_ = 0;
   uint32_t slots_per_chunk_ = kSlotsPerChunk;
   bool direct_h2d_layout_ = false;
-  bool is_mxfp4_ = false;
+  ExpertQuantFormat quant_format_ = ExpertQuantFormat::kNvfp4;
+  bool needs_swizzle() const { return quant_format_ == ExpertQuantFormat::kNvfp4; }
 
   std::vector<L1Chunk> chunks_;
   uint64_t slab_bytes_ = 0;

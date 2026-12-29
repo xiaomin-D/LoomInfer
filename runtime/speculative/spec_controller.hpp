@@ -33,6 +33,10 @@ class OnlineVerifyCostModel {
   double verify_base_ms() const { return verify_base_ms_; }
   double verify_tok_ms() const { return verify_tok_ms_; }
 
+  double confidence_head_probability(double p) const;
+  void observe_confidence_head(const float* probs, const int32_t* drafts,
+                               const int32_t* targets, int32_t count);
+
   void update(int32_t t_verify,
               double verify_ms,
               int32_t k_drafted,
@@ -40,6 +44,7 @@ class OnlineVerifyCostModel {
               double pred_matched);
 
  private:
+  double head_logit_bias_ = 0.0;
   double conf_cal_ = 0.96;
   double verify_base_ms_ = 20.0;
   double verify_tok_ms_ = 12.0;
@@ -77,7 +82,8 @@ SpecVerifyPlan build_linear_verify_plan(int32_t last_tok,
                                         bool confidence_gated,
                                         const int32_t* draft_toks,
                                         const float* draft_probs,
-                                        const OnlineVerifyCostModel& cost_model);
+                                        const OnlineVerifyCostModel& cost_model,
+                                        bool confidence_head = false);
 
 SpecVerifyOutcome walk_verified_path(const SpecVerifyPlan& plan,
                                      const int32_t* target_preds,
