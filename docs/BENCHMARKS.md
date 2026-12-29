@@ -56,7 +56,7 @@ Measured end-to-end with out-of-the-box `loom-server` release binaries (with run
 
 ## 2. Long-Context & Sustained-Run Measurements
 
-Long-context support varies by model architecture: Qwen4 was tested up to **1M tokens**, Hy4 up to **525K**, and DeepSeek up to **64K**.
+Long-context support varies by model architecture: Qwen4 was tested up to **1M tokens**, Hy4-Flash-NVFP4 up to **525K**, and DeepSeek up to **64K**.
 
 | Model & Platform | Prompt Context | Prefill Throughput | Decode Throughput (`avg` / `steady`) | Memory & Cleanup Observation | Needle Recall |
 | :--- | :---: | :---: | :---: | :--- | :---: |

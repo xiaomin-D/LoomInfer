@@ -15,7 +15,7 @@ This roadmap tracks LoomInfer's completed architectural foundations and planned 
   - Restrictive `0600` persistent cache files (`hotset`, L3 Radix KV, Engram maps), no silent `/tmp` fallback, and magic/geometry/CRC32 load validation.
 - **Heterogeneous Memory & Consistency**:
   - `ShuttlePaging` 3-tier coordination (`L1 VRAM <-> L2 2MB-HugePage RAM <-> L3 NVMe O_DIRECT`) with `<50 ms` bus auto-calibration and 2-tier UMA simplification on Apple Silicon.
-  - Long-context execution tested up to `1,048,576` tokens on Qwen4 (525K on Hy4, 64K on DeepSeek).
+  - Long-context execution tested up to `1,048,576` tokens on Qwen4 (525K on Hy4-Flash-NVFP4, 64K on DeepSeek).
   - Scoped speculative parity verification across `DFlash2`, `MTP`, `DFly2`, `DSpark`, and same-host GPU/CPU/NVMe placement (see [Precision Policy](PRECISION.md)).
 - **Async Rust Serving & Agent Endpoints**:
   - Async Rust HTTP/1.1 + SSE server (`axum`/`tokio`/`serde`/`clap`/`tracing`) exposing compatible OpenAI (`Chat`, `Completions`, `Responses`) and Anthropic (`Messages`) endpoints with native JSON-Schema constrained decoding and loopback security defaults.

@@ -72,7 +72,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 | **`Muse-Glimmer-1.5-30B-NVFP4`** *(30B 稠密)* | ~16.2 GB* | RTX 5090（32 GB）· M5 Pro（48 GB） | 官方（`meta-models`，Apache-2.0） | [HF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) |
 | **`Muse-Glimmer-1.5-30B-NVFP4-assistant`** *(可选)* | ~1.7 GB | +1.6 GiB 显存（同级目录自动发现） | 官方草稿模型（`meta-models`，Apache-2.0） | [HF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) |
 | **`Hy4.1-Flash-INT4`** *(官方 INT4)* | ~215 GB | RTX 5090（32 GB；16 GB 显存 + 48 GB 内存模拟）+ 110–128 GB 内存 + NVMe | 官方（`Tencent-Hunyuan`，Tencent Hy License） | [ModelScope](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash-INT4) |
-| **`Hy4-Flash-NVFP4`** *(220B)* | ~145 GB | RTX 5090（32 GB；8–16 GB 模拟）+ 32–128 GB 内存 | 社区 ModelOpt 量化（`atakans`，Tencent Hy 1.0） | [HF](https://huggingface.co/atakans/Hy4-flash-NVFP4) |
+| **`Hy4-Flash-NVFP4`** *(220B)* | ~145 GB | RTX 5090（32 GB；8–16 GB 模拟）+ 32–128 GB 内存 + NVMe | 社区 ModelOpt 量化（`atakans`，Tencent Hy 1.0） | [HF](https://huggingface.co/atakans/Hy4-flash-NVFP4) |
 | **`DeepSeek-V4.1-Flash`** *(748B)* | ~510 GB | RTX 5090（32 GB；14.5 GB 模拟）+ 48–128 GB 内存 + NVMe | 官方（`deepseek-ai`，MIT） | [HF](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) · [ModelScope](https://modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214) |
 
 \* Qwen4 与 Muse Glimmer 1.5 权重均包含未裁剪的视觉编码器权重（纯文本推理时自动跳过）；Qwen4 另包含 BF16 稠密层与 FP8 逐层嵌入（PLE，约 19.5 GiB）。各权重文件单独分发并适用各自开源协议。

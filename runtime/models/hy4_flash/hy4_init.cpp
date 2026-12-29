@@ -384,29 +384,16 @@ LoomStatus Hy4FlashModel::load(const LoomEngineConfig& cfg) {
     }
     l3_lookahead_k_ = shuttle_.hw().auto_l3_to_l2_k;
 
-    /* Compute exact 256B-aligned GPU per-slot VRAM size matching GpuExpertCache::init()
-     * so Loom Shuttle sizes elastic L1 MoE chunks accurately without overshooting WSL2 headroom!
-     * Dimensions are already guaranteed positive and group-aligned by validate_routed_experts(). */
-    auto align256 = [](uint64_t v) { return (v + 255ULL) & ~255ULL; };
-    const uint64_t gu_w_b = static_cast<uint64_t>(cfg_.moe_intermediate_size) *
-                            static_cast<uint64_t>(cfg_.routed_expert_hidden_size / 2);
-    const uint64_t gu_sf_b = is_int4_moe_
-                                 ? (static_cast<uint64_t>(cfg_.moe_intermediate_size) *
-                                    static_cast<uint64_t>(cfg_.routed_expert_hidden_size / 128) * sizeof(uint16_t))
-                                 : loom_cuda_nvfp4_sf_bytes(cfg_.moe_intermediate_size, cfg_.routed_expert_hidden_size);
-    const uint64_t dn_w_b = static_cast<uint64_t>(cfg_.routed_expert_hidden_size) *
-                            static_cast<uint64_t>(cfg_.moe_intermediate_size / 2);
-    const uint64_t dn_sf_b = is_int4_moe_
-                                 ? (static_cast<uint64_t>(cfg_.routed_expert_hidden_size) *
-                                    static_cast<uint64_t>(cfg_.moe_intermediate_size / 128) * sizeof(uint16_t))
-                                 : loom_cuda_nvfp4_sf_bytes(cfg_.routed_expert_hidden_size, cfg_.moe_intermediate_size);
-    const uint64_t est_slot_bytes =
-        align256(align256(align256(align256(align256(align256(gu_w_b) + gu_sf_b) + gu_w_b) + gu_sf_b) + dn_w_b) +
-                 dn_sf_b);
+    /* Use GpuExpertCache's exact 256B-aligned per-slot VRAM calculation so Shuttle sizing and
+     * Dual-Bus DMA reservations stay in lockstep with GpuExpertCache::init().
+     * Positive/group-aligned expert dimensions are enforced by SafetensorsLoader::plan_proj
+     * and checked against Hy4Config by validate_routed_experts(). */
+    const uint64_t est_slot_bytes = blocks::GpuExpertCache::compute_slot_bytes(
+        cfg_.routed_expert_hidden_size, cfg_.moe_intermediate_size, ls.expert_quant_format);
 
     /* Reserve both double-buffered Dual-Bus DMA halves BEFORE initial L1 expert sizing so
      * Shuttle accounts for their VRAM footprint when computing L1 expert slots. */
-    if (dualbus_pct_ > 0) {
+    if (dualbus_pct_ > 0 && est_slot_bytes > 0) {
       const size_t pair_bytes = 2u * static_cast<size_t>(est_slot_bytes);
       const size_t narrow_bytes = static_cast<size_t>(kHy4DualBusWave) * pair_bytes;
       bool dualbus_ok = false;
@@ -455,6 +442,16 @@ LoomStatus Hy4FlashModel::load(const LoomEngineConfig& cfg) {
       d_l2_dualbus_buf_.reset();
       dualbus_pct_ = 0;
     } else {
+      if (dualbus_pct_ > 0 &&
+          d_l2_dualbus_buf_.bytes < 2u * static_cast<size_t>(kHy4DualBusWave) * expert_cache_.slot_bytes()) {
+        std::fprintf(stderr,
+                     "[Loom][Hy4Flash] WARNING: Dual-Bus DMA buffer (%zu B) smaller than narrow wave (%zu B); "
+                     "disabling Dual-Bus (DualBus=0%%)\n",
+                     d_l2_dualbus_buf_.bytes,
+                     2u * static_cast<size_t>(kHy4DualBusWave) * static_cast<size_t>(expert_cache_.slot_bytes()));
+        d_l2_dualbus_buf_.reset();
+        dualbus_pct_ = 0;
+      }
       initial_expert_slots_ = expert_cache_.capacity_slots();
       /* Wire Lazy-Exclusive Clean Shadow L2 callbacks between GpuExpertCache and Loom Shuttle! */
       shuttle_.set_l1_score_provider([this](uint32_t lid, uint32_t eid) -> float {

@@ -547,6 +547,37 @@ void test_bounded_engram_row_cache_and_full_l2() {
       for (size_t i = 0; i < dserr.live_mask_bytes; ++i) CHECK(dserr.live_head_mask[i] == 0u);
       pf_serr.shutdown();
       pf_err.shutdown();
+
+      /* Case C: truncated scale_inv_bytes (0 < scale_inv_bytes < num_rows*2) must fail closed on
+       * both unmapped and mapped views instead of OOB-reading or substituting 1.0 BF16. */
+      EngramShardView trunc_s = pv1;
+      trunc_s.scale_inv_bytes = sizeof(uint16_t);
+      trunc_s.scale_inv_ptr = nullptr;
+      CHECK(!EngramHasher::gather_fp8_rows_range(trunc_s, bkts_fail, 0, 16u,
+                                                 wout.data(), sout.data(), lmout.data(), bounce, 16384ULL));
+      for (uint8_t v : lmout) CHECK(v == 0u);
+      trunc_s.weight_ptr = pf_raw.data() + pv1.emb_file_offset;
+      trunc_s.scale_inv_ptr = pf_raw.data() + pv1.scale_file_offset;
+      CHECK(!EngramHasher::gather_fp8_rows(trunc_s, bkts_fail, 4, 4,
+                                           wout.data(), sout.data(), lmout.data(), tlout.data()));
+      for (uint8_t v : tlout) CHECK(v == 0u);
+
+      /* Case D: gather_fp8_rows with weight_ptr != nullptr and scale_inv_ptr == nullptr (while
+       * scale_inv_bytes > 0) must delegate to pread rather than silently substituting 1.0 BF16. */
+      EngramShardView split_mmap = pv1;
+      split_mmap.weight_ptr = pf_raw.data() + pv1.emb_file_offset;
+      split_mmap.scale_inv_ptr = nullptr;
+      CHECK(EngramHasher::gather_fp8_rows(split_mmap, bkts_fail, 4, 4,
+                                          wout.data(), sout.data(), lmout.data(), tlout.data()));
+      std::vector<uint8_t> ref_w(16u * kPfDim);
+      std::vector<uint16_t> ref_s(16u);
+      std::vector<uint8_t> ref_lm(16u), ref_tl(4u);
+      CHECK(EngramHasher::gather_fp8_rows_pread(pv1, bkts_fail, 4, 4,
+                                                ref_w.data(), ref_s.data(), ref_lm.data(), ref_tl.data()));
+      CHECK(std::memcmp(sout.data(), ref_s.data(), sout.size() * sizeof(uint16_t)) == 0);
+      split_mmap.scale_file_offset = static_cast<uint64_t>(pf_raw.size()) + 4096ULL;
+      CHECK(!EngramHasher::gather_fp8_rows(split_mmap, bkts_fail, 4, 4,
+                                           wout.data(), sout.data(), lmout.data(), tlout.data()));
     }
     ::unsetenv("LOOM_ENGRAM_CACHE_MB");
     pal::close_file(pf_dir);

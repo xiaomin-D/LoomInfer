@@ -229,6 +229,13 @@ struct Hy4Config {
       }
       // Both tiers retain these descriptors. The loader already checked gate/up/down consistency.
       for (const auto& ex : sources) {
+        if (ex.layer_id < layer_cap &&
+            (n_routed_experts <= 0 || ex.expert_id >= static_cast<uint32_t>(n_routed_experts))) {
+          std::fprintf(stderr,
+                       "[Loom][Hy4Flash] Routed expert L%u E%u exceeds configured n_routed_experts=%d\n",
+                       ex.layer_id, ex.expert_id, n_routed_experts);
+          return LOOM_ERR_IO;
+        }
         if (ex.gate_proj.in_features != routed_expert_hidden_size ||
             ex.gate_proj.out_features != moe_intermediate_size) {
           std::fprintf(stderr,
@@ -239,18 +246,22 @@ struct Hy4Config {
         }
       }
     }
-    if (n_routed_experts > 0) {
-      for (uint32_t l = 0; l < layer_cap; ++l) {
-        const bool dense = (l < is_dense_mlp_layer.size()) ? is_dense_mlp_layer[l] : false;
-        if (dense) continue;
-        for (int32_t e = 0; e < n_routed_experts; ++e) {
-          if (!loader.find_expert_l3_source(l, static_cast<uint32_t>(e))) {
-            std::fprintf(stderr,
-                         "[Loom][Hy4Flash] Missing routed expert L%u E%d "
-                         "(active_layers=%u, n_routed_experts=%d)\n",
-                         l, e, layer_cap, n_routed_experts);
-            return LOOM_ERR_IO;
-          }
+    for (uint32_t l = 0; l < layer_cap; ++l) {
+      const bool dense = (l < is_dense_mlp_layer.size()) ? is_dense_mlp_layer[l] : false;
+      if (dense) continue;
+      if (n_routed_experts <= 0) {
+        std::fprintf(stderr,
+                     "[Loom][Hy4Flash] Invalid n_routed_experts=%d for active MoE layer %u (active_layers=%u)\n",
+                     n_routed_experts, l, layer_cap);
+        return LOOM_ERR_IO;
+      }
+      for (int32_t e = 0; e < n_routed_experts; ++e) {
+        if (!loader.find_expert_l3_source(l, static_cast<uint32_t>(e))) {
+          std::fprintf(stderr,
+                       "[Loom][Hy4Flash] Missing routed expert L%u E%d "
+                       "(active_layers=%u, n_routed_experts=%d)\n",
+                       l, e, layer_cap, n_routed_experts);
+          return LOOM_ERR_IO;
         }
       }
     }

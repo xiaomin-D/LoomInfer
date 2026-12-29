@@ -14,20 +14,6 @@
 
 namespace loom::blocks {
 
-namespace {
-
-std::string format_tensor_shape(const std::vector<int64_t>& shape) {
-  std::string out = "[";
-  for (size_t i = 0; i < shape.size(); ++i) {
-    if (i > 0) out += ", ";
-    out += std::to_string(shape[i]);
-  }
-  out += "]";
-  return out;
-}
-
-}  // namespace
-
 void DFly2Drafter::fill_tree_topology(int32_t K, DFly2TreeCandidates& out) {
   /* Static parent/depth map matching the 5 batched-M GPU tree expansion steps:
    *   Step 0 (M=1, top3 -> 0..2):   parents {-1, -1, -1}, depth 1
@@ -1160,11 +1146,7 @@ LoomStatus DFly2Drafter::load_logit_correction(const SafetensorsLoader& loader) 
   const int32_t D = cfg_.hidden_size;
   for (const auto& [suffix, dst] : {std::pair{"hidden_norm.weight", &hc_hidden_norm_},
                                     std::pair{"embed_norm.weight", &hc_embed_norm_}}) {
-    const auto* norm = loader.find_tensor(p + suffix);
-    if (!norm || norm->dtype != SafetensorDType::kBF16 || norm->shape != std::vector<int64_t>{D}) {
-      return LOOM_ERR_IO;
-    }
-    const LoomStatus st = upload_tensor(loader, norm->name, *dst);
+    const LoomStatus st = upload_bf16_1d(loader, p + suffix, *dst, D);
     if (st != LOOM_OK) return st;
   }
   LoomStatus st;
@@ -1343,8 +1325,8 @@ LoomStatus DFly2Drafter::upload_kv_b_proj(const SafetensorsLoader& loader,
   if (!meta->is_bf16_matrix() || meta->shape[0] != expected_rows || meta->shape[1] != expected_cols) {
     const std::string got_shape = format_tensor_shape(meta->shape);
     std::fprintf(stderr,
-                 "[Loom][DFly2] Invalid BF16 KV projection %s: got dtype=%u shape=%s, expected 2D BF16 [%lld, %lld]\n",
-                 name.c_str(), static_cast<unsigned>(meta->dtype), got_shape.c_str(),
+                 "[Loom][DFly2] Invalid BF16 KV projection %s: got dtype=%s shape=%s, expected 2D BF16 [%lld, %lld]\n",
+                 name.c_str(), safetensor_dtype_name(meta->dtype), got_shape.c_str(),
                  static_cast<long long>(expected_rows), static_cast<long long>(expected_cols));
     return LOOM_ERR_IO;
   }
@@ -1396,8 +1378,7 @@ LoomStatus DFly2Drafter::upload_bf16_1d(const SafetensorsLoader& loader,
                                         int32_t expected_len,
                                         bool required) {
   const auto* meta = loader.find_tensor(name);
-  const void* ptr = loader.tensor_mmap_ptr(name);
-  if (!meta || !ptr) {
+  if (!meta) {
     if (!required) return LOOM_OK;
     std::fprintf(stderr, "[Loom][DFly2] Missing required tensor: %s\n", name.c_str());
     return LOOM_ERR_IO;
@@ -1405,17 +1386,11 @@ LoomStatus DFly2Drafter::upload_bf16_1d(const SafetensorsLoader& loader,
   if (meta->dtype != SafetensorDType::kBF16 || meta->shape.size() != 1 || meta->shape[0] != expected_len) {
     const std::string got_shape = format_tensor_shape(meta->shape);
     std::fprintf(stderr,
-                 "[Loom][DFly2] Invalid 1D BF16 tensor %s: got dtype=%u shape=%s, expected 1D BF16 [%d]\n",
-                 name.c_str(), static_cast<unsigned>(meta->dtype), got_shape.c_str(), expected_len);
+                 "[Loom][DFly2] Invalid 1D BF16 tensor %s: got dtype=%s shape=%s, expected 1D BF16 [%d]\n",
+                 name.c_str(), safetensor_dtype_name(meta->dtype), got_shape.c_str(), expected_len);
     return LOOM_ERR_IO;
   }
-  if (!alloc_buf(dst, static_cast<size_t>(meta->nbytes))) {
-    return LOOM_ERR_OOM_VRAM;
-  }
-  if (loom_cuda_memcpy_h2d(nullptr, dst.ptr, ptr, static_cast<size_t>(meta->nbytes)) != 0) {
-    return LOOM_ERR_CUDA;
-  }
-  return LOOM_OK;
+  return upload_tensor(loader, name, dst, required);
 }
 
 LoomStatus DFly2Drafter::upload_tensor(const SafetensorsLoader& loader,

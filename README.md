@@ -72,7 +72,7 @@ Relocatable tarballs (`bin/loom-server` + bundled shared libraries) are also pub
 | **`Muse-Glimmer-1.5-30B-NVFP4`** *(30B dense)* | ~16.2 GB* | RTX 5090 (32 GB) · M5 Pro (48 GB) | Official (`meta-models`, Apache-2.0) | [HF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) |
 | **`Muse-Glimmer-1.5-30B-NVFP4-assistant`** *(opt.)* | ~1.7 GB | +1.6 GiB GPU (auto-detected sibling dir) | Official drafter (`meta-models`, Apache-2.0) | [HF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) |
 | **`Hy4.1-Flash-INT4`** *(official INT4)* | ~215 GB | RTX 5090 (32 GB; 16 GB VRAM + 48 GB RAM sim.) + 110–128 GB RAM + NVMe | Official (`Tencent-Hunyuan`, Tencent Hy License) | [ModelScope](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash-INT4) |
-| **`Hy4-Flash-NVFP4`** *(220B)* | ~145 GB | RTX 5090 (32 GB; 8–16 GB sim.) + 32–128 GB RAM | Community ModelOpt (`atakans`, Tencent Hy 1.0) | [HF](https://huggingface.co/atakans/Hy4-flash-NVFP4) |
+| **`Hy4-Flash-NVFP4`** *(220B)* | ~145 GB | RTX 5090 (32 GB; 8–16 GB sim.) + 32–128 GB RAM + NVMe | Community ModelOpt (`atakans`, Tencent Hy 1.0) | [HF](https://huggingface.co/atakans/Hy4-flash-NVFP4) |
 | **`DeepSeek-V4.1-Flash`** *(748B)* | ~510 GB | RTX 5090 (32 GB; 14.5 GB sim.) + 48–128 GB RAM + NVMe | Official (`deepseek-ai`, MIT) | [HF](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) · [ModelScope](https://modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214) |
 
 \* Qwen4 and Muse Glimmer 1.5 checkpoints include unmodified vision-tower weights (skipped in text-only mode); Qwen4 additionally includes BF16 dense layers and FP8 per-layer embeddings (~19.5 GiB). Weights are distributed separately under their own licenses.
