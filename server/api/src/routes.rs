@@ -72,6 +72,7 @@ pub fn build_router(ctx: ServerContext) -> Router {
     let protected_read_routes = Router::new()
         .route("/v1/models", get(handle_models))
         .route("/v1/models/{*id}", get(handle_single_model))
+        .route("/benchinfo", get(handle_benchinfo))
         .route("/metrics", get(handle_metrics))
         .route("/system", get(handle_system))
         .route("/v1/system", get(handle_system))
@@ -786,6 +787,7 @@ const ROOT_ENDPOINTS: &[&str] = &[
     "/v1/responses",
     "/v1/messages",
     "/v1/messages/count_tokens",
+    "/benchinfo",
     "/metrics",
     "/system",
     "/v1/system",
@@ -878,6 +880,26 @@ async fn handle_metrics(
     } else {
         let dto = MetricsResponse::from_snapshot(&telem, &stats);
         serialize_json_response("/metrics", StatusCode::OK, &dto)
+    }
+}
+
+async fn handle_benchinfo(State(ctx): State<ServerContext>) -> Response {
+    let snapshot = ctx.worker.snapshot();
+    if !ctx.worker.is_alive()
+        || ctx.worker.is_dummy_weights()
+        || snapshot.residency.model_state != crate::worker::ModelState::Ready
+    {
+        service_unavailable(
+            "/benchinfo",
+            "benchmark metadata requires a ready model with real weights",
+        )
+    } else {
+        let doc = crate::benchinfo::BenchInfo::new(
+            ctx.worker.capabilities(),
+            ctx.worker.effective_draft_k(),
+            &snapshot.telem,
+        );
+        serialize_json_response("/benchinfo", StatusCode::OK, &doc)
     }
 }
 
@@ -2329,6 +2351,41 @@ mod tests {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_string()))
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn benchinfo_requires_auth_and_rejects_dummy_without_loading() {
+        use crate::config::RedactedSecret;
+        use crate::worker::{ModelResidency, ModelState};
+        let (mut ctx, commands, _shutdown) = mock_server_context();
+        ctx.api_key = Some(Arc::new(RedactedSecret::parse("test-only").unwrap()));
+        let app = build_router(ctx.clone());
+        for state in [ModelState::Ready, ModelState::Unloaded] {
+            ctx.worker.set_residency_for_test(ModelResidency {
+                model_state: state,
+                ..Default::default()
+            });
+            for (key, status) in [
+                ("invalid", StatusCode::UNAUTHORIZED),
+                ("test-only", StatusCode::SERVICE_UNAVAILABLE),
+            ] {
+                let res = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/benchinfo")
+                            .header(header::HOST, "127.0.0.1:8080")
+                            .header("x-api-key", key)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(res.status(), status);
+                assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+            }
+        }
+        assert!(commands.try_recv().is_err());
     }
 
     #[tokio::test]

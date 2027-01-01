@@ -427,6 +427,18 @@ pub async fn security_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    // Authentication and Host checks can reject a probe before its handler runs.
+    let is_benchinfo = req.uri().path() == "/benchinfo";
+    let mut response = checked_request(ctx, req, next).await;
+    if is_benchinfo {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
+}
+
+async fn checked_request(ctx: ServerContext, req: Request, next: Next) -> Response {
     let started = Instant::now();
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -464,7 +476,13 @@ pub async fn security_middleware(
 
     let is_probe_or_observability = matches!(
         path.as_str(),
-        "/" | "/health" | "/metrics" | "/system" | "/v1/system" | "/hardware" | "/v1/hardware"
+        "/" | "/health"
+            | "/benchinfo"
+            | "/metrics"
+            | "/system"
+            | "/v1/system"
+            | "/hardware"
+            | "/v1/hardware"
     );
     let permit = if is_probe_or_observability {
         None

@@ -32,7 +32,7 @@ loom-server [MODEL_DIR] [OPTIONS]
 | `--chunk-size <N>` / `--prefill-chunk-size <N>` | `16384` | Max pure-prefill chunk size in tokens |
 | `--max-connections <N>` | `256` | Max concurrent open TCP / in-flight HTTP connections (excess sockets shed with `503`) |
 | `--host <ADDR>` / `--port <PORT>` | `127.0.0.1:8080` | HTTP bind host and port |
-| `--api-key <KEY>` | `LOOM_API_KEY` | Optional constant-time Bearer / `x-api-key` authentication on `/v1/*`, `/metrics`, `/system`, and `/hardware` (checked before `100 Continue` and before reading body; `/` and `/health` remain open for probes) |
+| `--api-key <KEY>` | `LOOM_API_KEY` | Optional constant-time Bearer / `x-api-key` authentication on `/v1/*`, `/benchinfo`, `/metrics`, `/system`, and `/hardware` (checked before `100 Continue` and before reading body; `/` and `/health` remain open for probes) |
 | `--cors-allow-origin <ORIGINS>` | *(off by default)* (`LOOM_CORS_ALLOW_ORIGIN`) | Explicit comma-separated (or repeatable) browser CORS `Origin` allowlist (e.g. `http://localhost:5173`). Disabled by default so arbitrary web pages cannot call a local server. |
 | `--allowed-hosts <HOSTS>` | loopback + `--host` (`LOOM_ALLOWED_HOSTS`) | Extra comma-separated hostnames allowed in the HTTP `Host` header (anti-DNS-rebinding; unexpected `Host` returns `403 Forbidden`) |
 | `--log-format <text\|json>` | `text` | Structured log output format via `tracing-subscriber` |
@@ -68,6 +68,18 @@ Graceful shutdown waits for any in-flight cold reload to finish before exiting; 
 
 The standalone live regression test requires an isolated server with a short idle timeout (for example, `loom-server --dummy-weights --idle-timeout-secs 2`). Run `python3 tests/test_idle_unload.py --url http://127.0.0.1:8080` to check unloading, diagnostic snapshots and concurrent JSON/SSE reloads. The script does not start or stop the server. An unloaded `vram_used_bytes == 0` describes the server's residency snapshot, not a measurement of all driver or process allocations.
 
+### Benchmark metadata
+
+`GET /benchinfo` returns [Inferometer benchinfo 1.1](https://github.com/inferometer/inferometer/blob/v0.3.2/docs/BENCHINFO.md)
+with the engine version, detected backend, per-request context limit, scheduler slot
+limit and default speculative decoding settings. DFly2 and DFlash2 share one ABI
+identifier. Requests with decoding constraints can use fewer draft tokens.
+The slot limit describes scheduling capacity, not a guarantee of simultaneous throughput.
+The endpoint uses the same authentication as `/system`. It returns `503` if the
+worker has stopped, uses dummy weights or has a model state other than `ready`.
+All responses carry `Cache-Control: no-store`, including authentication errors.
+Probing never loads a model or returns filesystem paths or launch arguments.
+
 ### Environment Variables
 
 - `LOOM_CACHE_DIR=<DIR>`: Override persistent user cache root (default `$XDG_CACHE_HOME/loominfer` or `~/.cache/loominfer`; stores `0600` Engram v2 maps under `engram/` and hotset profiles under `hotset/` without touching `<model_dir>`, and skips persistence cleanly rather than falling back to `/tmp` when unset).
@@ -90,7 +102,7 @@ For the full stable configuration reference, see [Tuning & Configuration](TUNING
 - **Anti-DNS-Rebinding `Host` Validation**: HTTP/1.1 requests must include a `Host` header matching `localhost`, `127.0.0.1`, `[::1]`, `--host`, or `--allowed-hosts` (`403 Forbidden` otherwise).
 - **Anti-CSRF `Content-Type` Enforcement**: `POST` JSON API routes (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, `/v1/messages/count_tokens`) require `Content-Type: application/json` (`415 Unsupported Media Type` otherwise).
 - **Unenumerable Response IDs**: `/v1/responses` generates 128-bit cryptographic random hex IDs (`resp_<32hex>`).
-- **Pre-Body Auth & Resource Bounds**: When `--api-key` is set, authentication runs before `100 Continue` and before reading request bodies on `/v1/*`, `/metrics`, `/system`, and `/hardware` (`/` and `/health` remain open for probes). `/health` reports `503 Service Unavailable` only if the engine worker is down or `restart_required` is `true`; transient `load_failed` returns HTTP 200 with `"status": "degraded"` so probes permit recovery; stop sequences are capped at `<= 16` items (`<= 128` bytes each); omitted `max_tokens` clamps to remaining context capacity (`finish_reason: "length"`).
+- **Pre-Body Auth & Resource Bounds**: When `--api-key` is set, authentication runs before `100 Continue` and before reading request bodies on `/v1/*`, `/benchinfo`, `/metrics`, `/system`, and `/hardware` (`/` and `/health` remain open for probes). `/health` reports `503 Service Unavailable` only if the engine worker is down or `restart_required` is `true`; transient `load_failed` returns HTTP 200 with `"status": "degraded"` so probes permit recovery; stop sequences are capped at `<= 16` items (`<= 128` bytes each); omitted `max_tokens` clamps to remaining context capacity (`finish_reason: "length"`).
 
 ---
 
@@ -146,6 +158,7 @@ vision = true
 | `/v1/responses`, `/v1/responses/{id}` | `POST`, `GET`, `DELETE` | Required | OpenAI-compatible Responses API (`previous_response_id`, `store`, inline `input_image`, reasoning summaries, custom tools, monotonic SSE `sequence_number`, `text.format` JSON Schema) |
 | `/v1/messages` | `POST` | Required | Anthropic-compatible Messages API (`x-api-key`, `anthropic-version`, inline `image` blocks, `thinking`, `tool_use` / `tool_result`, prompt caching `cache_read_input_tokens`) |
 | `/v1/messages/count_tokens` | `POST` | Required | Anthropic-compatible exact token counting (including image token expansion) |
+| `/benchinfo` | `GET` | Required | Benchmark metadata. Returns `503` unless a live worker has real weights in the `ready` state. |
 | `/metrics` | `GET` | Required | Engine & hardware metrics (JSON default, or Prometheus via `?format=prometheus` / `Accept: text/plain`) |
 | `/system`, `/v1/system` | `GET` | Required | Live runtime telemetry, Shuttle hit rates, rolling histories & recent requests |
 | `/hardware`, `/v1/hardware` | `GET` | Required | Host CPU, RAM, GPU/Metal hardware telemetry |
