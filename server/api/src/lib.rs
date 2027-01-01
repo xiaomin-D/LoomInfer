@@ -1,5 +1,6 @@
 //! `loom-server` library root exposing modular server components for the binary and integration tests.
 
+mod benchinfo;
 pub mod config;
 pub mod http;
 pub mod logging;

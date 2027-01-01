@@ -464,7 +464,13 @@ pub async fn security_middleware(
 
     let is_probe_or_observability = matches!(
         path.as_str(),
-        "/" | "/health" | "/metrics" | "/system" | "/v1/system" | "/hardware" | "/v1/hardware"
+        "/" | "/health"
+            | "/benchinfo"
+            | "/metrics"
+            | "/system"
+            | "/v1/system"
+            | "/hardware"
+            | "/v1/hardware"
     );
     let permit = if is_probe_or_observability {
         None
