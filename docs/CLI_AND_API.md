@@ -75,8 +75,10 @@ with the engine version, detected backend, per-request context limit, scheduler 
 limit and default speculative decoding settings. DFly2 and DFlash2 share one ABI
 identifier. Requests with decoding constraints can use fewer draft tokens.
 The slot limit describes scheduling capacity, not a guarantee of simultaneous throughput.
-The endpoint uses the same authentication as `/system` and returns 503 when a real
-model is unavailable. Probing it never loads a model or includes paths and launch arguments.
+The endpoint uses the same authentication as `/system`. It returns `503` if the
+worker has stopped, uses dummy weights or has a model state other than `ready`.
+All responses carry `Cache-Control: no-store`, including authentication errors.
+Probing never loads a model or returns filesystem paths or launch arguments.
 
 ### Environment Variables
 
@@ -156,6 +158,7 @@ vision = true
 | `/v1/responses`, `/v1/responses/{id}` | `POST`, `GET`, `DELETE` | Required | OpenAI-compatible Responses API (`previous_response_id`, `store`, inline `input_image`, reasoning summaries, custom tools, monotonic SSE `sequence_number`, `text.format` JSON Schema) |
 | `/v1/messages` | `POST` | Required | Anthropic-compatible Messages API (`x-api-key`, `anthropic-version`, inline `image` blocks, `thinking`, `tool_use` / `tool_result`, prompt caching `cache_read_input_tokens`) |
 | `/v1/messages/count_tokens` | `POST` | Required | Anthropic-compatible exact token counting (including image token expansion) |
+| `/benchinfo` | `GET` | Required | Benchmark metadata. Returns `503` unless a live worker has real weights in the `ready` state. |
 | `/metrics` | `GET` | Required | Engine & hardware metrics (JSON default, or Prometheus via `?format=prometheus` / `Accept: text/plain`) |
 | `/system`, `/v1/system` | `GET` | Required | Live runtime telemetry, Shuttle hit rates, rolling histories & recent requests |
 | `/hardware`, `/v1/hardware` | `GET` | Required | Host CPU, RAM, GPU/Metal hardware telemetry |

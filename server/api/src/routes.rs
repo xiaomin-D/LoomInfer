@@ -885,7 +885,7 @@ async fn handle_metrics(
 
 async fn handle_benchinfo(State(ctx): State<ServerContext>) -> Response {
     let snapshot = ctx.worker.snapshot();
-    let mut response = if !ctx.worker.is_alive()
+    if !ctx.worker.is_alive()
         || ctx.worker.is_dummy_weights()
         || snapshot.residency.model_state != crate::worker::ModelState::Ready
     {
@@ -900,11 +900,7 @@ async fn handle_benchinfo(State(ctx): State<ServerContext>) -> Response {
             &snapshot.telem,
         );
         serialize_json_response("/benchinfo", StatusCode::OK, &doc)
-    };
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
+    }
 }
 
 async fn handle_system(State(ctx): State<ServerContext>) -> Response {
@@ -2386,9 +2382,7 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(res.status(), status);
-                if status == StatusCode::SERVICE_UNAVAILABLE {
-                    assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
-                }
+                assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
             }
         }
         assert!(commands.try_recv().is_err());
